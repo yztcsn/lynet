@@ -3,6 +3,8 @@
 > Поддерживается установка собственного сервера (можно также использовать сервер автора «из коробки»), не нужен ретранслятор, не нужно пробрасывать порты. Установите клиент — и машины общаются через `ping` / `ssh` / любые порты так, будто находятся в одном дата-центре.
 >
 > 中文: [README.md](README.md) · English: [README_EN.md](README_EN.md)
+>
+> Сравнение с Tailscale / ZeroTier / WireGuard / EasyTier: [中文](COMPARISON.md) · [English](COMPARISON_EN.md) · [Русский](COMPARISON_RU.md)
 
 lynet — это инструмент **чисто P2P виртуальной локальной сети**. С помощью виртуального адаптера TUN он объединяет распределённые машины в одну подсеть (`10.88.0.0/16`), а узлы устанавливают прямое UDP-соединение друг с другом. Трафик **не проходит ни через какой сервер**.
 
@@ -204,6 +206,7 @@ sudo bash install.sh client -s <IP> -k <ключ>          # если open_join 
 ```
 github_release/
 ├── README.md / README_EN.md / README_RU.md
+├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # сравнение с аналогами
 ├── server/linux/                   # собственный сервер (необязательно)
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64
