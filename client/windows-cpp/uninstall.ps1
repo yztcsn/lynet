@@ -46,6 +46,7 @@ if ($oldPath -and $oldPath -like "*$installDir*") {
 }
 
 Step 'removing program files...'
+Remove-Item (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\lynet.cmd') -ErrorAction SilentlyContinue
 Remove-Item -Path $installDir -Recurse -Force -ErrorAction SilentlyContinue
 
 if ($RemoveConfig) {
