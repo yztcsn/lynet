@@ -47,15 +47,26 @@ Step "程序已安装到 $installDir"
 
 # 快捷命令：安装目录写入系统 PATH，并生成 lynet / lynetc 两个包装脚本。
 #    可执行文件本身叫 lynet-cpp.exe，包装脚本让命令行可以直接敲 `lynet status`。
+#    不带参数时等价于 `lynet status` 并暂停等待按键——否则从 Win+R / 开始菜单运行时
+#    窗口会在输出后立刻关闭，看起来"一闪而过"。
 #    lynetc 用于同时装了 Go 版（PATH 里已有 lynet.exe）时明确调用 C++ 客户端。
 #    包装脚本里切换控制台代码页到 65001，否则中文输出在 GBK 窗口下是乱码。
 $shimBody = @'
 @echo off
-setlocal
+setlocal enabledelayedexpansion
 for /f "tokens=2 delims=:" %%a in ('chcp') do set "_cp=%%a"
 chcp 65001 >nul
-"%~dp0lynet-cpp.exe" %*
-set "_rc=%ERRORLEVEL%"
+if "%~1"=="" (
+  "%~dp0lynet-cpp.exe" status
+  echo.
+  echo   usage: lynet [run^|start^|stop^|restart^|status^|peers^|ip^|version^|help]
+  echo.
+  pause
+  set "_rc=0"
+) else (
+  "%~dp0lynet-cpp.exe" %*
+  set "_rc=!ERRORLEVEL!"
+)
 chcp %_cp% >nul
 exit /b %_rc%
 '@
