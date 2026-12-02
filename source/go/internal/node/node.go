@@ -44,6 +44,9 @@ type Peer struct {
 	active      netip.AddrPort
 	hasActive   bool
 	activeScore int
+	// candStat 记录每个候选地址的"我们发过探测 / 它回过包"时间，
+	// 用于把长期零回包的私网候选降级（受 n.mu 保护）。
+	candStat map[netip.AddrPort]*candProbe
 	// 数据面每包都要碰的时间戳和当前地址用原子变量，避免和打洞/状态协程抢 n.mu。
 	activeFast atomic.Value // netip.AddrPort，只在路径切换时更新
 	activeSeen atomic.Int64 // UnixNano
@@ -548,6 +551,10 @@ func (n *Node) addCandidateLocked(p *Peer, ap netip.AddrPort) {
 		return
 	}
 	if len(p.candidates) > 16 {
+		// 丢弃最旧的候选时同步清掉它的探测状态，避免 map 无限增长。
+		if len(p.candStat) > 0 {
+			delete(p.candStat, p.candidates[0])
+		}
 		p.candidates = p.candidates[1:]
 	}
 	p.candidates = append(p.candidates, ap)
@@ -567,6 +574,12 @@ func (n *Node) localEndpoints() []string {
 		}
 		// 跳过 lynet 自己的虚拟网卡，避免把虚拟 IP 当成打洞候选地址（否则会在隧道里自己绕圈）
 		if n.Cfg.Iface != "" && ifc.Name == n.Cfg.Iface {
+			continue
+		}
+		// 跳过虚拟网卡：ZeroTier / Docker / VMware VMnet / Hyper-V / WSL 上
+		// 的地址只在其虚拟网络内部有效。上报后对端会持续朝黑洞打洞，
+		// 表现为"有出包、零回包、直连长期为否"。
+		if isVirtualIface(ifc.Name) {
 			continue
 		}
 		addrs, err := ifc.Addrs()
@@ -617,6 +630,91 @@ func (n *Node) endpointScore(ap netip.AddrPort) int {
 	return 1
 }
 
+// 私网候选的"无回包降级"参数。
+//
+// 多个站点经常都在用 192.168.1.0/24：对端上报的 192.168.1.x 在本机看来
+// 恰好"同网段"，静态分数 3/4，于是它长期霸占最高优先级；但该地址事实上
+// 只在对端本地可达，我们发的每个包都进黑洞。表现为"有出包、零回包、
+// 直连永远为否"。这里用 PONG / 真实数据作为双向可达证据：连续
+// privProbeTimeout 秒只有出包没有回包，就把该私网候选降到 0 分，
+// 让真正可达的公网地址（1 分）接管；冷却 privProbeCooldown 后重新给机会。
+const (
+	privProbeTimeout  = 6 * time.Second
+	privProbeCooldown = 30 * time.Second
+)
+
+// candProbe 是单个候选地址的探测状态。
+type candProbe struct {
+	first  time.Time // 本轮观察窗口起点
+	alive  time.Time // 最近一次收到该地址的 PONG / 真实数据
+	down   time.Time // 降级截止时间，零值表示未降级
+	logged bool      // 本轮降级是否已打过日志
+}
+
+// noteProbeLocked 记录"刚朝 ap 发过一次探测包"，并在连续无回包时降级。
+// 调用方必须持有 n.mu 写锁。
+func (n *Node) noteProbeLocked(p *Peer, ap netip.AddrPort, now time.Time) {
+	// 公网候选本来就是最低分，降级没有意义（也不能降，否则无路可走）。
+	if n.endpointScore(ap) < 2 {
+		return
+	}
+	if p.candStat == nil {
+		p.candStat = make(map[netip.AddrPort]*candProbe, 8)
+	}
+	c := p.candStat[ap]
+	if c == nil {
+		c = &candProbe{first: now}
+		p.candStat[ap] = c
+	}
+	if !c.down.IsZero() {
+		if now.Before(c.down) {
+			return // 冷却中，等冷却结束再重新评估
+		}
+		// 冷却结束：开启新一轮观察窗口。
+		c.down = time.Time{}
+		c.first = now
+	}
+	if c.alive.After(c.first) {
+		c.first = now // 窗口内有过回包，重新计时
+	}
+	if now.Sub(c.first) < privProbeTimeout {
+		return
+	}
+	c.down = now.Add(privProbeCooldown)
+	if !c.logged {
+		c.logged = true
+		n.log.Printf("与 %s 的私网候选 %s 连续 %s 无回包，临时降级 %s（优先走公网）",
+			p.Name, ap, privProbeTimeout, privProbeCooldown)
+	}
+}
+
+// noteAliveLocked 记录该地址确实回过包（PONG 或真实数据），清除降级标记。
+// 调用方必须持有 n.mu 写锁。
+func (n *Node) noteAliveLocked(p *Peer, ap netip.AddrPort, now time.Time) {
+	c := p.candStat[ap]
+	if c == nil {
+		return
+	}
+	c.alive = now
+	c.down = time.Time{}
+	c.first = now
+	c.logged = false
+}
+
+// scoreForLocked 是带降级的候选打分：已被判定为黑洞的私网候选返回 0，
+// 低于任何公网地址（1 分），从而让位给公网路径。调用方必须持有 n.mu。
+func (n *Node) scoreForLocked(p *Peer, ap netip.AddrPort, now time.Time) int {
+	s := n.endpointScore(ap)
+	if s < 2 {
+		return s
+	}
+	if c := p.candStat[ap]; c != nil && !c.down.IsZero() && now.Before(c.down) {
+		return 0
+	}
+	return s
+}
+
+
 // sameLAN 判断地址是否属于本机某个网卡的网段。
 // 注意：必须用缓存的网段列表，绝不能每包调用 net.Interfaces()——那是一次 netlink 全量枚举，
 // 每包几十微秒，会把单线程转发路径直接打满。
@@ -650,6 +748,13 @@ func (n *Node) refreshLocalNets() {
 			continue
 		}
 		if n.Cfg.Iface != "" && ifc.Name == n.Cfg.Iface {
+			continue
+		}
+		// 虚拟网卡的网段绝不能进入 localNets：否则 sameLAN() 会把对端同网段
+		// 的虚拟地址误判成"同一局域网"（优先级 3），压过真正可达的公网地址（1）。
+		// 例如多台机器都装了 VMware，各自的 192.168.200.0/24 互相"认亲"，
+		// 结果全部朝对方的 VMnet 地址发包，永远建不起直连。
+		if isVirtualIface(ifc.Name) {
 			continue
 		}
 		addrs, err := ifc.Addrs()
@@ -800,9 +905,7 @@ func (n *Node) sendServerReg() {
 }
 
 func (n *Node) readLoop() {
-	// 固定到系统线程并提高优先级：收发是整条隧道的关键路径
-	runtime.LockOSThread()
-	boostIOThread()
+	// Use the default scheduler; thread pinning/priority tuning is disabled.
 	r := &nodeReader{Node: n, decBuf: make([]byte, 0, 2048)}
 	buf := make([]byte, 262144)
 	for {
@@ -1037,6 +1140,11 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 		if isCtl {
 			n.addCandidateLocked(p, addr)
 		}
+		// PONG 与真实数据都能证明"我发出去、它回了"，用于清除无回包降级。
+		// 必须放在打分之前：刚恢复的地址要立刻拿回原本的优先级。
+		if !isCtl || isPong {
+			n.noteAliveLocked(p, addr, now)
+		}
 		prev := p.active
 		prevHad := p.hasActive
 		switchTo := false
@@ -1061,11 +1169,11 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 		default:
 			// 当前路径健康时，更优地址才允许接管，避免来回抖动。
 			// 打分只在冷路径且确实需要比较时做，不再每包遍历网段缓存。
-			switchTo = n.endpointScore(addr) > p.activeScore
+			switchTo = n.scoreForLocked(p, addr, now) > p.activeScore
 		}
 		if switchTo {
 			p.active = addr
-			p.activeScore = n.endpointScore(addr)
+			p.activeScore = n.scoreForLocked(p, addr, now)
 			p.hasActive = true
 			p.activeSeen.Store(nowNano)
 			p.activeFast.Store(addr)
@@ -1394,6 +1502,16 @@ func (n *Node) punchAll() {
 			if has {
 				_ = n.udpWrite(px, active)
 			}
+			// 记录"本轮已探测"，私网候选连续 privProbeTimeout 无回包即降级，
+			// 让真正可达的公网地址顶上来（多站点同名 192.168.1.0/24 的典型症状）。
+			n.mu.Lock()
+			for _, c := range cands {
+				n.noteProbeLocked(p, c, now)
+			}
+			if has && active.IsValid() {
+				n.noteProbeLocked(p, active, now)
+			}
+			n.mu.Unlock()
 		}
 	}
 }
