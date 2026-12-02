@@ -3,8 +3,10 @@
 > 支持自行部署服务端（也可用作者心跳服务器即装即用）、无需中继、无需配置端口映射 —— 装好客户端就能像在同一个机房一样互相 `ping` / `ssh` / 访问任意端口。
 >
 > English: [README_EN.md](README_EN.md) · Русский: [README_RU.md](README_RU.md)
->
-> 同类软件对比（Tailscale / ZeroTier / WireGuard / EasyTier）：[中文](COMPARISON.md) · [English](COMPARISON_EN.md) · [Русский](COMPARISON_RU.md)
+
+| 同类软件对比 | 中文 | English | Русский |
+| --- | --- | --- | --- |
+| Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
 lynet 是一个**纯 P2P 的异地虚拟局域网**工具。它用 TUN 虚拟网卡把分散在各处的机器放进同一个网段（`10.88.0.0/16`），节点之间直接建立 UDP 直连，流量**不经过任何服务器中转**。
 
@@ -169,7 +171,7 @@ sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手�
 
 | 项 | 默认值 | 说明 |
 | --- | --- | --- |
-| 网段 | `10.88.0.0/16` | 不要与现有网络或 ZeroTier 网段重叠 |
+| 网段 | `10.88.0.0/16` | 不要与现有网络网段重叠 |
 | MTU | `1400` | 两端一致；底层是 1500 以太网时不要超过 1420 |
 | 节点端口 | `7788` | TCP 注册/心跳 + UDP 打洞信令，同端口 |
 | 客户端监听 | `7789` | UDP |
@@ -177,9 +179,9 @@ sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手�
 | UDP 缓冲 | 16 MiB | 安装脚本已写入 sysctl 调优 |
 | `raw_mode` | `true` | 双方协商后使用明文头，CPU 最低；`false` 恢复全程加密 |
 | `fast_mode` | `true` | 载荷不加密、仅头部认证；与旧节点混跑自动回退 |
-| `blocked_ports` | `[9993]` | 防止与 ZeroTier 形成流量环路 |
+| `blocked_ports` | `[9993]` | 防止与其他组网工具形成流量环路 |
 
-> 若你的 ZeroTier 也用了 `10.88.x`，请在服务端 `server.json` 把 `cidr` 改成别的网段（如 `10.99.0.0/16`）并重启。
+> 若现有网络也用了 `10.88.x`，请在服务端 `server.json` 把 `cidr` 改成别的网段（如 `10.99.0.0/16`）并重启。
 
 ## 六、常见问题
 
