@@ -12,9 +12,11 @@ var ws2 = syscall.NewLazyDLL("ws2_32.dll")
 
 const (
 	// IP_UNICAST_IF 绑定 socket 的出站接口（索引，网络字节序）。
+	// 该选项属于 IPPROTO_IP 层（0），不是 SOL_SOCKET（0xffff）。
+	// 用错层会被内核静默忽略，导致打洞包源 IP 随机选到虚拟网卡地址，
+	// 同 NAT 后的两个 Windows 节点观测地址错误、无法直连。
 	ipUnicastIf = 31
-	solSocket   = 0xffff
-	// IPV6_V6ONLY 常量在此文件未使用，保留说明避免误用 IPv6 接口绑定。
+	ipProtoIP   = 0
 )
 
 // bindOutboundInterface 把 UDP socket 的出站接口锁定到主物理网卡。
@@ -36,7 +38,7 @@ func bindOutboundInterface(conn *net.UDPConn, tunnelPrefix netip.Prefix, tunnelI
 	_ = rc.Control(func(fd uintptr) {
 		// Windows 要求网络字节序的接口索引。
 		v := (idx >> 24) | ((idx >> 8) & 0xff00) | ((idx << 8) & 0xff0000) | ((idx << 24) & 0xff000000)
-		_ = syscall.SetsockoptInt(syscall.Handle(fd), solSocket, ipUnicastIf, int(v))
+		_ = syscall.SetsockoptInt(syscall.Handle(fd), ipProtoIP, ipUnicastIf, int(v))
 	})
 }
 

@@ -572,25 +572,17 @@ input[type=checkbox]{width:auto;cursor:pointer}
       </div>
     </div>
     <div class="card table-wrap" style="padding:8px 16px">
+      <div class="bar-actions" style="margin:8px 0">
+        <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allNode" onchange="toggleAll(this.checked)"> 全选</label>
+        <button class="danger small" onclick="releaseSelected()">批量释放选中 IP</button>
+        <span class="sub" style="margin:0">勾选后批量释放永久租约；节点删除后的孤儿租约同样在此列示并可选中释放。</span>
+      </div>
       <table>
-        <thead><tr><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:250px">操作</th></tr></thead>
+        <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:250px">操作</th></tr></thead>
         <tbody id="tb"></tbody>
       </table>
     </div>
     <div class="sub" style="margin-top:14px">提示：IP 分配为随机且永久绑定节点（租约）。删除节点后该客户端重连仍取回原 IP；如需换 IP 请先「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
-
-    <div class="section-title">IP 租约 <span class="count" id="leaseCount"></span></div>
-    <div class="card table-wrap" style="padding:8px 16px">
-      <div class="bar-actions" style="margin:8px 0">
-        <button class="danger small" onclick="releaseSelected()">批量释放选中</button>
-        <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allLease" onchange="toggleAll(this.checked)"> 全选</label>
-        <span class="sub" style="margin:0">租约永久有效；节点删除后仍保留，可在此多选批量释放。</span>
-      </div>
-      <table>
-        <thead><tr><th style="width:36px"></th><th>名称</th><th>虚拟 IP</th><th>节点状态</th><th>租约时间</th><th style="width:100px">操作</th></tr></thead>
-        <tbody id="leaseTb"></tbody>
-      </table>
-    </div>
   </div>
 </div>
 <script>
@@ -617,73 +609,82 @@ function doLogin(){
 function doLogout(){api('/api/admin/logout',{}).then(function(){show('login')})}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 function load(){
-  api('/api/admin/nodes').then(function(d){
+  Promise.all([api('/api/admin/nodes'),api('/api/admin/leases')]).then(function(arr){
+    var d=arr[0],ld=arr[1];
     if(d.error){show('login');return}
-    $('cidr').textContent='虚拟网段 '+d.cidr+' · 共 '+d.nodes.length+' 个节点';
-    var tb=$('tb');tb.innerHTML='';
+    var leases=(ld&&ld.leases)||[];
+    var byId={};d.nodes.forEach(function(n){byId[n.id]=n});
+    // 以租约为基础：在册节点显示节点详情，节点已删除的孤儿租约也保留在表中。
+    var rows=[];
+    leases.forEach(function(l){
+      var n=byId[l.id]||{};
+      rows.push({
+        id:l.id,name:l.name||n.name||l.id,ip:l.ip,
+        hasNode:!!byId[l.id],online:n.online||false,banned:n.banned||false,
+        platform:n.platform||'',observed:n.observed||'',
+        createdAt:n.created_at||l.created_at||'',lastSeen:n.last_seen||'',ageSec:n.age_sec||0
+      });
+    });
+    // 兼容极少数有节点但尚无租约的旧数据
     d.nodes.forEach(function(n){
+      if(!leases.some(function(l){return l.id===n.id})){
+        rows.push({id:n.id,name:n.name,ip:n.ip,hasNode:true,online:n.online,banned:n.banned,
+          platform:n.platform,observed:n.observed,createdAt:n.created_at,lastSeen:n.last_seen,ageSec:n.age_sec||0})
+      }
+    });
+    $('cidr').textContent='虚拟网段 '+d.cidr+' · 共 '+d.nodes.length+' 个节点 · '+rows.length+' 条租约';
+    rows.sort(function(a,b){
+      var x=a.ip.split('.').map(Number),y=b.ip.split('.').map(Number);
+      for(var i=0;i<4;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)-(y[i]||0)}
+      return 0
+    });
+    var tb=$('tb');tb.innerHTML='';$('allNode').checked=false;
+    rows.forEach(function(n){
       var tr=document.createElement('tr');
-      var age=n.age_sec||0;
+      var age=n.ageSec||0;
       var ageText=age<2?'刚刚':(age<60?age+' 秒前':(age<3600?Math.floor(age/60)+' 分钟前':Math.floor(age/3600)+' 小时前'));
-      tr.innerHTML='<td><span class="dot '+(n.online?'on':'off')+'"></span>'+(n.online?'在线':'离线')+'</td>'+
+      var state=!n.hasNode?'<span class="tag">节点已删除</span>':('<span class="dot '+(n.online?'on':'off')+'"></span>'+(n.online?'在线':'离线'));
+      tr.innerHTML='<td><input type="checkbox" class="node-chk" value="'+esc(n.id)+'"></td>'+
+        '<td>'+state+'</td>'+
         '<td>'+esc(n.name)+(n.banned?' <span class="tag">已禁用</span>':'')+'</td>'+
         '<td class="mono">'+esc(n.ip)+'</td>'+
-        '<td>'+esc(n.platform)+'</td>'+
+        '<td>'+esc(n.platform||'-')+'</td>'+
         '<td class="mono">'+esc(n.observed||'-')+'</td>'+
-        '<td>'+esc(n.created_at||'-')+'</td>'+
-        '<td>'+esc(n.last_seen||'-')+(n.last_seen?' <span class="sub">('+ageText+')</span>':'')+'</td>'+
+        '<td>'+esc(n.createdAt||'-')+'</td>'+
+        '<td>'+esc(n.lastSeen||'-')+(n.lastSeen?' <span class="sub">('+ageText+')</span>':'')+'</td>'+
         '<td></td>';
       var td=tr.lastElementChild;
-      td.appendChild(btn('重命名',function(){
-        var v=prompt('新的节点名称',n.name); if(v===null)return;
-        act('rename',n.id,v)
-      }));
-      td.appendChild(btn('改IP',function(){
-        var v=prompt('新的虚拟 IP（网段 '+d.cidr+'）',n.ip); if(v===null)return;
-        act('setip',n.id,v.trim())
-      }));
-      td.appendChild(btn(n.banned?'启用':'禁用',function(){act('ban',n.id,n.banned?'0':'1')}));
+      if(n.hasNode){
+        td.appendChild(btn('重命名',function(){
+          var v=prompt('新的节点名称',n.name); if(v===null)return;
+          act('rename',n.id,v)
+        }));
+        td.appendChild(btn('改IP',function(){
+          var v=prompt('新的虚拟 IP（网段 '+d.cidr+'）',n.ip); if(v===null)return;
+          act('setip',n.id,v.trim())
+        }));
+        td.appendChild(btn(n.banned?'启用':'禁用',function(){act('ban',n.id,n.banned?'0':'1')}));
+      }
       td.appendChild(btn('释放IP',function(){
-        if(!confirm('确认释放节点 '+n.name+' 的永久租约？该客户端重连后会随机获得新 IP。'))return;
-        act('releaseip',n.id)
-      }));
-      td.appendChild(btn('删除',function(){
-        if(!confirm('确认删除节点 '+n.name+'？'))return;
-        act('delete',n.id)
-      },'danger'));
-      tb.appendChild(tr);
-    });
-    loadLeases()
-  })
-}
-function loadLeases(){
-  api('/api/admin/leases').then(function(d){
-    if(d.error)return
-    $('leaseCount').textContent='（共 '+d.leases.length+' 条）'
-    var tb=$('leaseTb');tb.innerHTML='';$('allLease').checked=false
-    d.leases.forEach(function(l){
-      var tr=document.createElement('tr')
-      var state=l.has_node?(l.online?'<span class="dot on"></span>在册·在线':'<span class="dot off"></span>在册·离线'):'<span class="tag">节点已删除</span>'
-      tr.innerHTML='<td><input type="checkbox" class="lease-chk" value="'+esc(l.id)+'"></td>'+
-        '<td>'+esc(l.name||l.id)+'</td>'+
-        '<td class="mono">'+esc(l.ip)+'</td>'+
-        '<td>'+state+'</td>'+
-        '<td>'+esc(l.created_at||'-')+'</td>'+
-        '<td></td>'
-      tr.lastElementChild.appendChild(btn('释放',function(){
-        if(!confirm('确认释放租约 '+esc(l.name||l.id)+' ('+l.ip+')？'))return
-        api('/api/admin/action',{action:'releaseips',ids:[l.id]}).then(function(r){
+        if(!confirm('确认释放 '+(n.hasNode?'节点 ':'租约 ')+n.name+' 的永久租约 '+n.ip+'？释放后 IP 回到随机地址池。'))return;
+        api('/api/admin/action',{action:'releaseips',ids:[n.id]}).then(function(r){
           if(r.error){alert(r.error);return}
           load()
         })
-      },'danger'))
-      tb.appendChild(tr)
-    })
+      },'danger'));
+      if(n.hasNode){
+        td.appendChild(btn('删除',function(){
+          if(!confirm('确认删除节点 '+n.name+'？（租约保留，可在表中释放）'))return;
+          act('delete',n.id)
+        },'danger'));
+      }
+      tb.appendChild(tr);
+    });
   })
 }
-function toggleAll(checked){document.querySelectorAll('.lease-chk').forEach(function(c){c.checked=checked})}
+function toggleAll(checked){document.querySelectorAll('.node-chk').forEach(function(c){c.checked=checked})}
 function releaseSelected(){
-  var ids=[];document.querySelectorAll('.lease-chk').forEach(function(c){if(c.checked)ids.push(c.value)})
+  var ids=[];document.querySelectorAll('.node-chk').forEach(function(c){if(c.checked)ids.push(c.value)})
   if(!ids.length){alert('请先勾选要释放的租约');return}
   if(!confirm('确认批量释放 '+ids.length+' 条租约？释放后 IP 将回到随机地址池。'))return
   api('/api/admin/action',{action:'releaseips',ids:ids}).then(function(d){

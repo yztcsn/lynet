@@ -157,6 +157,31 @@ func setAddress(name, cidr string) error {
 	if err != nil && !strings.Contains(string(out), "already") {
 		return fmt.Errorf("配置网卡地址失败: %v %s", err, strings.TrimSpace(string(out)))
 	}
+	// gateway=none 时 Windows 通常会生成 on-link 路由，但全新网卡/异常路由表下
+	// 可能缺失，导致"有虚拟 IP 却访问不了同网段其他节点"。显式加一条确保封包进入 Wintun。
+	// 与 C++ 客户端保持一致。
+	_ = addVirtualRoute(cidr, name)
+	return nil
+}
+
+// addVirtualRoute 为虚拟网段添加指向 Wintun 网卡的路由。
+func addVirtualRoute(cidr, name string) error {
+	_, ipnet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return err
+	}
+	winDir := os.Getenv("WINDIR")
+	if winDir == "" {
+		winDir = `C:\Windows`
+	}
+	netsh := winDir + `\System32\netsh.exe`
+	ones, _ := ipnet.Mask.Size()
+	route := ipnet.IP.String() + "/" + strconv.Itoa(ones)
+	out, err := hideRun(netsh, "interface", "ipv4", "add", "route", route,
+		"interface="+name, "metric=5", "store=active")
+	if err != nil && !strings.Contains(string(out), "already") && !strings.Contains(string(out), "已存在") {
+		return fmt.Errorf("添加虚拟网段路由失败: %v %s", err, strings.TrimSpace(string(out)))
+	}
 	return nil
 }
 

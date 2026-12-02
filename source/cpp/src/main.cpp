@@ -303,18 +303,38 @@ static bool isVirtualAddr(uint32_t addr32 /* 网络字节序 */) {
     return g_virtualMask && ((ntohl(addr32) & g_virtualMask) == g_virtualNet);
 }
 
+// getAdaptersBuf 用动态缓冲调用 GetAdaptersAddresses。
+// 固定 15KB 缓冲在装了 Hyper-V/VMware/WSL/Docker 的机器上会 ERROR_BUFFER_OVERFLOW
+// 并直接返回空，导致 localEndpoints 不上报私网地址、地址读回校验失败、物理网卡选错，
+// 表现为"同一 NAT 后的 Windows 节点互相无法直连，而 Linux 节点正常"。
+static vector<uint8_t> getAdaptersBuf() {
+    ULONG len = 0;
+    GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                         NULL, NULL, &len);
+    if (len < 15000) len = 15000;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        vector<uint8_t> buf(len + 4096);
+        ULONG ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                         NULL, (IP_ADAPTER_ADDRESSES*)buf.data(), &len);
+        if (ret == NO_ERROR) return buf;
+        if (ret != ERROR_BUFFER_OVERFLOW) break;
+    }
+    return vector<uint8_t>();
+}
+
 static vector<string> localEndpoints() {
     vector<string> out;
     vector<pair<uint32_t,uint32_t>> nets;
-    ULONG len = 15000;
-    vector<uint8_t> buf(len);
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL,
-                             (IP_ADAPTER_ADDRESSES*)buf.data(), &len) != NO_ERROR) return out;
+    vector<uint8_t> buf = getAdaptersBuf();
+    if (buf.empty()) return out;
     wstring ifaceW(g_cfg.iface.begin(), g_cfg.iface.end());
     for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
         // 跳过 lynet 自己的虚拟网卡：它的地址是隧道内部地址，
         // 当成打洞候选上报会让所有节点把流量发进隧道，形成自激环路。
-        if (a->FriendlyName && !_wcsicmp(a->FriendlyName, ifaceW.c_str())) continue;
+        // Wintun 的 FriendlyName 实际是 "<iface> Tunnel"，需前缀匹配。
+        if (a->FriendlyName && (!_wcsicmp(a->FriendlyName, ifaceW.c_str()) ||
+            (!wcsnicmp(a->FriendlyName, ifaceW.c_str(), ifaceW.size()) &&
+             wcsstr(a->FriendlyName + ifaceW.size(), L"Tunnel")))) continue;
         for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next) {
             sockaddr_in* sa = (sockaddr_in*)u->Address.lpSockaddr;
             if (sa->sin_family != AF_INET || sa->sin_addr.S_un.S_addr == INADDR_LOOPBACK) continue;
@@ -368,10 +388,8 @@ static void udpSendTo(const sockaddr_in& addr, const uint8_t* p, int n) {
 // adapterHasIPv4 读回检查网卡是否真的配上了指定 IPv4 地址。
 // netsh 返回 0 不代表配置生效（全新网卡首次初始化时可能静默失败）。
 static bool adapterHasIPv4(const string& iface, uint32_t wantAddr /* 网络字节序 */) {
-    ULONG len = 15000;
-    vector<uint8_t> buf(len);
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                             NULL, (IP_ADAPTER_ADDRESSES*)buf.data(), &len) != NO_ERROR) return false;
+    vector<uint8_t> buf = getAdaptersBuf();
+    if (buf.empty()) return false;
     wstring ifaceW(iface.begin(), iface.end());
     for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
         bool isOurs = (a->FriendlyName && !_wcsicmp(a->FriendlyName, ifaceW.c_str()));
@@ -431,10 +449,8 @@ static bool adapterHasGateway(IP_ADAPTER_ADDRESSES* a) {
 // 本身（注意 Wintun 的 FriendlyName 实际是 "<iface> Tunnel"），以及地址落在
 // 虚拟网段内的网卡。优先选有默认网关的网卡，避免多网卡虚拟机选错出口。
 static uint32_t primaryPhysicalIfIndex() {
-    ULONG len = 15000;
-    vector<uint8_t> buf(len);
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                             NULL, (IP_ADAPTER_ADDRESSES*)buf.data(), &len) != NO_ERROR) return 0;
+    vector<uint8_t> buf = getAdaptersBuf();
+    if (buf.empty()) return 0;
     wstring ifaceW(g_cfg.iface.begin(), g_cfg.iface.end());
     uint32_t fallback = 0;
     for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
@@ -475,10 +491,8 @@ static void bindOutboundInterface() {
 static uint32_t primaryPhysicalMtu() {
     uint32_t idx = primaryPhysicalIfIndex();
     if (!idx) return 0;
-    ULONG len = 15000;
-    vector<uint8_t> buf(len);
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                             NULL, (IP_ADAPTER_ADDRESSES*)buf.data(), &len) != NO_ERROR) return 0;
+    vector<uint8_t> buf = getAdaptersBuf();
+    if (buf.empty()) return 0;
     for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next)
         if (a->IfIndex == idx) return a->Mtu;
     return 0;
@@ -1357,7 +1371,7 @@ static int cliMain(int argc, char** argv) {
         bindAddr.sin_family = AF_INET; bindAddr.sin_addr.S_un.S_addr = htonl(INADDR_ANY); bindAddr.sin_port = htons(0);
         bind(s,(sockaddr*)&bindAddr,sizeof(bindAddr));
         if (idx) { uint32_t v = htonl(idx); setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char*)&v, sizeof(v)); }
-        const char* targets[] = {"YOUR_SERVER_IP","192.0.2.10","192.0.2.1","10.88.0.2"};
+        const char* targets[] = {"YOUR_SERVER_IP","192.168.2.40","192.168.2.1","10.88.0.2"};
         for (auto t : targets) {
             sockaddr_in sa; memset(&sa,0,sizeof(sa));
             sa.sin_family = AF_INET; sa.sin_port = htons(7789);

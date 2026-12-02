@@ -89,7 +89,9 @@ Remove-NetFirewallRule -DisplayName "lynet" -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName "lynet" -Direction Inbound -Program $Exe -Action Allow -Profile Any | Out-Null
 Remove-NetFirewallRule -DisplayName "lynet-udp" -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName "lynet-udp" -Direction Inbound -Protocol UDP -LocalPort $UdpPort -Action Allow -Profile Any | Out-Null
-Step "Firewall rules added"
+Remove-NetFirewallRule -DisplayName "lynet-icmp" -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "lynet-icmp" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any | Out-Null
+Step "Firewall rules added (program / UDP $UdpPort / ICMP)"
 
 $oldPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
 if ($oldPath -notlike "*$InstallDir*") {
@@ -100,6 +102,21 @@ $env:Path = "$env:Path;$InstallDir"
 
 if (-not $NoStart) {
     Invoke-Native schtasks @("/Run", "/TN", $TaskName)
+    # 等虚拟网卡出现。Wintun 的 FriendlyName 是 "lynet Tunnel"，需用通配符匹配，
+    # 否则网卡停在 Public（入站全拦），Windows 节点之间互相访问不了。
+    $realIface = "lynet Tunnel"
+    for ($i = 0; $i -lt 30; $i++) {
+        $ad = Get-NetAdapter -Name "lynet*" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ad) { $realIface = $ad.Name; if ($ad.Status -eq 'Up') { break } }
+        Start-Sleep -Seconds 1
+    }
+    try {
+        Set-NetConnectionProfile -InterfaceAlias $realIface -NetworkCategory Private -ErrorAction SilentlyContinue
+        New-NetFirewallRule -DisplayName "lynet-tun" -Direction Inbound -InterfaceAlias $realIface -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        Step "Adapter $realIface set to Private network with inbound allowed"
+    } catch {
+        Write-Host "[lynet] WARN: adapter firewall/category setup failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
     Start-Sleep -Seconds 6
     Step "Client started (headless, runs at boot)"
 }

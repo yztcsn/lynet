@@ -115,31 +115,37 @@ Step "已注册开机自启任务 $taskName（SYSTEM）"
 if (-not $NoStart) {
     Start-ScheduledTask -TaskName $taskName
 
-    # 首次运行时 Wintun 要装驱动，网卡可能十几秒后才出现
+    # 首次运行时 Wintun 要装驱动，网卡可能十几秒后才出现。
+    # 关键：Wintun 适配器的 FriendlyName 实际是 "<Iface> Tunnel"，
+    # 用 Get-NetAdapter -Name $Iface 精确匹配会找不到，导致网络分类与网卡防火墙规则被跳过，
+    # 网卡停留在 Public（入站全拦）——这正是 Windows 节点互相访问不了的原因之一。
     $adapter = $null
+    $realIface = $Iface
     for ($i = 0; $i -lt 40; $i++) {
-        $adapter = Get-NetAdapter -Name $Iface -ErrorAction SilentlyContinue
+        $adapter = Get-NetAdapter -Name "$Iface*" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($adapter) { $realIface = $adapter.Name }
         if ($adapter -and $adapter.Status -eq 'Up') { break }
         Start-Sleep -Seconds 1
     }
 
     if (-not $adapter) {
-        Warn "虚拟网卡 $Iface 未出现（Wintun 驱动可能需要重启，或以管理员手动运行一次 '& '$exe' run'）"
+        Warn "虚拟网卡 $Iface* 未出现（Wintun 驱动可能需要重启，或以管理员手动运行一次 '& '$exe' run'）"
+        $realIface = "$Iface Tunnel"
     } else {
-        Step "虚拟网卡 $Iface 已就绪"
+        Step "虚拟网卡 $realIface 已就绪"
 
         # 全新网卡默认被划入 Public（公用网络），入站全拦；改为 Private
         try {
-            Set-NetConnectionProfile -InterfaceAlias $Iface -NetworkCategory Private -ErrorAction SilentlyContinue
-            Step "已将 $Iface 归类为专用网络（放行内网入站）"
+            Set-NetConnectionProfile -InterfaceAlias $realIface -NetworkCategory Private -ErrorAction SilentlyContinue
+            Step "已将 $realIface 归类为专用网络（放行内网入站）"
         } catch {
             Warn "设置网络分类失败（可手动在『网络和共享中心』改为专用）：$($_.Exception.Message)"
         }
 
         # 现在网卡存在了，补上绑定接口的入站放行规则
         try {
-            New-NetFirewallRule -DisplayName 'lynet-cpp-tun' -Direction Inbound -InterfaceAlias $Iface -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
-            Step "已放行虚拟网卡 $Iface 的入站流量"
+            New-NetFirewallRule -DisplayName 'lynet-cpp-tun' -Direction Inbound -InterfaceAlias $realIface -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+            Step "已放行虚拟网卡 $realIface 的入站流量"
         } catch {
             Warn "虚拟网卡防火墙规则创建失败：$($_.Exception.Message)"
         }
@@ -148,7 +154,7 @@ if (-not $NoStart) {
     # 验证网卡实际 IP（不是 status.json 里服务端分配的值）
     Start-Sleep -Seconds 3
     $actualIp = $null
-    $addr = Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias $Iface -ErrorAction SilentlyContinue | Select-Object -First 1
+    $addr = Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias $realIface -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($addr) { $actualIp = $addr.IPAddress }
     & $exe status
     $ip = (& $exe ip 2>$null | Select-Object -First 1)
