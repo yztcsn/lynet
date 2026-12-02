@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cwchar>
+#include <cwctype>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -43,7 +44,7 @@ static const int TYPE_PUNCH = 1, TYPE_DATA = 2, TYPE_FAST = 3, TYPE_RAW = 4;
 static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5;
 
 struct Config {
-    string server = "YOUR_SERVER_IP:7788";
+    string server = "47.108.48.69:7788";
     string secret;
     string name = "DELL_CPP";
     string iface = "lynet";
@@ -202,6 +203,15 @@ static string httpPost(const string& server, const string& path, const string& b
     return resp;
 }
 
+// CandProbe 是单个候选地址的探测状态：first/alive/down 都是 tick 毫秒。
+// 私网候选连续无回包时会被降级（分数降到 0），让真正可达的公网地址接管。
+struct CandProbe {
+    uint64_t first = 0;
+    uint64_t alive = 0;
+    uint64_t down = 0;
+    bool logged = false;
+};
+
 struct Peer {
     uint8_t id[8] = {0};
     uint8_t pub[32] = {0};
@@ -214,6 +224,7 @@ struct Peer {
     uint32_t seq = 0;
     uint64_t lastRecv = 0, lastSend = 0;
     vector<sockaddr_in> cands;
+    map<uint64_t, CandProbe> probe;   // 候选地址 -> 探测状态（受 g_peerMu 保护）
     uint8_t key[32] = {0};
     uint8_t fastKey[32] = {0};
     uint8_t mask[20] = {0};
@@ -322,6 +333,38 @@ static vector<uint8_t> getAdaptersBuf() {
     return vector<uint8_t>();
 }
 
+// isVirtualIfaceName 判断网卡是否是虚拟/隧道网卡（ZeroTier / Docker / VMware
+// VMnet / Hyper-V / WSL / VirtualBox / WireGuard 等）。
+// 这些网卡上的 IPv4 地址只在其各自的虚拟网络内部有效，不是公网或普通局域网
+// 可达的 UDP 地址。一旦上报给服务端，所有对端都会拿到一条"看着很近、其实是
+// 黑洞"的候选：打洞包永远没有回包，直连状态长期为"否"。更隐蔽的危害是它会被
+// 算进 g_localNets，让 endpointScore() 把对端同网段的虚拟地址误判成"同一局域网"
+// （优先级 3），压过真正可达的公网地址（1），把流量牢牢钉死在死路上。
+static bool isVirtualIfaceName(const wchar_t* name) {
+    if (!name || !*name) return false;
+    wstring s(name);
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    static const wchar_t* prefixes[] = {
+        L"zerotier", L"zt", L"vethernet", L"vmware", L"vmnet", L"virtualbox",
+        L"vbox", L"docker", L"br-", L"veth", L"virbr", L"lxcbr", L"cni",
+        L"flannel", L"kube", L"tap", L"tun", L"wg", L"wintun", L"openvpn",
+        L"wireguard", L"tailscale", L"isatap", L"teredo", L"npcap",
+        L"loopback", L"bluetooth", L"hamachi", L"radmin"
+    };
+    for (const wchar_t* p : prefixes) {
+        size_t n = wcslen(p);
+        if (s.size() >= n && s.compare(0, n, p) == 0) return true;
+    }
+    // 覆盖名称里带括号/后缀的情况，如 "Ethernet 2 (ZeroTier One)"。
+    static const wchar_t* keywords[] = {
+        L"zerotier", L"vethernet", L"virtualbox", L"hyper-v", L"vmware",
+        L"docker", L"wsl", L"wireguard", L"openvpn", L"tailscale"
+    };
+    for (const wchar_t* k : keywords)
+        if (s.find(k) != wstring::npos) return true;
+    return false;
+}
+
 static vector<string> localEndpoints() {
     vector<string> out;
     vector<pair<uint32_t,uint32_t>> nets;
@@ -335,6 +378,8 @@ static vector<string> localEndpoints() {
         if (a->FriendlyName && (!_wcsicmp(a->FriendlyName, ifaceW.c_str()) ||
             (!wcsnicmp(a->FriendlyName, ifaceW.c_str(), ifaceW.size()) &&
              wcsstr(a->FriendlyName + ifaceW.size(), L"Tunnel")))) continue;
+        // 跳过虚拟网卡：其地址只在虚拟网络内部有效，上报后会让对端朝黑洞打洞。
+        if (a->FriendlyName && isVirtualIfaceName(a->FriendlyName)) continue;
         for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next) {
             sockaddr_in* sa = (sockaddr_in*)u->Address.lpSockaddr;
             if (sa->sin_family != AF_INET || sa->sin_addr.S_un.S_addr == INADDR_LOOPBACK) continue;
@@ -460,6 +505,8 @@ static uint32_t primaryPhysicalIfIndex() {
         if (a->FriendlyName && (!_wcsicmp(a->FriendlyName, ifaceW.c_str()) ||
             (!wcsnicmp(a->FriendlyName, ifaceW.c_str(), ifaceW.size()) &&
              wcsstr(a->FriendlyName + ifaceW.size(), L"Tunnel")))) continue;
+        // 虚拟网卡不能当主出口：ZeroTier 之类会把默认路由劫走，选中它等于断网。
+        if (a->FriendlyName && isVirtualIfaceName(a->FriendlyName)) continue;
         bool hasPhysical = false;
         for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next) {
             sockaddr_in* sa = (sockaddr_in*)u->Address.lpSockaddr;
@@ -638,6 +685,54 @@ static int endpointScore(const sockaddr_in& a) {
     return 1;
 }
 
+// 私网候选无回包降级参数（与 Go 版一致）：连续 6 秒只有出包没有回包，
+// 就把该私网候选降到 0 分，让可达的公网地址（1 分）接管；30 秒后重试。
+// 多站点同用 192.168.1.0/24 时，对端上报的私网地址在本机看似"同网段"
+// （3/4 分）却只在对端本地可达，它长期霸占最高优先级正是
+// "有出包、零回包、直连永远为否"的成因。
+static const uint64_t PRIV_PROBE_TIMEOUT = 6000;
+static const uint64_t PRIV_PROBE_COOLDOWN = 30000;
+
+// 记录"刚朝该地址发过一次探测包"，连续无回包则降级。调用方必须持有 g_peerMu。
+static void noteProbeLocked(Peer& p, const sockaddr_in& a, uint64_t now) {
+    if (endpointScore(a) < 2) return; // 公网候选是兜底路径，不能降级
+    CandProbe& c = p.probe[packAddr(a)];
+    if (c.down) {
+        if (now < c.down) return;      // 冷却中，等冷却结束再重新评估
+        c.down = 0; c.first = now;     // 冷却结束，开启新一轮观察窗口
+    }
+    if (!c.first || c.alive > c.first) c.first = now;
+    if (now - c.first < PRIV_PROBE_TIMEOUT) return;
+    c.down = now + PRIV_PROBE_COOLDOWN;
+    if (!c.logged) {
+        c.logged = true;
+        printf("[peer %s] 私网候选 %s 连续 %llus 无回包，降级 %llus 优先走公网\n",
+               hexEncode(p.id, 8).c_str(), endpointString(a).c_str(),
+               (unsigned long long)(PRIV_PROBE_TIMEOUT / 1000),
+               (unsigned long long)(PRIV_PROBE_COOLDOWN / 1000));
+    }
+}
+
+// 记录该地址确实回过包（PONG 或真实数据），清除降级标记。调用方必须持有 g_peerMu。
+static void noteAliveLocked(Peer& p, const sockaddr_in& a, uint64_t now) {
+    auto it = p.probe.find(packAddr(a));
+    if (it == p.probe.end()) return;
+    it->second.alive = now;
+    it->second.down = 0;
+    it->second.first = now;
+    it->second.logged = false;
+}
+
+// 带降级的候选打分：已判定为黑洞的私网候选返回 0，低于任何公网地址。
+// 调用方必须持有 g_peerMu。
+static int scoreForLocked(Peer& p, const sockaddr_in& a, uint64_t now) {
+    int s = endpointScore(a);
+    if (s < 2) return s;
+    auto it = p.probe.find(packAddr(a));
+    if (it != p.probe.end() && it->second.down && now < it->second.down) return 0;
+    return s;
+}
+
 // 自环报文计数（供状态接口观察）
 static atomic<uint64_t> g_loopDrop(0);
 
@@ -790,8 +885,15 @@ static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) 
     // 发包线程 acquire 读到 hasActive=true 时其它字段必然已可见。
     if (!aloadb(pp->hasActive)) {
         if (!isCtl || isPong) {
+            int sc;
+            {
+                // 建立直连是一次性动作，允许加锁维护"无回包降级"状态。
+                lock_guard<recursive_mutex> lk(g_peerMu);
+                noteAliveLocked(*pp, from, now);
+                sc = scoreForLocked(*pp, from, now);
+            }
             astore(pp->activeKey, packAddr(from));
-            astori(pp->activeScore, endpointScore(from)); astore(pp->activeSeen, now);
+            astori(pp->activeScore, sc); astore(pp->activeSeen, now);
             astoreb(pp->hasActive, true);
         }
     } else if (aload(pp->activeKey) == packAddr(from)) {
@@ -800,7 +902,15 @@ static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) 
         if (!isCtl) astore(pp->activeSeen, now);
     } else {
         // 冷路径才计算分数：下载时该分支几乎不进入，避免每包遍历本地网段表。
-        int sc = endpointScore(from);
+        // 私网候选的降级状态需要加锁读写，因此合并在同一个临界区里完成。
+        int sc;
+        {
+            lock_guard<recursive_mutex> lk(g_peerMu);
+            // PONG 与真实数据都证明"我发出去、它回了"，用于清除降级标记；
+            // 必须在打分之前，刚恢复的地址要立刻拿回原本的优先级。
+            if (!isCtl || isPong) noteAliveLocked(*pp, from, now);
+            sc = scoreForLocked(*pp, from, now);
+        }
         uint64_t seen = aload(pp->activeSeen);
         bool take = isPong || (!isCtl && (seen == 0 || now - seen > 3000 || sc > aloadi(pp->activeScore)));
         if (take) {
@@ -862,24 +972,10 @@ static void streamHandle(Peer& p, const uint8_t* f, size_t n) {
     if (it != g_muxes.end()) it->second->handle(f, n);
 }
 
-// 线程绑核 + 提优先级：收发两个热线程绑到不同 CPU 核，避免互相抢占和
-// L1/L2 cache 抖动；16 核机器从 1 号核开始分配，给系统中断留出核 0。
-// 失败时静默回退到系统默认调度，不影响正确性。
-static atomic<int> g_coreSeq(0);
-static void bindHotThread(const char* name) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    SYSTEM_INFO si = {};
-    GetSystemInfo(&si);
-    DWORD n = si.dwNumberOfProcessors;
-    if (n < 2) return;
-    int idx = g_coreSeq.fetch_add(1, memory_order_relaxed);
-    DWORD core = 1 + (DWORD)idx % (n - 1);
-    SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << core);
-    printf("[thread] %s -> core %lu (priority above normal)\n", name, core);
-}
+// Thread affinity and priority tuning is intentionally disabled.
+// Default Windows scheduling avoids cross-thread I/O stalls.
 
 static void udpLoop() {
-    bindHotThread("udp");
     while (g_run) {
         char buf[65536];
         sockaddr_in from; int fl = sizeof(from);
@@ -967,6 +1063,17 @@ static bool sendKeep() {
             // 未直连才向全部候选发 PING，用 PONG 找出真正双向可达的路径。
             for (auto& c : p.cands) udpSendSafe(c, pp.data(), (int)pp.size());
             if (p.activeKey) udpSendSafe(addrFromKey(p.activeKey), pp.data(), (int)pp.size());
+            // 记录本轮已探测：私网候选连续 PRIV_PROBE_TIMEOUT 无回包即降级，
+            // 让真正可达的公网地址顶上来。
+            {
+                lock_guard<recursive_mutex> lk(g_peerMu);
+                auto it = g_peers.find(s.key);
+                if (it != g_peers.end()) {
+                    uint64_t t = GetTickCount64();
+                    for (auto& c : it->second.cands) noteProbeLocked(it->second, c, t);
+                    if (it->second.activeKey) noteProbeLocked(it->second, addrFromKey(it->second.activeKey), t);
+                }
+            }
         }
 
         if (s.healthy) {
@@ -1238,7 +1345,6 @@ static void processTunPacket(const BYTE* pkt, DWORD size) {
 }
 
 static void tunLoop() {
-    bindHotThread("tun");
     HANDLE ev = fnReadEvent(g_session);
     while (g_run) {
         bool any = false;
@@ -1371,7 +1477,7 @@ static int cliMain(int argc, char** argv) {
         bindAddr.sin_family = AF_INET; bindAddr.sin_addr.S_un.S_addr = htonl(INADDR_ANY); bindAddr.sin_port = htons(0);
         bind(s,(sockaddr*)&bindAddr,sizeof(bindAddr));
         if (idx) { uint32_t v = htonl(idx); setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char*)&v, sizeof(v)); }
-        const char* targets[] = {"YOUR_SERVER_IP","192.168.2.40","192.168.2.1","10.88.0.2"};
+        const char* targets[] = {"47.108.48.69","192.168.2.40","192.168.2.1","10.88.0.2"};
         for (auto t : targets) {
             sockaddr_in sa; memset(&sa,0,sizeof(sa));
             sa.sin_family = AF_INET; sa.sin_port = htons(7789);
