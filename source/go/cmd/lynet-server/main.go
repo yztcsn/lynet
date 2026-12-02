@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -66,7 +67,8 @@ type nodeState struct {
 }
 
 type state struct {
-	Nodes map[string]*nodeState `json:"nodes"`
+	Nodes  map[string]*nodeState `json:"nodes"`
+	Leases map[string]string     `json:"leases"` // nodeID -> IP，永久租约：节点注销/删除后 IP 仍归该 ID，直到管理员手动释放
 }
 
 type server struct {
@@ -254,7 +256,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 		return
 	}
 	if ns == nil {
-		ip, err := s.allocIPLocked()
+		ip, err := s.allocIPLocked(req.ID)
 		if err != nil {
 			s.mu.Unlock()
 			writeJSON(w, model.RegisterResp{Error: err.Error()})
@@ -302,7 +304,7 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	}
 	if !s.inCIDRLocked(ns.IP) {
 		// 网段调整过（例如为规避 ZeroTier 的 10.147.17.0/24 而迁移），把旧地址换成新网段内的地址
-		if newIP, err := s.allocIPLocked(); err == nil {
+		if newIP, err := s.allocIPLocked(req.ID); err == nil {
 			s.lg.Printf("节点 %s 的地址 %s 不在网段 %s 内，重新分配为 %s", ns.Name, ns.IP, s.cfg.CIDR, newIP)
 			ns.IP = newIP
 		}
@@ -376,25 +378,63 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request, body []byt
 	writeJSON(w, map[string]any{"count": len(out), "nodes": out})
 }
 
-func (s *server) allocIPLocked() (string, error) {
+// allocIPLocked 为新节点分配虚拟 IP。
+// 规则：1) 同一节点 ID 重连时优先复用其永久租约；2) 新节点从可用地址中随机取一个，
+// 而不是从 .2 开始顺序分配；3) 分配结果写入 Leases 永久保留，节点注销/删除后不回收。
+func (s *server) allocIPLocked(id string) (string, error) {
 	pfx, err := netip.ParsePrefix(s.cfg.CIDR)
 	if err != nil {
 		return "", err
 	}
 	base := pfx.Masked().Addr()
+
+	// 永久租约：同一 ID 之前分过的 IP 且仍在当前网段内，直接复用
+	if leased := s.st.Leases[id]; leased != "" {
+		if a, err := netip.ParseAddr(leased); err == nil && pfx.Contains(a) {
+			return leased, nil
+		}
+	}
+
+	// 汇总已被占用的地址：在线节点 + 全部永久租约
 	used := map[string]bool{}
 	for _, n := range s.st.Nodes {
 		used[n.IP] = true
 	}
+	for _, ip := range s.st.Leases {
+		used[ip] = true
+	}
+
 	b := base.As4()
 	limit := 1 << (32 - pfx.Bits())
-	for i := 2; i < limit-1; i++ {
+	// 可用区间 [2, limit-2]，即排除网络地址、base+1 保留位与广播地址。
+	span := limit - 3
+	if span <= 0 {
+		return "", errors.New("地址池太小，无法分配")
+	}
+	// 用 crypto/rand 生成随机偏移，从随机位置起环形扫描到第一个空闲地址，
+	// 保证分配结果分散、不按 .2/.3/.4 顺序增长。
+	offBig, err := rand.Int(rand.Reader, big.NewInt(int64(span)))
+	if err != nil {
+		return "", err
+	}
+	start := 2 + int(offBig.Int64())
+	for k := 0; k < span; k++ {
+		i := 2 + (start-2+k)%span
 		ip := netip.AddrFrom4([4]byte{b[0], b[1], byte(i >> 8), byte(i)})
 		if !used[ip.String()] {
+			if s.st.Leases == nil {
+				s.st.Leases = map[string]string{}
+			}
+			s.st.Leases[id] = ip.String()
 			return ip.String(), nil
 		}
 	}
 	return "", errors.New("地址池已耗尽")
+}
+
+// releaseLease 仅供管理端显式释放永久租约使用（客户端注销不会调用）。
+func (s *server) releaseLease(id string) {
+	delete(s.st.Leases, id)
 }
 
 // udpLoop 只观测客户端公网地址（供打洞）并回带观测结果，不转发任何节点间数据。
@@ -504,11 +544,19 @@ func (s *server) load() {
 	if st.Nodes == nil {
 		st.Nodes = map[string]*nodeState{}
 	}
+	// 老版本状态文件没有 leases：把当前在册节点的 IP 作为永久租约继承，
+	// 升级后这些 IP 不会被随机分配给新节点。
+	if st.Leases == nil {
+		st.Leases = map[string]string{}
+	}
 	s.st = &st
 	// 老版本状态文件可能没有 created_at：用已有的首次心跳记录补齐显示。
-	for _, n := range st.Nodes {
+	for id, n := range st.Nodes {
 		if n.CreatedAt == 0 && n.LastSeen > 0 {
 			n.CreatedAt = n.LastSeen
+		}
+		if n.IP != "" && st.Leases[id] == "" {
+			st.Leases[id] = n.IP
 		}
 	}
 }

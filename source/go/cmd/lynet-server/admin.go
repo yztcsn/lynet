@@ -345,15 +345,35 @@ func (s *server) applyActionLocked(action, id, value string) error {
 				return fmt.Errorf("IP 已被 %s 占用", on.Name)
 			}
 		}
+		// 永久租约也可能占用该 IP（节点离线/已删除但租约仍在）
+		for oid, leased := range s.st.Leases {
+			if oid != id && leased == ip.String() {
+				return fmt.Errorf("IP 已被节点 %s 的永久租约占用", oid)
+			}
+		}
 		old := ns.IP
 		ns.IP = ip.String()
+		if s.st.Leases == nil {
+			s.st.Leases = map[string]string{}
+		}
+		s.st.Leases[id] = ip.String()
 		s.lg.Printf("管理端：%s 的 IP 由 %s 改为 %s", id, old, ns.IP)
 	case "delete":
 		if ns == nil {
 			return fmt.Errorf("节点不存在")
 		}
+		// 永久租约：删除节点不释放 IP，同 ID 客户端重连仍取回原地址。
+		// 需要彻底回收时请先用「释放IP」操作。
 		delete(s.st.Nodes, id)
-		s.lg.Printf("管理端：删除节点 %s (%s)", ns.Name, id)
+		s.lg.Printf("管理端：删除节点 %s (%s)，IP %s 的租约保留", ns.Name, id, ns.IP)
+	case "releaseip":
+		// 显式释放永久租约；节点若在线，下一次注册会随机获得新地址
+		ip := s.st.Leases[id]
+		if ip == "" {
+			return fmt.Errorf("该节点没有永久租约")
+		}
+		s.releaseLease(id)
+		s.lg.Printf("管理端：释放节点 %s (%s) 的永久租约 %s", ns.Name, id, ip)
 	case "ban":
 		if ns == nil {
 			return fmt.Errorf("节点不存在")
@@ -461,7 +481,7 @@ th{color:#8b98ad;font-weight:500;font-size:12px}
         <tbody id="tb"></tbody>
       </table>
     </div>
-    <div class="sub" style="margin-top:14px">提示：删除节点后该客户端会重新注册；如需彻底拒绝，请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
+    <div class="sub" style="margin-top:14px">提示：IP 分配为随机且永久绑定节点（租约）。删除节点后该客户端重连仍取回原 IP；如需换 IP 请先「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
   </div>
 </div>
 <script>
@@ -514,6 +534,10 @@ function load(){
         act('setip',n.id,v.trim())
       }));
       td.appendChild(btn(n.banned?'启用':'禁用',function(){act('ban',n.id,n.banned?'0':'1')}));
+      td.appendChild(btn('释放IP',function(){
+        if(!confirm('确认释放节点 '+n.name+' 的永久租约？该客户端重连后会随机获得新 IP。'))return;
+        act('releaseip',n.id)
+      }));
       td.appendChild(btn('删除',function(){
         if(!confirm('确认删除节点 '+n.name+'？'))return;
         act('delete',n.id)

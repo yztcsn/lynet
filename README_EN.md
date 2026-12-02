@@ -19,7 +19,7 @@ The public server is only a **signaling / heartbeat server**: node registration,
 - **Self-hosted server supported** — use the author's public heartbeat server out of the box (only a server address is required and the network secret is fetched automatically), or deploy your own private server as described in section 3.
 - **End-to-end encryption** — X25519 static keypair, HKDF-SHA256 session keys, AES-256-GCM packet authentication; optional full-encryption mode.
 - **Automatic NAT hole-punching** — LAN addresses preferred for peers behind the same NAT, reflexive addresses for the rest; keepalives and automatic re-punching.
-- **Web admin UI** (self-hosted server) — rename nodes, reassign virtual IPs, disable/delete nodes; metadata only, no traffic capability.
+- **Web admin UI** (self-hosted server) — rename nodes, change/release virtual IPs, disable/delete nodes; metadata only, no traffic capability.
 - **Cross-platform** — Linux (amd64 / arm64), Windows (C++ build / headless Go build).
 - **Single-binary deployment** — no third-party runtime dependencies.
 
@@ -54,7 +54,7 @@ When the "direct" column reads "yes", the P2P tunnel is up. From then on `ssh ro
 
 ### 3. Notes about the public heartbeat server
 
-- Default subnet is `10.88.0.0/16`, addresses assigned from `10.88.0.2` upward;
+- Default subnet is `10.88.0.0/16`; a new node gets a **randomly assigned** virtual IP with a **permanent lease**: reinstall/reconnect keeps the same IP and it is never recycled to another node. Use the web admin's "Release IP" or "Change IP" to reassign;
 - `open_join` is enabled on the server — anyone who knows the address can `GET /api/join` and obtain the secret. **This means all nodes on the same heartbeat server can see and reach each other.** If you run sensitive services, restrict sources with your OS firewall;
 - The server sees node metadata (name, virtual IP, public endpoint) but **never sees or carries your application traffic**;
 - For a fully private network (own subnet, own secret, own admin panel), host your own server as described in section 3.
@@ -142,7 +142,7 @@ lynet-server logs 100    # last 100 log lines
 lynet-server version
 ```
 
-The web panel can rename nodes, reassign virtual IPs (hot-applied within 10 seconds), and disable/delete nodes. It **only exposes metadata and has no traffic-forwarding capability**.
+The web panel can rename nodes, change IPs, release IP leases (hot-applied within 10 seconds), and disable/delete nodes. IPs are randomly assigned and permanently bound to a node ID; deleting a node keeps its lease — use "Release IP" to reclaim it. It **only exposes metadata and has no traffic-forwarding capability**.
 
 ### Pointing clients at your server
 
