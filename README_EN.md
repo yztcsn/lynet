@@ -1,0 +1,205 @@
+# lynet Virtual LAN — Site-to-Site Networking
+
+> Self-hosted server supported (or use the author's heartbeat server out of the box). No relay. No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack.
+>
+> 中文: [README.md](README.md) · Русский: [README_RU.md](README_RU.md)
+
+lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
+
+The public server is only a **signaling / heartbeat server**: node registration, virtual IP allocation, address exchange and NAT hole-punching. It contains **no data-forwarding code path** — even a fully compromised server cannot see or relay your traffic. If hole-punching fails, the peers simply stay disconnected; there is no automatic fallback to a relay.
+
+## Key Features
+
+- **Pure P2P, zero server-side relay** — the server only handles registration, heartbeat, address exchange and punch signaling.
+- **Real virtual adapter** — Wintun on Windows, kernel TUN on Linux. Just `ping 10.88.x.y`, `ssh`, or browse `http://10.88.x.y:port`; no SOCKS5 proxy or port mapping needed.
+- **Self-hosted server supported** — use the author's public heartbeat server out of the box (only a server address is required and the network secret is fetched automatically), or deploy your own private server as described in section 3.
+- **End-to-end encryption** — X25519 static keypair, HKDF-SHA256 session keys, AES-256-GCM packet authentication; optional full-encryption mode.
+- **Automatic NAT hole-punching** — LAN addresses preferred for peers behind the same NAT, reflexive addresses for the rest; keepalives and automatic re-punching.
+- **Web admin UI** (self-hosted server) — rename nodes, reassign virtual IPs, disable/delete nodes; metadata only, no traffic capability.
+- **Cross-platform** — Linux (amd64 / arm64), Windows (C++ build / headless Go build).
+- **Single-binary deployment** — no third-party runtime dependencies.
+
+---
+
+## 1. Quick Start: Self-Hosted Server Supported
+
+**The author's heartbeat server is used by default, ready out of the box.** You don't need to buy a server, file ICP filings, or open any inbound ports. The author's public heartbeat server only helps you and your peers **find each other** (route / address discovery); the actual data travels directly between your machines. For a fully private network, deploy your own server as described in section 3.
+
+### 1. Join the network
+
+Install the client on every machine (Windows shown here; see section 3 for Linux):
+
+1. Grab the whole `client/windows-go-headless/` (headless) or `client/windows-cpp/` (C++) directory from this repository;
+2. Right-click `install.bat` → **Run as administrator**;
+3. The server address `47.108.48.69:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
+
+> Want a different server? Edit one line at the top of `install.bat`:
+> ```bat
+> set "SERVER=47.108.48.69:7788"
+> ```
+
+### 2. Verify
+
+```powershell
+lynet ip        # local virtual IP, e.g. 10.88.0.5
+lynet peers     # peer list: virtual IP / platform / direct / RTT
+ping 10.88.0.6  # a peer's virtual IP
+```
+
+When the "direct" column reads "yes", the P2P tunnel is up. From then on `ssh root@10.88.0.6` or `http://10.88.0.6:8080` works exactly like a LAN.
+
+### 3. Notes about the public heartbeat server
+
+- Default subnet is `10.88.0.0/16`, addresses assigned from `10.88.0.2` upward;
+- `open_join` is enabled on the server — anyone who knows the address can `GET /api/join` and obtain the secret. **This means all nodes on the same heartbeat server can see and reach each other.** If you run sensitive services, restrict sources with your OS firewall;
+- The server sees node metadata (name, virtual IP, public endpoint) but **never sees or carries your application traffic**;
+- For a fully private network (own subnet, own secret, own admin panel), host your own server as described in section 3.
+
+---
+
+## 2. Windows Clients
+
+Two preconfigured builds are included; **both only need the SERVER line in `install.bat` changed, then double-click to install**:
+
+| Directory | Build | Autostart | UI |
+| --- | --- | --- | --- |
+| `client/windows-go-headless/` | Go, headless (recommended for fleet deployment) | SYSTEM scheduled task at boot (session 0) | No window, no tray |
+| `client/windows-cpp/` | C++, lower CPU usage | SYSTEM scheduled task at boot | No tray |
+
+Both will:
+- fetch the network secret from `http://<SERVER>/api/join` automatically (pass `-Secret` in `install.ps1` if `open_join` is disabled);
+- use the computer name as the node name, create a `lynet` Wintun adapter (MTU 1400);
+- allow the program / UDP 7789 / ICMP inbound, and mark the adapter as a private network;
+- register a SYSTEM scheduled task with automatic restart on failure.
+
+**Install**: right-click `install.bat` → Run as administrator.
+**Uninstall**: right-click `uninstall.bat` → Run as administrator. Config and node identity under `C:\ProgramData\lynet` are kept by default (identity survives reinstall). For a complete cleanup:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File uninstall.ps1 -RemoveConfig
+```
+
+**Common commands** (the install directory is added to the system PATH):
+
+```powershell
+lynet status     # local virtual IP, server connectivity, online peers
+lynet peers      # peer list and direct-connect status
+lynet ip         # print only the virtual IP
+lynet restart    # restart the client
+```
+
+> Note: the uninstaller intentionally leaves the Wintun adapter `lynet` in place (to avoid removing another client's adapter). Remove it manually in Device Manager if needed.
+
+---
+
+## 3. Self-Hosting the Server (Optional)
+
+For a fully private network, install the signaling server on a Linux box with a public IP:
+
+```bash
+# amd64 / arm64 binaries are in server/linux/
+cd server/linux
+sudo bash install.sh server
+```
+
+The installer:
+- generates a random network secret (or use `-k <secret>`), stored in `/etc/lynet/server.json`;
+- registers the `lynet-server` systemd service (boot autostart, auto-restart);
+- tunes UDP buffers via `/etc/sysctl.d/99-lynet.conf`;
+- opens **7788 TCP + UDP** (registration / heartbeat / punch signaling) and **19999 TCP** (web admin);
+- uses subnet `10.88.0.0/16` by default.
+
+At the end it prints the network secret and `http://<public-ip>:19999`. **Create the admin account on first visit.**
+
+### Server management
+
+```bash
+lynet-server status      # status + online peers
+lynet-server nodes       # node table
+lynet-server restart     # restart
+lynet-server logs 100    # last 100 log lines
+lynet-server version
+```
+
+The web panel can rename nodes, reassign virtual IPs (hot-applied within 10 seconds), and disable/delete nodes. It **only exposes metadata and has no traffic-forwarding capability**.
+
+### Pointing clients at your server
+
+Change `SERVER` in `install.bat` to `your-public-ip:7788`. If you disabled `open_join` (add `"open_join": false` to `/etc/lynet/server.json`), also pass `-Secret <your-secret>` in `install.ps1`.
+
+Linux client:
+
+```bash
+bash install.sh client -s <your-server-ip>        # only the address is needed
+bash install.sh client -s <ip> -k <secret>        # when open_join is off
+```
+
+---
+
+## 4. How It Works
+
+1. **Registration** — the client registers with the network secret and receives a virtual IP; identity is an X25519 static keypair in `identity.json`.
+2. **Heartbeat** — the client periodically syncs the peer list and candidate addresses; the server records each node's public `IP:port` (NAT mapping).
+3. **Hole-punching** — both sides send encrypted punch packets to each other's candidates; a decryptable reply confirms a direct link, followed by periodic keepalives.
+4. **No relay** — if punching fails, peers stay disconnected (`lynet peers` shows "no"). There is no forwarding path in the server.
+5. **Data plane** — kernel TUN (Linux) / Wintun (Windows) exchanges raw IP packets; headers carry magic / version / type / node IDs / nonce.
+6. **Encryption** — session key = X25519(local private, peer public) → HKDF-SHA256; full AES-256-GCM by default; `raw_mode` / `fast_mode` trade encryption for lower CPU (see section 5).
+
+## 5. Defaults and Performance
+
+| Item | Default | Notes |
+| --- | --- | --- |
+| Subnet | `10.88.0.0/16` | Must not overlap existing networks or ZeroTier subnets |
+| MTU | `1400` | Keep both ends equal; do not exceed 1420 on plain 1500 Ethernet |
+| Node port | `7788` | TCP registration/heartbeat + UDP punch signaling, same port |
+| Client listen | `7789` | UDP |
+| Web admin | `19999` | Self-hosted server only |
+| UDP buffers | 16 MiB | sysctl tuning applied by the installer |
+| `raw_mode` | `true` | Cleartext header after negotiation, lowest CPU; `false` restores full encryption |
+| `fast_mode` | `true` | Payload unencrypted, header authenticated only; falls back with older peers |
+| `blocked_ports` | `[9993]` | Prevents traffic loops with ZeroTier |
+
+> If your ZeroTier also uses `10.88.x`, change `cidr` in the server's `server.json` (e.g. `10.99.0.0/16`) and restart.
+
+## 6. FAQ
+
+**Q: Can I use it without a public IP / behind NAT?**
+Yes — that's the design goal. Clients connect out to the heartbeat server and punch through to peers; no inbound port needs to be opened.
+
+**Q: Can the server see my traffic or act as a jump host?**
+No. There is no forwarding path in the server code; it only handles registration, heartbeat and address exchange. Failed punching means no connection.
+
+**Q: `lynet peers` always says "no"?**
+Symmetric NAT on both ends (some 4G/5G or corporate egress) cannot be punched — an inherent limit of pure P2P. For peers behind the same NAT, check whether your router supports NAT hairpinning.
+
+**Q: I get an IP but can't ping peers?**
+Check the OS firewall allows ICMP and the `lynet` adapter. The Windows installer handles this, but a brand-new adapter may be classified as "Public" — change it to "Private".
+
+**Q: Does it conflict with ZeroTier / Tailscale?**
+No — lynet uses its own virtual adapter. Only subnet overlap is a risk; see section 5.
+
+**Q: What happens if the heartbeat server goes down?**
+Existing direct links keep working (data never traverses the server). Nodes re-register automatically once it recovers.
+
+## 7. Repository Layout
+
+```
+github_release/
+├── README.md / README_EN.md / README_RU.md
+├── server/linux/                   # self-hosted server (optional)
+│   ├── lynet-server-linux-amd64
+│   ├── lynet-server-linux-arm64
+│   ├── install.sh
+│   └── uninstall.sh
+└── client/
+    ├── windows-cpp/                # C++ client (SERVER preconfigured)
+    └── windows-go-headless/        # headless Go client (SERVER preconfigured)
+```
+
+## 8. License and Disclaimer
+
+Provided "as is", without warranty of any kind. Users should evaluate suitability for their own network environment and comply with local laws. The author's public heartbeat server is a convenience service with no guarantee of availability, stability or security; self-hosting is recommended for production.
+
+---
+
+**Project**: lynet Virtual LAN — Site-to-Site Networking · **GitHub**: yztcsn
