@@ -50,6 +50,9 @@ C++ 版是绿色版，无需编译环境。两种安装方式：
 
 同时装了 Go 版（其 `lynet.exe` 也在 PATH 中）时，`.exe` 优先于 `.cmd`，`lynet` 会指向 Go 客户端；此时用 `lynetc` 明确调用 C++ 客户端。包装脚本内部切到 UTF-8 代码页并在退出后恢复，避免中文乱码影响后续命令。
 
+**开始菜单入口**：安装会在 `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\` 下放一个 `lynet.cmd`，按 Win 键输入 `lynet` 回车即可打开状态窗口（显示虚拟 IP、在线对端、网卡是否就绪，并停留等待按键）。卸载时一并删除。
+
+
 > 选路说明：同一 NAT 下的节点，服务端会同时下发公网观测地址和私网 local 地址。客户端不再按静态网段分数死守某个地址——活跃路径超过 3 秒无回包即切换到实际能回包的地址，并同时向所有候选发散打洞包；服务端下发的离线节点历史地址不再加入候选（这些地址是黑洞且私网分数高，会造成"有 IP 但 ping 不通对端"）。`lynet-cpp.exe peers` 的"直连/对端地址"列可用于确认实际使用的路径。
 **卸载**：右键 `uninstall.bat` → 以管理员身份运行，自动停止进程与计划任务、删除防火墙规则及程序目录，默认保留 `C:\ProgramData\lynet` 的配置与节点身份（重装后身份不变）。需要彻底清理时运行 `powershell -ExecutionPolicy Bypass -File uninstall.ps1 -RemoveConfig`。
 
