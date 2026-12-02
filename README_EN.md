@@ -3,6 +3,8 @@
 > Self-hosted server supported (or use the author's heartbeat server out of the box). No relay. No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack.
 >
 > 中文: [README.md](README.md) · Русский: [README_RU.md](README_RU.md)
+>
+> Comparison with Tailscale / ZeroTier / WireGuard / EasyTier: [中文](COMPARISON.md) · [English](COMPARISON_EN.md) · [Русский](COMPARISON_RU.md)
 
 lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
 
@@ -204,6 +206,7 @@ Existing direct links keep working (data never traverses the server). Nodes re-r
 ```
 github_release/
 ├── README.md / README_EN.md / README_RU.md
+├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # comparison with similar tools
 ├── server/linux/                   # self-hosted server (optional)
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64
