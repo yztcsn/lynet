@@ -65,6 +65,7 @@ lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]
 - Raw / 全加密 / Fast 三种报文的收发
 - `blocked_ports` 双向过滤
 - 多路径评分与切换、12 秒直连超时、Ping/Pong RTT
+- 私网候选无回包自动降级（6 秒无 PONG/数据即降 30 秒，让公网地址接管）
 - Wintun 收发与 IP/MTU 自动配置
 - 控制接口 11079、status.json、CLI 子命令
 - proxy 模式：SOCKS5 CONNECT、TCP 端口映射、InnerStream 可靠流框架
@@ -84,6 +85,18 @@ lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]
 
 `status.json` 新增 `rx_pkts` / `tx_pkts` / `udp_drop` / `tun_drop` / `local_nets`
 便于验证：正常传输时两个 drop 应长期为 0，`local_nets` 应保持个位数且不随时间增长。
+
+## 直连一直显示「否」修复
+
+多个站点常用同一私网段（典型都是 `192.168.1.0/24`）。对端上报的私网地址在本机
+看起来「同网段」（评分 3/4），但它只在对端本地可达，我们发的包全部进黑洞，该候选
+却长期占着最高优先级。现在每个候选地址都记录「最近一次探测 / 最近一次回包」：
+
+- 私网候选连续 **6 秒**只有出包、没有 PONG 或真实数据，评分降到 **0**（低于任何
+  公网地址 1 分），公网地址因此可以接管；
+- 降级只持续 **30 秒**，到期重新给机会，链路恢复后收到 PONG/数据即刻恢复原分数；
+- 公网候选永不降级（它是兜底路径）；日志会打印
+  `私网候选 x.x.x.x:port 连续 6s 无回包，降级 30s 优先走公网`。
 
 ## 实测
 
