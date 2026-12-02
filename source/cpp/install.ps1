@@ -45,6 +45,39 @@ Disable-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | Out-Nu
 Copy-Item -Path (Join-Path $srcDir '*') -Destination $installDir -Force
 Step "程序已安装到 $installDir"
 
+# 快捷命令：安装目录写入系统 PATH，并生成 lynet / lynetc 两个包装脚本。
+#    可执行文件本身叫 lynet-cpp.exe，包装脚本让命令行可以直接敲 `lynet status`。
+#    lynetc 用于同时装了 Go 版（PATH 里已有 lynet.exe）时明确调用 C++ 客户端。
+#    包装脚本里切换控制台代码页到 65001，否则中文输出在 GBK 窗口下是乱码。
+$shimBody = @'
+@echo off
+setlocal
+for /f "tokens=2 delims=:" %%a in ('chcp') do set "_cp=%%a"
+chcp 65001 >nul
+"%~dp0lynet-cpp.exe" %*
+set "_rc=%ERRORLEVEL%"
+chcp %_cp% >nul
+exit /b %_rc%
+'@
+$shimBody = $shimBody -replace "`r?`n", "`r`n"
+foreach ($n in @('lynet', 'lynetc')) {
+    [IO.File]::WriteAllText((Join-Path $installDir "$n.cmd"), $shimBody, (New-Object Text.ASCIIEncoding))
+}
+
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+if (-not $machinePath) { $machinePath = '' }
+$already = $machinePath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ieq $installDir.TrimEnd('\') }
+if (-not $already) {
+    $trimmed = $machinePath.TrimEnd(';')
+    $newPath = if ($trimmed) { "$trimmed;$installDir" } else { $installDir }
+    [Environment]::SetEnvironmentVariable('Path', $newPath, 'Machine')
+    Step "已将 $installDir 加入系统 PATH（新开的命令行窗口生效）"
+} else {
+    Step "$installDir 已在系统 PATH 中"
+}
+# 让当前会话立即可用，安装末尾的自检也能走短命令
+$env:Path = "$env:Path;$installDir"
+
 # 2) 配置：已有配置保留；新配置自动向服务端 /api/join 领取密钥
 if (-not (Test-Path $cfg)) {
     $join = $null
@@ -202,7 +235,8 @@ if (-not $NoStart) {
 Write-Host ""
 Write-Host "  安装目录：$installDir" -ForegroundColor Cyan
 Write-Host "  配置文件：$cfg" -ForegroundColor Cyan
-Write-Host "  查看节点：& '$exe' peers" -ForegroundColor Cyan
+Write-Host "  快捷命令：lynet status | peers | ip | restart（已加入 PATH，新开窗口生效）" -ForegroundColor Cyan
+Write-Host "  命令别名：lynetc（与 Go 版共存时用于指定 C++ 客户端）" -ForegroundColor Cyan
 Write-Host "  卸载：右键 uninstall.bat 以管理员运行（彻底清理加 -RemoveConfig）" -ForegroundColor Cyan
 Write-Host ""
 Step "安装完成"
