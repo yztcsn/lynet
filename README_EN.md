@@ -54,7 +54,7 @@ When the "direct" column reads "yes", the P2P tunnel is up. From then on `ssh ro
 
 ### 3. Notes about the public heartbeat server
 
-- Default subnet is `10.88.0.0/16`; a new node gets a **randomly assigned** virtual IP with a **permanent lease**: reinstall/reconnect keeps the same IP and it is never recycled to another node. Use the web admin's "Release IP" or "Change IP" to reassign;
+- Default subnet is `10.88.0.0/16`; a new node gets a **randomly assigned** virtual IP, packed per /24: `10.88.0.x` fills up first, then `10.88.1.x`. Leases are **no longer permanent** — deleting a node releases its IP immediately, and nodes offline for more than 7 days are reclaimed automatically (`lease_ttl_hours` is configurable). The IP is still kept across reconnects. Use the web admin's "Release IP" or "Change IP" to reassign;
 - `open_join` is enabled on the server — anyone who knows the address can `GET /api/join` and obtain the secret. **This means all nodes on the same heartbeat server can see and reach each other.** If you run sensitive services, restrict sources with your OS firewall;
 - The server sees node metadata (name, virtual IP, public endpoint) but **never sees or carries your application traffic**;
 - For a fully private network (own subnet, own secret, own admin panel), host your own server as described in section 3.
@@ -142,7 +142,7 @@ lynet-server logs 100    # last 100 log lines
 lynet-server version
 ```
 
-The web panel can rename nodes, change IPs, disable/delete nodes, and has a dedicated **IP Leases** view: it lists every lease (including orphaned leases whose node was deleted) with checkboxes for **multi-select batch release** (hot-applied within 10 seconds). IPs are randomly assigned and permanently bound to a node ID; deleting a node keeps its lease — release it from the lease list to reclaim it. It **only exposes metadata and has no traffic-forwarding capability**.
+The web panel can rename nodes, change IPs, disable/delete nodes, and supports **multi-select batch IP release** right in the node table (hot-applied within 10 seconds). IPs are assigned randomly within packed /24 blocks; leases are no longer permanent — deleting a node frees the address, and nodes offline for over 7 days are cleaned up together with their leases. It **only exposes metadata and has no traffic-forwarding capability**.
 
 ### Pointing clients at your server
 
