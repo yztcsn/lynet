@@ -35,6 +35,21 @@ C++ 版是绿色版，无需编译环境。两种安装方式：
 也可用命令行指定：`powershell -ExecutionPolicy Bypass -File install.ps1 -Server YOUR_SERVER_IP:7788`；服务端关闭了免密钥加入时追加 `-Secret <密钥>`。
 安装结束会自动做连通性自检（挑一个在线节点 ping），并打印 `网卡就绪` 状态。`lynet-cpp.exe status` 新增 `tun_ready` 字段：为"否"表示虚拟网卡地址读回校验失败（多见于 Wintun 驱动首次安装未生效，需重启或管理员手动跑一次），此时虚拟网络不可用——即使 status 里能看到虚拟 IP。
 
+
+**快捷命令（安装脚本自动配置）**
+
+安装会把 `C:\Program Files\lynet-cpp` 写入系统 PATH，并在该目录生成 `lynet.cmd` / `lynetc.cmd` 两个包装脚本。**新开一个命令行窗口**（cmd 或 PowerShell）即可直接使用短命令：
+
+| 命令 | 作用 |
+|---|---|
+| `lynet status` | 运行状态、虚拟 IP、在线对端数、网卡是否就绪 |
+| `lynet peers` | 对端列表与「直连 / RTT / 对端地址」 |
+| `lynet ip` | 本机虚拟 IP |
+| `lynet restart` | 重启客户端进程 |
+| `lynet run` | 前台运行（调试用，Ctrl+C 退出） |
+
+同时装了 Go 版（其 `lynet.exe` 也在 PATH 中）时，`.exe` 优先于 `.cmd`，`lynet` 会指向 Go 客户端；此时用 `lynetc` 明确调用 C++ 客户端。包装脚本内部切到 UTF-8 代码页并在退出后恢复，避免中文乱码影响后续命令。
+
 > 选路说明：同一 NAT 下的节点，服务端会同时下发公网观测地址和私网 local 地址。客户端不再按静态网段分数死守某个地址——活跃路径超过 3 秒无回包即切换到实际能回包的地址，并同时向所有候选发散打洞包；服务端下发的离线节点历史地址不再加入候选（这些地址是黑洞且私网分数高，会造成"有 IP 但 ping 不通对端"）。`lynet-cpp.exe peers` 的"直连/对端地址"列可用于确认实际使用的路径。
 **卸载**：右键 `uninstall.bat` → 以管理员身份运行，自动停止进程与计划任务、删除防火墙规则及程序目录，默认保留 `C:\ProgramData\lynet` 的配置与节点身份（重装后身份不变）。需要彻底清理时运行 `powershell -ExecutionPolicy Bypass -File uninstall.ps1 -RemoveConfig`。
 
