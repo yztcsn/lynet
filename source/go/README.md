@@ -14,7 +14,7 @@ Go 语言实现，单一二进制，零第三方依赖。
 | 节点端口 | 7788（TCP 注册/心跳 + UDP 打洞信令，同端口） |
 | Web 管理 | http://YOUR_SERVER_IP:19999 （首次打开时创建管理员账号密码） |
 | 网络密钥 | `YOUR_NETWORK_SECRET` |
-| 虚拟网段 | 10.88.0.0/16（节点从 10.88.0.2 起自动分配） |
+| 虚拟网段 | 10.88.0.0/16（节点加入时随机分配 IP，永久租约绑定节点 ID） |
 | 服务 | `systemctl status lynet-server`（已 enable，开机自启） |
 | 数据 | `/etc/lynet/server.json`、`/var/lib/lynet/state.json`、`/var/lib/lynet/admin.json` |
 

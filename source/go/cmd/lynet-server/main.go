@@ -66,9 +66,16 @@ type nodeState struct {
 	CreatedAt  int64    `json:"created_at"`
 }
 
+// leaseState 永久租约：节点注销/删除后 IP 仍归该 ID，直到管理员手动释放。
+type leaseState struct {
+	IP        string `json:"ip"`
+	Name      string `json:"name,omitempty"`       // 节点名称快照，节点删除后仍可辨认
+	CreatedAt int64  `json:"created_at,omitempty"` // 租约创建时间
+}
+
 type state struct {
-	Nodes  map[string]*nodeState `json:"nodes"`
-	Leases map[string]string     `json:"leases"` // nodeID -> IP，永久租约：节点注销/删除后 IP 仍归该 ID，直到管理员手动释放
+	Nodes  map[string]*nodeState  `json:"nodes"`
+	Leases map[string]*leaseState `json:"leases"` // nodeID -> 永久租约
 }
 
 type server struct {
@@ -256,7 +263,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 		return
 	}
 	if ns == nil {
-		ip, err := s.allocIPLocked(req.ID)
+		ip, err := s.allocIPLocked(req.ID, req.Name)
 		if err != nil {
 			s.mu.Unlock()
 			writeJSON(w, model.RegisterResp{Error: err.Error()})
@@ -302,10 +309,12 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		writeJSON(w, model.SyncResp{Error: "该节点已被管理员禁用"})
 		return
 	}
-	if !s.inCIDRLocked(ns.IP) {
-		// 网段调整过（例如为规避 ZeroTier 的 10.147.17.0/24 而迁移），把旧地址换成新网段内的地址
-		if newIP, err := s.allocIPLocked(req.ID); err == nil {
-			s.lg.Printf("节点 %s 的地址 %s 不在网段 %s 内，重新分配为 %s", ns.Name, ns.IP, s.cfg.CIDR, newIP)
+	lease := s.st.Leases[req.ID]
+	// 租约被管理端释放、或网段调整过（例如从 10.88 迁移），在下次心跳重新分配新地址，
+	// 让「释放IP」对在线客户端也能真正生效（约 10 秒后热更新）。
+	if lease == nil || lease.IP == "" || !s.inCIDRLocked(ns.IP) || lease.IP != ns.IP {
+		if newIP, err := s.allocIPLocked(req.ID, ns.Name); err == nil {
+			s.lg.Printf("节点 %s 的地址 %s 租约失效/网段变更，重新分配为 %s", ns.Name, ns.IP, newIP)
 			ns.IP = newIP
 		}
 	}
@@ -381,7 +390,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request, body []byt
 // allocIPLocked 为新节点分配虚拟 IP。
 // 规则：1) 同一节点 ID 重连时优先复用其永久租约；2) 新节点从可用地址中随机取一个，
 // 而不是从 .2 开始顺序分配；3) 分配结果写入 Leases 永久保留，节点注销/删除后不回收。
-func (s *server) allocIPLocked(id string) (string, error) {
+func (s *server) allocIPLocked(id string, name string) (string, error) {
 	pfx, err := netip.ParsePrefix(s.cfg.CIDR)
 	if err != nil {
 		return "", err
@@ -389,9 +398,13 @@ func (s *server) allocIPLocked(id string) (string, error) {
 	base := pfx.Masked().Addr()
 
 	// 永久租约：同一 ID 之前分过的 IP 且仍在当前网段内，直接复用
-	if leased := s.st.Leases[id]; leased != "" {
-		if a, err := netip.ParseAddr(leased); err == nil && pfx.Contains(a) {
-			return leased, nil
+	if leased := s.st.Leases[id]; leased != nil && leased.IP != "" {
+		if a, err := netip.ParseAddr(leased.IP); err == nil && pfx.Contains(a) {
+			// 名称快照随时间更新，便于租约列表辨认已删除的节点
+			if name != "" && leased.Name != name {
+				leased.Name = name
+			}
+			return leased.IP, nil
 		}
 	}
 
@@ -400,8 +413,8 @@ func (s *server) allocIPLocked(id string) (string, error) {
 	for _, n := range s.st.Nodes {
 		used[n.IP] = true
 	}
-	for _, ip := range s.st.Leases {
-		used[ip] = true
+	for _, lease := range s.st.Leases {
+		used[lease.IP] = true
 	}
 
 	b := base.As4()
@@ -423,9 +436,9 @@ func (s *server) allocIPLocked(id string) (string, error) {
 		ip := netip.AddrFrom4([4]byte{b[0], b[1], byte(i >> 8), byte(i)})
 		if !used[ip.String()] {
 			if s.st.Leases == nil {
-				s.st.Leases = map[string]string{}
+				s.st.Leases = map[string]*leaseState{}
 			}
-			s.st.Leases[id] = ip.String()
+			s.st.Leases[id] = &leaseState{IP: ip.String(), Name: name, CreatedAt: time.Now().Unix()}
 			return ip.String(), nil
 		}
 	}
@@ -536,27 +549,47 @@ func (s *server) load() {
 	if err != nil {
 		return
 	}
-	var st state
-	if err := json.Unmarshal(b, &st); err != nil {
+	// leases 单独用 RawMessage 解析，兼容早期版本的 map[string]string 格式。
+	var raw struct {
+		Nodes  map[string]*nodeState `json:"nodes"`
+		Leases json.RawMessage       `json:"leases"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
 		s.lg.Printf("状态文件损坏，忽略: %v", err)
 		return
 	}
+	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}}
 	if st.Nodes == nil {
 		st.Nodes = map[string]*nodeState{}
 	}
-	// 老版本状态文件没有 leases：把当前在册节点的 IP 作为永久租约继承，
-	// 升级后这些 IP 不会被随机分配给新节点。
+	if len(raw.Leases) > 0 {
+		// 先尝试新格式 map[string]*leaseState，失败再尝试旧格式 map[string]string。
+		var modern map[string]*leaseState
+		if json.Unmarshal(raw.Leases, &modern) == nil {
+			st.Leases = modern
+		} else {
+			var legacy map[string]string
+			if json.Unmarshal(raw.Leases, &legacy) == nil {
+				for id, ip := range legacy {
+					st.Leases[id] = &leaseState{IP: ip}
+				}
+			}
+		}
+	}
 	if st.Leases == nil {
-		st.Leases = map[string]string{}
+		st.Leases = map[string]*leaseState{}
 	}
 	s.st = &st
 	// 老版本状态文件可能没有 created_at：用已有的首次心跳记录补齐显示。
+	// 同时把当前在册节点的 IP 作为永久租约继承，升级后这些 IP 不会被随机分配给新节点。
 	for id, n := range st.Nodes {
 		if n.CreatedAt == 0 && n.LastSeen > 0 {
 			n.CreatedAt = n.LastSeen
 		}
-		if n.IP != "" && st.Leases[id] == "" {
-			st.Leases[id] = n.IP
+		if st.Leases[id] == nil && n.IP != "" {
+			st.Leases[id] = &leaseState{IP: n.IP, Name: n.Name, CreatedAt: n.CreatedAt}
+		} else if lease := st.Leases[id]; lease != nil && lease.Name == "" {
+			lease.Name = n.Name
 		}
 	}
 }

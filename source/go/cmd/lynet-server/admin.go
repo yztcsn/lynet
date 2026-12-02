@@ -240,12 +240,22 @@ func (s *server) adminMux() http.Handler {
 			return
 		}
 		var req struct {
-			Action string `json:"action"`
-			ID     string `json:"id"`
-			Value  string `json:"value"`
+			Action string   `json:"action"`
+			ID     string   `json:"id"`
+			IDs    []string `json:"ids"`
+			Value  string   `json:"value"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		if req.Action == "releaseips" {
+			n, err := s.adminReleaseLeases(req.IDs)
+			if err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true, "released": n})
 			return
 		}
 		if err := s.adminAction(req.Action, req.ID, req.Value); err != nil {
@@ -253,6 +263,14 @@ func (s *server) adminMux() http.Handler {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/api/admin/leases", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authed(r) {
+			w.WriteHeader(401)
+			writeJSON(w, map[string]any{"error": "未登录"})
+			return
+		}
+		writeJSON(w, s.adminLeases())
 	})
 	return mux
 }
@@ -297,6 +315,69 @@ func (s *server) adminNodes() map[string]any {
 		return a.Less(b)
 	})
 	return map[string]any{"ok": true, "cidr": s.cfg.CIDR, "nodes": list}
+}
+
+// adminLease 是管理端看到的租约条目。即使节点已被删除，租约仍会出现在这里。
+type adminLease struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	IP        string `json:"ip"`
+	CreatedAt string `json:"created_at"`
+	HasNode   bool   `json:"has_node"` // 节点是否仍在册
+	Online    bool   `json:"online"`
+}
+
+func (s *server) adminLeases() map[string]any {
+	now := time.Now().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := make([]adminLease, 0, len(s.st.Leases))
+	for id, lease := range s.st.Leases {
+		if lease == nil {
+			continue
+		}
+		item := adminLease{ID: id, Name: lease.Name, IP: lease.IP}
+		if lease.CreatedAt > 0 {
+			item.CreatedAt = time.Unix(lease.CreatedAt, 0).Format("2006-01-02 15:04:05")
+		}
+		if n := s.st.Nodes[id]; n != nil {
+			item.HasNode = true
+			item.Online = nodeOnline(n, now)
+			if item.Name == "" {
+				item.Name = n.Name
+			}
+		}
+		list = append(list, item)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		a, _ := netip.ParseAddr(list[i].IP)
+		b, _ := netip.ParseAddr(list[j].IP)
+		return a.Less(b)
+	})
+	return map[string]any{"ok": true, "cidr": s.cfg.CIDR, "leases": list}
+}
+
+// adminReleaseLeases 批量释放永久租约；对已删除节点的孤儿租约同样有效。
+func (s *server) adminReleaseLeases(ids []string) (int, error) {
+	if len(ids) == 0 {
+		return 0, fmt.Errorf("未选择任何租约")
+	}
+	s.mu.Lock()
+	released := 0
+	for _, id := range ids {
+		lease := s.st.Leases[id]
+		if lease == nil {
+			continue
+		}
+		delete(s.st.Leases, id)
+		released++
+		s.lg.Printf("管理端：批量释放租约 %s (%s) -> %s", lease.Name, id, lease.IP)
+	}
+	s.mu.Unlock()
+	if released > 0 {
+		s.save()
+	}
+	return released, nil
 }
 
 func (s *server) adminAction(action, id, value string) error {
@@ -347,16 +428,22 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		}
 		// 永久租约也可能占用该 IP（节点离线/已删除但租约仍在）
 		for oid, leased := range s.st.Leases {
-			if oid != id && leased == ip.String() {
+			if oid != id && leased != nil && leased.IP == ip.String() {
 				return fmt.Errorf("IP 已被节点 %s 的永久租约占用", oid)
 			}
 		}
 		old := ns.IP
 		ns.IP = ip.String()
 		if s.st.Leases == nil {
-			s.st.Leases = map[string]string{}
+			s.st.Leases = map[string]*leaseState{}
 		}
-		s.st.Leases[id] = ip.String()
+		lease := s.st.Leases[id]
+		if lease == nil {
+			lease = &leaseState{CreatedAt: time.Now().Unix()}
+			s.st.Leases[id] = lease
+		}
+		lease.IP = ip.String()
+		lease.Name = ns.Name
 		s.lg.Printf("管理端：%s 的 IP 由 %s 改为 %s", id, old, ns.IP)
 	case "delete":
 		if ns == nil {
@@ -367,13 +454,18 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		delete(s.st.Nodes, id)
 		s.lg.Printf("管理端：删除节点 %s (%s)，IP %s 的租约保留", ns.Name, id, ns.IP)
 	case "releaseip":
-		// 显式释放永久租约；节点若在线，下一次注册会随机获得新地址
-		ip := s.st.Leases[id]
-		if ip == "" {
+		// 显式释放永久租约；节点若在线，下一次心跳会随机获得新地址。
+		// 节点可能已被删除（孤儿租约），ns 为 nil 时不能取 ns.Name。
+		lease := s.st.Leases[id]
+		if lease == nil {
 			return fmt.Errorf("该节点没有永久租约")
 		}
+		name := lease.Name
+		if name == "" && ns != nil {
+			name = ns.Name
+		}
 		s.releaseLease(id)
-		s.lg.Printf("管理端：释放节点 %s (%s) 的永久租约 %s", ns.Name, id, ip)
+		s.lg.Printf("管理端：释放节点 %s (%s) 的永久租约 %s", name, id, lease.IP)
 	case "ban":
 		if ns == nil {
 			return fmt.Errorf("节点不存在")
@@ -442,6 +534,10 @@ th{color:#8b98ad;font-weight:500;font-size:12px}
 .row{display:flex;gap:8px;flex-wrap:wrap}
 .mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#9fb0c9}
 .hide{display:none}
+input[type=checkbox]{width:auto;cursor:pointer}
+.section-title{font-size:14px;color:#c8d4e6;margin:26px 0 10px;font-weight:500}
+.count{color:#6ea8fe}
+.bar-actions{display:flex;gap:8px;align-items:center}
 </style></head>
 <body>
 <div class="wrap">
@@ -482,6 +578,19 @@ th{color:#8b98ad;font-weight:500;font-size:12px}
       </table>
     </div>
     <div class="sub" style="margin-top:14px">提示：IP 分配为随机且永久绑定节点（租约）。删除节点后该客户端重连仍取回原 IP；如需换 IP 请先「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
+
+    <div class="section-title">IP 租约 <span class="count" id="leaseCount"></span></div>
+    <div class="card table-wrap" style="padding:8px 16px">
+      <div class="bar-actions" style="margin:8px 0">
+        <button class="danger small" onclick="releaseSelected()">批量释放选中</button>
+        <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allLease" onchange="toggleAll(this.checked)"> 全选</label>
+        <span class="sub" style="margin:0">租约永久有效；节点删除后仍保留，可在此多选批量释放。</span>
+      </div>
+      <table>
+        <thead><tr><th style="width:36px"></th><th>名称</th><th>虚拟 IP</th><th>节点状态</th><th>租约时间</th><th style="width:100px">操作</th></tr></thead>
+        <tbody id="leaseTb"></tbody>
+      </table>
+    </div>
   </div>
 </div>
 <script>
@@ -544,6 +653,42 @@ function load(){
       },'danger'));
       tb.appendChild(tr);
     });
+    loadLeases()
+  })
+}
+function loadLeases(){
+  api('/api/admin/leases').then(function(d){
+    if(d.error)return
+    $('leaseCount').textContent='（共 '+d.leases.length+' 条）'
+    var tb=$('leaseTb');tb.innerHTML='';$('allLease').checked=false
+    d.leases.forEach(function(l){
+      var tr=document.createElement('tr')
+      var state=l.has_node?(l.online?'<span class="dot on"></span>在册·在线':'<span class="dot off"></span>在册·离线'):'<span class="tag">节点已删除</span>'
+      tr.innerHTML='<td><input type="checkbox" class="lease-chk" value="'+esc(l.id)+'"></td>'+
+        '<td>'+esc(l.name||l.id)+'</td>'+
+        '<td class="mono">'+esc(l.ip)+'</td>'+
+        '<td>'+state+'</td>'+
+        '<td>'+esc(l.created_at||'-')+'</td>'+
+        '<td></td>'
+      tr.lastElementChild.appendChild(btn('释放',function(){
+        if(!confirm('确认释放租约 '+esc(l.name||l.id)+' ('+l.ip+')？'))return
+        api('/api/admin/action',{action:'releaseips',ids:[l.id]}).then(function(r){
+          if(r.error){alert(r.error);return}
+          load()
+        })
+      },'danger'))
+      tb.appendChild(tr)
+    })
+  })
+}
+function toggleAll(checked){document.querySelectorAll('.lease-chk').forEach(function(c){c.checked=checked})}
+function releaseSelected(){
+  var ids=[];document.querySelectorAll('.lease-chk').forEach(function(c){if(c.checked)ids.push(c.value)})
+  if(!ids.length){alert('请先勾选要释放的租约');return}
+  if(!confirm('确认批量释放 '+ids.length+' 条租约？释放后 IP 将回到随机地址池。'))return
+  api('/api/admin/action',{action:'releaseips',ids:ids}).then(function(d){
+    if(d.error){alert(d.error);return}
+    load()
   })
 }
 function btn(text,fn,cls){

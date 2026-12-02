@@ -19,7 +19,7 @@ The public server is only a **signaling / heartbeat server**: node registration,
 - **Self-hosted server supported** — use the author's public heartbeat server out of the box (only a server address is required and the network secret is fetched automatically), or deploy your own private server as described in section 3.
 - **End-to-end encryption** — X25519 static keypair, HKDF-SHA256 session keys, AES-256-GCM packet authentication; optional full-encryption mode.
 - **Automatic NAT hole-punching** — LAN addresses preferred for peers behind the same NAT, reflexive addresses for the rest; keepalives and automatic re-punching.
-- **Web admin UI** (self-hosted server) — rename nodes, change/release virtual IPs, disable/delete nodes; metadata only, no traffic capability.
+- **Web admin UI** (self-hosted server) — rename nodes, change IPs, multi-select batch-release leases, disable/delete nodes; metadata only, no traffic capability.
 - **Cross-platform** — Linux (amd64 / arm64), Windows (C++ build / headless Go build).
 - **Single-binary deployment** — no third-party runtime dependencies.
 
@@ -142,7 +142,7 @@ lynet-server logs 100    # last 100 log lines
 lynet-server version
 ```
 
-The web panel can rename nodes, change IPs, release IP leases (hot-applied within 10 seconds), and disable/delete nodes. IPs are randomly assigned and permanently bound to a node ID; deleting a node keeps its lease — use "Release IP" to reclaim it. It **only exposes metadata and has no traffic-forwarding capability**.
+The web panel can rename nodes, change IPs, disable/delete nodes, and has a dedicated **IP Leases** view: it lists every lease (including orphaned leases whose node was deleted) with checkboxes for **multi-select batch release** (hot-applied within 10 seconds). IPs are randomly assigned and permanently bound to a node ID; deleting a node keeps its lease — release it from the lease list to reclaim it. It **only exposes metadata and has no traffic-forwarding capability**.
 
 ### Pointing clients at your server
 

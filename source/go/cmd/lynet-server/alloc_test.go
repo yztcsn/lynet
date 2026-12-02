@@ -1,14 +1,19 @@
 package main
 
 import (
+	"io"
+	"log"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestServer() *server {
 	return &server{
 		cfg: Config{CIDR: "10.88.0.0/16"},
-		st:  &state{Nodes: map[string]*nodeState{}, Leases: map[string]string{}},
+		st:  &state{Nodes: map[string]*nodeState{}, Leases: map[string]*leaseState{}},
+		lg:  log.New(io.Discard, "", 0),
 	}
 }
 
@@ -17,7 +22,7 @@ func TestRandomAllocation(t *testing.T) {
 	s := newTestServer()
 	got := map[string]bool{}
 	for i := 0; i < 200; i++ {
-		ip, err := s.allocIPLocked("new-" + string(rune('A'+i%26)) + "-" + string(rune('a'+i/26)))
+		ip, err := s.allocIPLocked("new-"+string(rune('A'+i%26))+"-"+string(rune('a'+i/26)), "")
 		if err != nil {
 			t.Fatalf("alloc failed: %v", err)
 		}
@@ -38,7 +43,7 @@ func TestRandomAllocation(t *testing.T) {
 // TestPermanentLease 同一节点 ID 重连必须拿回原 IP；注销/删除节点后租约仍保留。
 func TestPermanentLease(t *testing.T) {
 	s := newTestServer()
-	ip1, err := s.allocIPLocked("node-A")
+	ip1, err := s.allocIPLocked("node-A", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +51,7 @@ func TestPermanentLease(t *testing.T) {
 	s.st.Nodes["node-A"] = &nodeState{ID: "node-A", IP: ip1}
 	delete(s.st.Nodes, "node-A")
 
-	ip2, err := s.allocIPLocked("node-A")
+	ip2, err := s.allocIPLocked("node-A", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +60,7 @@ func TestPermanentLease(t *testing.T) {
 	}
 
 	// 其他节点不会拿到已被永久租约占用的地址
-	ip3, err := s.allocIPLocked("node-B")
+	ip3, err := s.allocIPLocked("node-B", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +72,7 @@ func TestPermanentLease(t *testing.T) {
 // TestReleaseLease 显式释放租约后，该 IP 才可被其他节点使用。
 func TestReleaseLease(t *testing.T) {
 	s := newTestServer()
-	ip, err := s.allocIPLocked("node-A")
+	ip, err := s.allocIPLocked("node-A", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,13 +86,71 @@ func TestReleaseLease(t *testing.T) {
 
 // TestSmallPool 小网段下随机分配不会越界或死循环。
 func TestSmallPool(t *testing.T) {
-	s := &server{cfg: Config{CIDR: "10.9.0.0/30"}, st: &state{Nodes: map[string]*nodeState{}, Leases: map[string]string{}}}
+	s := &server{cfg: Config{CIDR: "10.9.0.0/30"}, st: &state{Nodes: map[string]*nodeState{}, Leases: map[string]*leaseState{}}}
 	// /30 => span=1，仅 .2 可用
-	ip, err := s.allocIPLocked("n1")
+	ip, err := s.allocIPLocked("n1", "")
 	if err != nil || ip != "10.9.0.2" {
 		t.Fatalf("small pool: ip=%s err=%v", ip, err)
 	}
-	if _, err := s.allocIPLocked("n2"); err == nil {
+	if _, err := s.allocIPLocked("n2", ""); err == nil {
 		t.Fatal("expected pool exhausted")
 	}
+}
+
+// TestLeaseListAndBatchRelease 租约列表包含孤儿租约，批量释放对已删除节点同样有效。
+func TestLeaseListAndBatchRelease(t *testing.T) {
+	s := newTestServer()
+	ipA, _ := s.allocIPLocked("node-A", "Alpha")
+	ipB, _ := s.allocIPLocked("node-B", "Beta")
+	// node-A 仍在册，node-B 删除后成为孤儿租约
+	s.st.Nodes["node-A"] = &nodeState{ID: "node-A", Name: "Alpha", IP: ipA, LastSeen: time.Now().Unix()}
+	s.releaseLease("node-A") // A 租约保留在测试外单独构造
+	s.st.Leases["node-A"] = &leaseState{IP: ipA, Name: "Alpha", CreatedAt: time.Now().Unix()}
+	delete(s.st.Nodes, "node-B")
+
+	list := s.adminLeases()
+	leases, ok := list["leases"].([]adminLease)
+	if !ok || len(leases) != 2 {
+		t.Fatalf("lease list: %#v", list["leases"])
+	}
+	foundOrphan := false
+	for _, l := range leases {
+		if l.ID == "node-B" && !l.HasNode && l.IP == ipB {
+			foundOrphan = true
+		}
+	}
+	if !foundOrphan {
+		t.Fatal("orphan lease for deleted node not listed")
+	}
+
+	n, err := s.adminReleaseLeases([]string{"node-A", "node-B"})
+	if err != nil || n != 2 {
+		t.Fatalf("batch release: n=%d err=%v", n, err)
+	}
+	if len(s.st.Leases) != 0 {
+		t.Fatalf("leases remain after batch release: %#v", s.st.Leases)
+	}
+}
+
+// TestLoadLegacyLeases 旧版 state.json 中 leases 为字符串映射，升级后应正确继承。
+func TestLoadLegacyLeases(t *testing.T) {
+	p := t.TempDir() + "/state.json"
+	body := `{"nodes":{"aaaa":{"id":"aaaa","name":"Old","ip":"10.88.1.5","last_seen":1700000000}},"leases":{"aaaa":"10.88.1.5"}}`
+	if err := writeTestFile(p, body); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServer()
+	s.cfg.StatePath = p
+	s.load()
+	lease := s.st.Leases["aaaa"]
+	if lease == nil || lease.IP != "10.88.1.5" {
+		t.Fatalf("legacy lease not loaded: %#v", s.st.Leases)
+	}
+	if lease.Name != "Old" {
+		t.Fatalf("legacy lease name not inherited: %#v", lease)
+	}
+}
+
+func writeTestFile(p, body string) error {
+	return os.WriteFile(p, []byte(body), 0o600)
 }
