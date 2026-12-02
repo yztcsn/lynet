@@ -48,6 +48,8 @@ C++ 版是绿色版，无需编译环境。两种安装方式：
 | `lynet restart` | 重启客户端进程 |
 | `lynet run` | 前台运行（调试用，Ctrl+C 退出） |
 
+不带参数直接敲 `lynet` 等价于 `lynet status` 并暂停等待按键，适合 Win+R 运行框或开始菜单里直接打开。
+
 同时装了 Go 版（其 `lynet.exe` 也在 PATH 中）时，`.exe` 优先于 `.cmd`，`lynet` 会指向 Go 客户端；此时用 `lynetc` 明确调用 C++ 客户端。包装脚本内部切到 UTF-8 代码页并在退出后恢复，避免中文乱码影响后续命令。
 
 **开始菜单入口**：安装会在 `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\` 下放一个 `lynet.cmd`，按 Win 键输入 `lynet` 回车即可打开状态窗口（显示虚拟 IP、在线对端、网卡是否就绪，并停留等待按键）。卸载时一并删除。
