@@ -714,7 +714,6 @@ func (n *Node) scoreForLocked(p *Peer, ap netip.AddrPort, now time.Time) int {
 	return s
 }
 
-
 // sameLAN 判断地址是否属于本机某个网卡的网段。
 // 注意：必须用缓存的网段列表，绝不能每包调用 net.Interfaces()——那是一次 netlink 全量枚举，
 // 每包几十微秒，会把单线程转发路径直接打满。
@@ -1156,6 +1155,9 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 			// 只有证明双向可达的 PONG / 数据包才刷新活跃计时
 			if !isCtl {
 				p.activeSeen.Store(nowNano)
+				// 活跃路径真的在回包，顺手清除可能残留的降级标记
+				// （例如它是被 3 秒兜底规则选中的地址）。
+				n.noteAliveLocked(p, addr, now)
 			}
 		case isPong:
 			// PONG 是我主动 ping 的回包，双向必然可达，最高优先级锁定
