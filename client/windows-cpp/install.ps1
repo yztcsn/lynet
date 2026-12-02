@@ -64,6 +64,19 @@ foreach ($n in @('lynet', 'lynetc')) {
     [IO.File]::WriteAllText((Join-Path $installDir "$n.cmd"), $shimBody, (New-Object Text.ASCIIEncoding))
 }
 
+# 开始菜单入口：Windows 搜索框输入 lynet 就能直接打开状态窗口。
+# 用 .cmd 而不是 .lnk —— 创建 lnk 需要 WScript.Shell COM，部分受限环境会被拦；
+# 开始菜单目录下的 .cmd 同样能被搜索命中并直接运行。
+try {
+    $startMenuDir = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
+    New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
+    $menuBody = "@echo off`r`nchcp 65001 >nul`r`ntitle lynet`r`n`"$exe`" status`r`necho.`r`npause`r`n"
+    [IO.File]::WriteAllText((Join-Path $startMenuDir 'lynet.cmd'), $menuBody, (New-Object Text.UTF8Encoding($false)))
+    Step "已在开始菜单创建 lynet 入口（搜索 lynet 即可打开）"
+} catch {
+    Warn "开始菜单入口创建失败：$($_.Exception.Message)"
+}
+
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 if (-not $machinePath) { $machinePath = '' }
 $already = $machinePath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ieq $installDir.TrimEnd('\') }
