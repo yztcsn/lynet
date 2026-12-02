@@ -3,6 +3,8 @@
 > 支持自行部署服务端（也可用作者心跳服务器即装即用）、无需中继、无需配置端口映射 —— 装好客户端就能像在同一个机房一样互相 `ping` / `ssh` / 访问任意端口。
 >
 > English: [README_EN.md](README_EN.md) · Русский: [README_RU.md](README_RU.md)
+>
+> 同类软件对比（Tailscale / ZeroTier / WireGuard / EasyTier）：[中文](COMPARISON.md) · [English](COMPARISON_EN.md) · [Русский](COMPARISON_RU.md)
 
 lynet 是一个**纯 P2P 的异地虚拟局域网**工具。它用 TUN 虚拟网卡把分散在各处的机器放进同一个网段（`10.88.0.0/16`），节点之间直接建立 UDP 直连，流量**不经过任何服务器中转**。
 
@@ -204,6 +206,7 @@ sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手�
 ```
 github_release/
 ├── README.md / README_EN.md / README_RU.md
+├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # 同类软件对比
 ├── server/linux/                   # 自建服务端（可选）
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64
