@@ -1,0 +1,113 @@
+﻿# lynet Windows headless client installer (run install.bat as Administrator)
+# 全程无界面、无托盘、无需交互：以 SYSTEM 计划任务开机自启，节点名自动取计算机名。
+param(
+    [string]$Server = "47.108.48.69:7788",
+    [string]$Secret = "",
+    [int]$UdpPort = 7789,
+    [switch]$NoStart,
+    [switch]$KeepIdentity
+)
+
+$ErrorActionPreference = "Stop"
+$InstallDir = Join-Path $env:ProgramFiles "lynet"
+$DataDir = Join-Path $env:ProgramData "lynet"
+$Exe = Join-Path $InstallDir "lynet.exe"
+$Cfg = Join-Path $DataDir "lynet.json"
+$TaskName = "lynet"
+
+function Step($m) { Write-Host "[lynet] $m" -ForegroundColor Green }
+function Fail($m) { Write-Host "[lynet] ERROR: $m" -ForegroundColor Red; exit 1 }
+function Invoke-Native($exe, [string[]]$args2) {
+    $ErrorActionPreference = "Continue"
+    & $exe @args2 2>&1 | Out-Null
+}
+
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($id)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Fail "Administrator privileges required. Right-click install.bat and Run as administrator."
+}
+
+$srcExe = Join-Path $PSScriptRoot "lynet.exe"
+if (-not (Test-Path $srcExe)) { $srcExe = Join-Path (Split-Path $PSScriptRoot -Parent) "lynet.exe" }
+if (-not (Test-Path $srcExe)) { Fail "lynet.exe not found next to install.bat" }
+$srcDll = Join-Path $PSScriptRoot "wintun.dll"
+if (-not (Test-Path $srcDll)) { $srcDll = Join-Path (Split-Path $PSScriptRoot -Parent) "wintun.dll" }
+
+New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
+Step "Installing to $InstallDir"
+Stop-Process -Name lynet -Force -ErrorAction SilentlyContinue
+Invoke-Native schtasks @("/End", "/TN", $TaskName)
+Invoke-Native schtasks @("/Delete", "/TN", $TaskName, "/F")
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "lynet" -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+Copy-Item $srcExe $Exe -Force
+if (Test-Path $srcDll) { Copy-Item $srcDll (Join-Path $InstallDir "wintun.dll") -Force }
+else { Write-Host "[lynet] WARNING: wintun.dll missing, TUN will not work" -ForegroundColor Yellow }
+
+# config: node name is always this computer's name (identity.json is kept untouched)
+if (Test-Path $Cfg) { Remove-Item $Cfg -Force }
+# Auto-obtain the network secret from the server so the package only needs an IP.
+if (-not $Secret) {
+    $joinUrl = "http://$Server/api/join"
+    Step "Fetching network config from $joinUrl ..."
+    try {
+        $join = Invoke-RestMethod -Uri $joinUrl -TimeoutSec 10 -UseBasicParsing
+    } catch {
+        Write-Host "[lynet] WARN: auto-fetch failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    if ($join -and $join.secret) {
+        $Secret = $join.secret
+        Step "Network secret auto-obtained"
+    }
+}
+if (-not $Secret) { Fail "No network secret: server did not return one and -Secret was not supplied" }
+Invoke-Native $Exe @("-config", $Cfg, "init", "-server", $Server, "-secret", $Secret,
+                     "-name", $env:COMPUTERNAME, "-mode", "tun", "-iface", "lynet",
+                     "-notray", "-listen", "$UdpPort")
+if (-not (Test-Path $Cfg)) { Fail "Failed to write config to $Cfg" }
+Step "Config written: node name = $env:COMPUTERNAME, mode = tun, tray = off"
+Step "Defaults: no bandwidth cap, fast_mode = on (payload not encrypted, header authenticated)"
+
+# boot-time autostart as SYSTEM (headless: no console, no tray)
+try {
+    $act = New-ScheduledTaskAction -Execute $Exe -Argument ("-config `"" + $Cfg + "`" run") -WorkingDirectory $InstallDir
+    $trg = New-ScheduledTaskTrigger -AtStartup
+    $pri = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
+            -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null
+} catch {
+    Fail "Failed to register startup task: $($_.Exception.Message)"
+}
+$state = (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State
+if (-not $state) { Fail "Failed to register startup task" }
+Step "Startup task registered (ONSTART, SYSTEM, no UI)"
+
+Remove-NetFirewallRule -DisplayName "lynet" -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "lynet" -Direction Inbound -Program $Exe -Action Allow -Profile Any | Out-Null
+Remove-NetFirewallRule -DisplayName "lynet-udp" -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "lynet-udp" -Direction Inbound -Protocol UDP -LocalPort $UdpPort -Action Allow -Profile Any | Out-Null
+Step "Firewall rules added"
+
+$oldPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+if ($oldPath -notlike "*$InstallDir*") {
+    [Environment]::SetEnvironmentVariable("Path", "$oldPath;$InstallDir", "Machine")
+    Step "Added $InstallDir to system PATH"
+}
+$env:Path = "$env:Path;$InstallDir"
+
+if (-not $NoStart) {
+    Invoke-Native schtasks @("/Run", "/TN", $TaskName)
+    Start-Sleep -Seconds 6
+    Step "Client started (headless, runs at boot)"
+}
+
+Write-Host ""
+Write-Host "  Node name : $env:COMPUTERNAME" -ForegroundColor Cyan
+Write-Host "  Adapter   : lynet (10.88.x.y assigned by server)" -ForegroundColor Cyan
+Write-Host "  Commands  : lynet status | peers | ip | restart" -ForegroundColor Cyan
+Write-Host "  No tray, no window, starts automatically at boot." -ForegroundColor Cyan
+Write-Host ""
+Step "Installation complete"
