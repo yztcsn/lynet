@@ -207,6 +207,7 @@ Existing direct links keep working (data never traverses the server). Nodes re-r
 github_release/
 ├── README.md / README_EN.md / README_RU.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # comparison with similar tools
+├── source/                         # full source (C++ / Go, public server IP removed)
 ├── server/linux/                   # self-hosted server (optional)
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64

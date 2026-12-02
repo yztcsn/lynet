@@ -207,6 +207,7 @@ sudo bash install.sh client -s <IP> -k <ключ>          # если open_join 
 github_release/
 ├── README.md / README_EN.md / README_RU.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # сравнение с аналогами
+├── source/                         # полные исходники (C++ / Go, публичный IP удалён)
 ├── server/linux/                   # собственный сервер (необязательно)
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64

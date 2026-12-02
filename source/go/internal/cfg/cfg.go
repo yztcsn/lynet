@@ -1,0 +1,194 @@
+// Package cfg 负责客户端配置与身份文件的读写。
+package cfg
+
+import (
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+// Config 是客户端配置。
+type Config struct {
+	Server   string   `json:"server"`   // 公网服务器地址 host:port（TCP/UDP 同端口）
+	Secret   string   `json:"secret"`   // 网络加入密钥，需与服务端一致
+	NodeID   string   `json:"node_id"`  // 16 位十六进制节点 ID
+	Name     string   `json:"name"`     // 节点名称
+	Mode     string   `json:"mode"`     // tun | proxy
+	Iface    string   `json:"iface"`    // Linux TUN 设备名
+	Listen   int      `json:"listen"`   // 本地 UDP 监听端口，0 为随机
+	Socks    string   `json:"socks"`    // 代理模式下 SOCKS5 监听地址
+	Forwards []string `json:"forwards"` // 代理模式下的本地端口映射，形如 13389=10.88.0.2:3389
+	MTU      int      `json:"mtu"`
+	// FastMode 只加密并认证 20 字节报文头，数据载荷不加密；默认开启。
+	// 设为 false 可恢复完整 AES-GCM。
+	FastMode bool `json:"fast_mode"`
+	// RawMode 与同样支持明文模式的对端协商后彻底关闭加密/认证。
+	// 只有双方都在保活里声明 raw=1 才会生效，否则自动退回 fast_mode/全加密。
+	RawMode bool `json:"raw_mode"`
+	// LanNetworks 额外视为「同局域网」的网段。适用于本机没有直接网卡、但可通过网关
+	// 低延迟到达的另一个内网（例如 192.168.1.0/24），打洞时会优先选这些地址。
+	LanNetworks []string `json:"lan_networks"`
+	// BlockedPorts 禁止经 TUN 转发的 TCP/UDP 端口。
+	// 典型用途：底层走 ZeroTier 时把 ZT 的 9993 拉黑，防止两个overlay互相嵌套形成流量环路。
+	BlockedPorts []int  `json:"blocked_ports"`
+	Control      string `json:"control"` // 本地控制接口地址
+	DataDir      string `json:"data_dir"`
+	NoTray       bool   `json:"no_tray"` // 无托盘（无界面运行）
+
+	path string
+}
+
+// Identity 是持久化身份。
+type Identity struct {
+	ID      string `json:"id"`
+	PrivKey string `json:"privkey"`
+	PubKey  string `json:"pubkey"`
+}
+
+// DefaultDataDir 返回平台默认数据目录。
+func DefaultDataDir() string {
+	if runtime.GOOS == "windows" {
+		base := os.Getenv("ProgramData")
+		if base == "" {
+			base = `C:\ProgramData`
+		}
+		return filepath.Join(base, "lynet")
+	}
+	return "/etc/lynet"
+}
+
+// DefaultConfigPath 返回平台默认配置文件路径。
+func DefaultConfigPath() string {
+	return filepath.Join(DefaultDataDir(), "lynet.json")
+}
+
+// New 创建一个绑定到指定路径的空配置。
+func New(path string) *Config { return &Config{path: path} }
+
+// Load 读取配置文件。
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c := &Config{}
+	if err := json.Unmarshal(b, c); err != nil {
+		return nil, fmt.Errorf("解析配置失败: %w", err)
+	}
+	if c.DataDir == "" {
+		c.DataDir = filepath.Dir(path)
+	}
+	if c.Name == "" {
+		if h, err := os.Hostname(); err == nil {
+			c.Name = h
+		}
+	}
+	if c.Mode == "" {
+		c.Mode = "tun"
+	}
+	if c.Iface == "" {
+		if runtime.GOOS == "windows" {
+			c.Iface = "lynet"
+		} else {
+			c.Iface = "lynet0"
+		}
+	}
+	if c.MTU == 0 {
+		c.MTU = 1400
+	}
+	// 默认不限速；没有 fast_mode 字段的旧配置默认启用高速模式。
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(b, &raw) == nil {
+		if _, exists := raw["fast_mode"]; !exists {
+			c.FastMode = true
+		}
+		if _, exists := raw["raw_mode"]; !exists {
+			c.RawMode = true
+		}
+		// 默认过滤 ZeroTier 的 9993 端口：两个 overlay 互相承载时会形成流量环路。
+		// 显式写 "blocked_ports": [] 可关闭该保护。
+		if _, exists := raw["blocked_ports"]; !exists {
+			c.BlockedPorts = []int{9993}
+		}
+	}
+	if c.Socks == "" {
+		c.Socks = "127.0.0.1:11080"
+	}
+	if c.Listen == 0 {
+		c.Listen = 7789
+	}
+	if c.Control == "" {
+		c.Control = "127.0.0.1:11079"
+	}
+	if c.Server == "" {
+		return nil, errors.New("配置缺少 server 字段")
+	}
+	c.path = path
+	return c, nil
+}
+
+// Save 保存配置文件。
+func (c *Config) Save() error {
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(c.path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(c.path, b, 0o600)
+}
+
+// LoadOrCreateIdentity 读取或创建节点身份。
+func LoadOrCreateIdentity(dataDir string) (*Identity, *ecdh.PrivateKey, error) {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, nil, err
+	}
+	path := filepath.Join(dataDir, "identity.json")
+	var id Identity
+	if b, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(b, &id); err != nil {
+			return nil, nil, fmt.Errorf("解析身份文件失败: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	if id.PrivKey == "" {
+		priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		idb := make([]byte, 8)
+		if _, err := rand.Read(idb); err != nil {
+			return nil, nil, err
+		}
+		id = Identity{
+			ID:      hex.EncodeToString(idb),
+			PrivKey: base64.StdEncoding.EncodeToString(priv.Bytes()),
+			PubKey:  base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		}
+		b, _ := json.MarshalIndent(id, "", "  ")
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			return nil, nil, err
+		}
+	}
+	raw, err := base64.StdEncoding.DecodeString(id.PrivKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("身份私钥损坏: %w", err)
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if id.PubKey == "" {
+		id.PubKey = base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes())
+	}
+	return &id, priv, nil
+}

@@ -1,0 +1,1597 @@
+// Package node 实现 lynet 客户端节点：与服务端同步、NAT 打洞、加密数据面、
+// 虚拟网卡收发与代理转发。
+package node
+
+import (
+	"bytes"
+	"crypto/ecdh"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"lynet/internal/cfg"
+	"lynet/internal/model"
+	"lynet/internal/proto"
+	"lynet/internal/stream"
+	"lynet/internal/tun"
+)
+
+// Version 当前版本号。
+const Version = "1.0.0"
+
+// Peer 是一个对端节点。
+type Peer struct {
+	ID       [8]byte
+	Name     string
+	Platform string
+	IP       netip.Addr
+	Pub      []byte
+
+	candidates  []netip.AddrPort
+	active      netip.AddrPort
+	hasActive   bool
+	activeScore int
+	// 数据面每包都要碰的时间戳和当前地址用原子变量，避免和打洞/状态协程抢 n.mu。
+	activeFast atomic.Value // netip.AddrPort，只在路径切换时更新
+	activeSeen atomic.Int64 // UnixNano
+	lastRecv   atomic.Int64
+	lastSend   atomic.Int64
+	lastSwLog  atomic.Int64
+	rtt        time.Duration
+	online     bool
+
+	sess *proto.Session
+	mux  *stream.Mux
+
+	// fastOK 表示对端在保活包里声明支持高速模式。旧版节点不认识这个标记，
+	// 因此只有双方都声明后才启用，保证新老版本混跑时仍能互通。
+	fastOK bool
+
+	// rawOK 表示双方都声明支持明文模式，此时数据面不再做任何加密/认证。
+	rawOK bool
+
+	// 多路径接收重排状态。
+	mpMu   sync.Mutex
+	mpInit bool
+	mpNext uint32
+	mpBuf  map[uint32][]byte
+}
+
+// Node 是客户端节点。
+type Node struct {
+	Cfg      *cfg.Config
+	Identity *cfg.Identity
+
+	ID   [8]byte
+	priv *ecdh.PrivateKey
+	pub  []byte
+
+	udp       *net.UDPConn
+	serverUDP atomic.Value // netip.AddrPort
+	token     atomic.Value // string
+	localPort atomic.Int32
+
+	myIP atomic.Value // string
+	cidr atomic.Value // string
+
+	mu    sync.RWMutex
+	peers map[[8]byte]*Peer
+
+	tunDev tun.Device
+	log    *log.Logger
+
+	serverOK atomic.Bool
+	lastSync atomic.Int64
+	lastErr  atomic.Value // string
+
+	// 统计：用于定位丢包/性能瓶颈
+	rxPkts      atomic.Uint64
+	txPkts      atomic.Uint64
+	tunDrop     atomic.Uint64
+	sendDrop    atomic.Uint64
+	loopDrop    atomic.Uint64 // 被路由回虚拟网卡的隧道自环报文
+	virtualDrop atomic.Uint64 // 拦截发往虚拟网段的隧道封包
+
+	// tunnelPrefix 缓存虚拟网段，用于快速识别"隧道内部地址"。
+	// 这类地址绝不能作为 UDP 打洞候选或活跃路径，否则会形成自激环路。
+	tunnelPrefix atomic.Value // netip.Prefix
+
+	// 数据面复用缓冲：发送缓冲通过池复用，解密缓冲由各收包协程独立持有
+	txPool     sync.Pool
+	localNets  atomic.Value // []*net.IPNet
+	lanNets    []netip.Prefix
+	localAddrs atomic.Value // map[netip.Addr]struct{}
+	icmpTx     atomic.Uint64
+	bcastTx    atomic.Uint64
+	badPkt     atomic.Uint64
+	blockedPkt atomic.Uint64
+
+	tcpTx atomic.Uint64
+	udpTx atomic.Uint64
+
+	stop     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+}
+
+// nodeReader 持有单个收包协程的独立解密缓冲，避免共享切片的数据竞争。
+type nodeReader struct {
+	*Node
+	decBuf []byte
+}
+
+// New 创建节点。
+func New(c *cfg.Config, id *cfg.Identity, priv *ecdh.PrivateKey, lg *log.Logger) (*Node, error) {
+	n := &Node{
+		Cfg:      c,
+		Identity: id,
+		priv:     priv,
+		pub:      priv.PublicKey().Bytes(),
+		peers:    make(map[[8]byte]*Peer),
+		log:      lg,
+		stop:     make(chan struct{}),
+	}
+	n.txPool.New = func() any { return make([]byte, 0, 2048) }
+	for _, s := range c.LanNetworks {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
+			n.lanNets = append(n.lanNets, pfx.Masked())
+		} else {
+			lg.Printf("忽略非法 lan_networks 项 %q: %v", s, err)
+		}
+	}
+	raw, err := hex.DecodeString(id.ID)
+	if err != nil || len(raw) != 8 {
+		return nil, fmt.Errorf("节点 ID 非法: %q", id.ID)
+	}
+	copy(n.ID[:], raw)
+	n.token.Store("")
+	n.lastErr.Store("")
+	// 服务端下发网段前先按默认网段建立防护，避免首个打洞窗口期
+	// 把虚拟 IP 当成候选（applyNet 收到真实网段后会覆盖）。
+	if pfx, err := netip.ParsePrefix("10.88.0.0/16"); err == nil {
+		n.tunnelPrefix.Store(pfx.Masked())
+	}
+
+	laddr := &net.UDPAddr{IP: net.IPv4zero, Port: c.Listen}
+	conn, err := net.ListenUDP("udp4", laddr)
+	if err != nil {
+		return nil, fmt.Errorf("绑定 UDP 端口失败: %w", err)
+	}
+	// 大缓冲：单线程转发时突发流量会瞬间打满内核队列，缓冲太小会大量丢包，
+	// 丢包会让内核 TCP 反复降窗，表现为「速度只有几十 Mbps、延迟却上百毫秒」。
+	// 16 MiB UDP 缓冲：突发流量时不至于瞬间打满内核队列。
+	_ = conn.SetReadBuffer(16 << 20)
+	_ = conn.SetWriteBuffer(16 << 20)
+	n.udp = conn
+	n.localPort.Store(int32(conn.LocalAddr().(*net.UDPAddr).Port))
+	// 锁定出站接口到主物理网卡，避免源 IP 落到虚拟网卡后引发自激环路。
+	if pfx, ok := n.tunnelPrefix.Load().(netip.Prefix); ok {
+		bindOutboundInterface(conn, pfx, c.Iface)
+	}
+
+	sa, err := resolveUDP(c.Server)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("解析服务器地址失败: %w", err)
+	}
+	n.serverUDP.Store(sa)
+	return n, nil
+}
+
+// Start 启动所有后台协程。
+func (n *Node) Start() error {
+	// 双收包协程配合无锁时间戳，兼顾 112MB/s 吞吐与低 CPU。
+	for i := 0; i < 2; i++ {
+		n.wg.Add(1)
+		go n.readLoop()
+	}
+	n.wg.Add(1)
+	go n.syncLoop()
+	n.wg.Add(1)
+	go n.udpRegLoop()
+	n.wg.Add(1)
+	go n.punchLoop()
+	n.wg.Add(1)
+	go n.statusLoop()
+	n.wg.Add(1)
+	go n.localNetsLoop()
+
+	if n.Cfg.Mode == "tun" {
+		go n.tunLauncher()
+	}
+	return nil
+}
+
+// Stop 停止节点。
+func (n *Node) Stop() {
+	n.stopOnce.Do(func() {
+		close(n.stop)
+		n.mu.Lock()
+		for _, p := range n.peers {
+			if p.mux != nil {
+				p.mux.Close()
+			}
+		}
+		n.mu.Unlock()
+		if n.tunDev != nil {
+			n.tunDev.Close()
+		}
+		n.udp.Close()
+	})
+	done := make(chan struct{})
+	go func() {
+		n.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+	}
+}
+
+// MyIP 返回本节点虚拟 IP。
+func (n *Node) MyIP() string {
+	if v, ok := n.myIP.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// setIP 更新虚拟 IP，必要时在线修改 TUN 网卡地址。
+func (n *Node) setIP(ip string) {
+	old, _ := n.myIP.Load().(string)
+	if ip == "" || ip == old {
+		return
+	}
+	n.myIP.Store(ip)
+	if old == "" {
+		return
+	}
+	n.log.Printf("虚拟 IP 已由 %s 变更为 %s", old, ip)
+	n.mu.RLock()
+	d := n.tunDev
+	n.mu.RUnlock()
+	if d == nil {
+		return
+	}
+	bits := "16"
+	if v, ok := n.cidr.Load().(string); ok && strings.Contains(v, "/") {
+		bits = strings.SplitN(v, "/", 2)[1]
+	}
+	if err := tun.SetAddr(d, ip+"/"+bits); err != nil {
+		n.log.Printf("更新虚拟网卡地址失败: %v", err)
+		return
+	}
+	n.log.Printf("虚拟网卡地址已更新为 %s/%s", ip, bits)
+}
+
+// applyNet 应用服务端下发的地址与网段：地址变化热更新，网段变化同步刷新网卡掩码。
+func (n *Node) applyNet(ip, cidr string) {
+	oldCIDR, _ := n.cidr.Load().(string)
+	if cidr != "" {
+		n.cidr.Store(cidr)
+		if pfx, err := netip.ParsePrefix(cidr); err == nil {
+			n.tunnelPrefix.Store(pfx.Masked())
+		}
+	}
+	if ip != "" {
+		n.setIP(ip)
+	}
+	if cidr == "" || cidr == oldCIDR {
+		return
+	}
+	n.mu.RLock()
+	d := n.tunDev
+	n.mu.RUnlock()
+	cur := n.MyIP()
+	if d == nil || cur == "" || !strings.Contains(cidr, "/") {
+		return
+	}
+	bits := strings.SplitN(cidr, "/", 2)[1]
+	if err := tun.SetAddr(d, cur+"/"+bits); err != nil {
+		n.log.Printf("网段变更后刷新网卡掩码失败: %v", err)
+		return
+	}
+	n.log.Printf("虚拟网段已变更为 %s，网卡掩码已同步", cidr)
+}
+
+// conflictIfaces 返回与虚拟网段地址重叠的其它网卡（例如 ZeroTier 的默认网段 10.147.17.0/24）。
+func (n *Node) conflictIfaces(cidr string) []string {
+	pfx, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagLoopback != 0 || ifc.Name == n.Cfg.Iface {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(ipn.IP.To4())
+			if !ok || !pfx.Contains(ip) {
+				continue
+			}
+			out = append(out, fmt.Sprintf("%s(%s)", ifc.Name, ip))
+			break
+		}
+	}
+	return out
+}
+
+// ServerConnected 返回与服务端的连通状态。
+func (n *Node) ServerConnected() bool { return n.serverOK.Load() }
+
+func (n *Node) setErr(s string) { n.lastErr.Store(s) }
+
+func resolveUDP(s string) (netip.AddrPort, error) {
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap, nil
+	}
+	ua, err := net.ResolveUDPAddr("udp4", s)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	return ua.AddrPort(), nil
+}
+
+// ---------------------------------------------------------------- 服务端交互
+
+func (n *Node) httpDo(path string, body any, out any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	url := "http://" + n.Cfg.Server + path
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Lynet-Secret", n.Cfg.Secret)
+	cl := &http.Client{Timeout: 12 * time.Second}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("服务端返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("解析服务端应答失败: %w", err)
+		}
+	}
+	return nil
+}
+
+func (n *Node) register() error {
+	req := model.RegisterReq{
+		ID:       n.Identity.ID,
+		Name:     n.Cfg.Name,
+		Platform: runtime.GOOS + "/" + runtime.GOARCH,
+		PubKey:   base64.StdEncoding.EncodeToString(n.pub),
+		UDPPort:  int(n.localPort.Load()),
+		Version:  Version,
+	}
+	var resp model.RegisterResp
+	if err := n.httpDo("/api/register", &req, &resp); err != nil {
+		return err
+	}
+	if resp.Error != "" {
+		return fmt.Errorf("%s", resp.Error)
+	}
+	n.token.Store(resp.Token)
+	n.applyNet(resp.IP, resp.CIDR)
+	if resp.ServerUDP != "" {
+		if ap, err := resolveUDP(resp.ServerUDP); err == nil {
+			n.serverUDP.Store(ap)
+		}
+	}
+	n.log.Printf("已注册到服务器，虚拟 IP %s", resp.IP)
+	// 注册拿到 token/server_udp 后立刻报到；原来要等 udpRegLoop 的 15 秒，
+	// 这期间对端根本不知道我的 UDP endpoint，开局凭空多出十几秒。
+	n.sendServerReg()
+	return nil
+}
+
+func (n *Node) sync() error {
+	tok, _ := n.token.Load().(string)
+	if tok == "" {
+		if err := n.register(); err != nil {
+			return err
+		}
+		tok, _ = n.token.Load().(string)
+	}
+	req := model.SyncReq{
+		ID:             n.Identity.ID,
+		Token:          tok,
+		Name:           n.Cfg.Name,
+		Platform:       runtime.GOOS,
+		PubKey:         base64.StdEncoding.EncodeToString(n.pub),
+		UDPPort:        int(n.localPort.Load()),
+		LocalEndpoints: n.localEndpoints(),
+	}
+	var resp model.SyncResp
+	if err := n.httpDo("/api/sync", &req, &resp); err != nil {
+		return err
+	}
+	if resp.Error != "" {
+		// token 失效则重新注册
+		n.token.Store("")
+		return fmt.Errorf("%s", resp.Error)
+	}
+	n.applyNet(resp.IP, resp.CIDR)
+	if resp.ServerUDP != "" {
+		if ap, err := resolveUDP(resp.ServerUDP); err == nil {
+			n.serverUDP.Store(ap)
+		}
+	}
+	n.applySync(resp.Peers)
+	return nil
+}
+
+func (n *Node) applySync(list []model.PeerInfo) {
+	seen := make(map[[8]byte]bool, len(list))
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, pi := range list {
+		raw, err := hex.DecodeString(pi.ID)
+		if err != nil || len(raw) != 8 {
+			continue
+		}
+		var id [8]byte
+		copy(id[:], raw)
+		if id == n.ID {
+			continue
+		}
+		seen[id] = true
+		pub, err := base64.StdEncoding.DecodeString(pi.PubKey)
+		if err != nil || len(pub) == 0 {
+			continue
+		}
+		ip, _ := netip.ParseAddr(pi.IP)
+
+		p := n.peers[id]
+		if p == nil {
+			p = &Peer{ID: id}
+			n.peers[id] = p
+			n.log.Printf("发现节点 %s (%s) 虚拟 IP %s", pi.Name, pi.ID, pi.IP)
+		}
+		if !bytes.Equal(p.Pub, pub) {
+			if p.mux != nil {
+				p.mux.Close()
+			}
+			p.sess = nil
+			p.mux = nil
+			p.mpMu.Lock()
+			p.mpInit = false
+			p.mpBuf = nil
+			p.mpMu.Unlock()
+		}
+		p.Name = pi.Name
+		p.Platform = pi.Platform
+		p.IP = ip
+		p.Pub = pub
+		p.online = pi.Online
+		// 只采纳在线节点下发的地址。服务端会为已离线但仍保留的节点返回历史
+		// local_endpoints，这些地址往往是黑洞；它们的私网分数又高于公网观测
+		// 地址，一旦成为 active 就会导致"有虚拟 IP 但谁也 ping 不通"。
+		if !pi.Online {
+			continue
+		}
+		for _, e := range pi.Endpoints {
+			if ap, err := netip.ParseAddrPort(e); err == nil {
+				n.addCandidateLocked(p, ap)
+			}
+		}
+	}
+	for id, p := range n.peers {
+		if !seen[id] {
+			if p.mux != nil {
+				p.mux.Close()
+			}
+			delete(n.peers, id)
+		}
+	}
+}
+
+func (n *Node) addCandidateLocked(p *Peer, ap netip.AddrPort) {
+	if !ap.IsValid() || ap.Port() == 0 {
+		return
+	}
+	if ap.Addr().IsUnspecified() || ap.Addr().IsLoopback() {
+		return
+	}
+	// 关键防护：虚拟网段地址是隧道内部地址，不是可达的 UDP 对端。
+	// 若把它加入候选，punch/保活/数据封包都会发往虚拟 IP，而这些包
+	// 又被本机 Wintun 网卡当成待发包读出并二次封装，形成流量环路。
+	if n.isVirtualIP(ap.Addr()) {
+		return
+	}
+	// 已有候选地址必须在热路径直接返回，不能做网卡枚举等系统调用。
+	for _, c := range p.candidates {
+		if c == ap {
+			return
+		}
+	}
+	if ap.Port() == uint16(n.localPort.Load()) && n.isLocalIP(ap.Addr()) {
+		return
+	}
+	if len(p.candidates) > 16 {
+		p.candidates = p.candidates[1:]
+	}
+	p.candidates = append(p.candidates, ap)
+}
+
+// localEndpoints 返回本机各网卡地址:UDP 端口。
+func (n *Node) localEndpoints() []string {
+	port := int(n.localPort.Load())
+	var out []string
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return out
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		// 跳过 lynet 自己的虚拟网卡，避免把虚拟 IP 当成打洞候选地址（否则会在隧道里自己绕圈）
+		if n.Cfg.Iface != "" && ifc.Name == n.Cfg.Iface {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(ipn.IP.To4())
+			if !ok || !ip.Is4() {
+				continue
+			}
+			if v, ok := n.cidr.Load().(string); ok && v != "" {
+				if _, pnet, err := net.ParseCIDR(v); err == nil && pnet.Contains(ip.AsSlice()) {
+					continue
+				}
+			}
+			out = append(out, netip.AddrPortFrom(ip, uint16(port)).String())
+		}
+	}
+	return out
+}
+
+// endpointScore 给对端地址打优先级：同一局域网 > 其它私网 > 公网。
+// 同一台机器可能同时从局域网地址和 NAT 回环的公网地址收到同一个对端的包。
+// 若按「最后收到的地址」发送，数据就会在快路径和慢路径之间来回切换，
+// 表现为时延抖动、乱序重传、吞吐掉到百兆的一小部分。
+func (n *Node) endpointScore(ap netip.AddrPort) int {
+	ip := ap.Addr()
+	if ip.IsValid() {
+		// 配置里显式声明的内网优先级最高：网卡自动发现会把 ZeroTier 的
+		// 172.16.x 也算成"同网段"，导致真正走网关的 192.168.1.x 被冷落。
+		for _, pfx := range n.lanNets {
+			if pfx.Contains(ip) {
+				return 4
+			}
+		}
+	}
+	if n.sameLAN(ip) {
+		return 3
+	}
+	if ip.IsPrivate() {
+		return 2
+	}
+	return 1
+}
+
+// sameLAN 判断地址是否属于本机某个网卡的网段。
+// 注意：必须用缓存的网段列表，绝不能每包调用 net.Interfaces()——那是一次 netlink 全量枚举，
+// 每包几十微秒，会把单线程转发路径直接打满。
+func (n *Node) sameLAN(ip netip.Addr) bool {
+	if ip.IsValid() {
+		for _, pfx := range n.lanNets {
+			if pfx.Contains(ip) {
+				return true
+			}
+		}
+	}
+	v, _ := n.localNets.Load().([]*net.IPNet)
+	for _, ipn := range v {
+		if ipn.Contains(ip.AsSlice()) {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshLocalNets 重新枚举本机网段（每 30 秒一次）。
+func (n *Node) refreshLocalNets() {
+	var out []*net.IPNet
+	locals := make(map[netip.Addr]struct{})
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if n.Cfg.Iface != "" && ifc.Name == n.Cfg.Iface {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok {
+				out = append(out, ipn)
+				if ip, ok := netip.AddrFromSlice(ipn.IP); ok {
+					locals[ip.Unmap()] = struct{}{}
+				}
+			}
+		}
+	}
+	n.localNets.Store(out)
+	n.localAddrs.Store(locals)
+}
+
+// localNetsLoop 周期性刷新本机网段缓存。
+func (n *Node) localNetsLoop() {
+	n.refreshLocalNets()
+	t := time.NewTicker(60 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-t.C:
+			n.refreshLocalNets()
+		}
+	}
+}
+
+func (n *Node) isLocalIP(ip netip.Addr) bool {
+	if ip.IsLoopback() {
+		return true
+	}
+	m, _ := n.localAddrs.Load().(map[netip.Addr]struct{})
+	_, ok := m[ip.Unmap()]
+	return ok
+}
+
+// isVirtualIP 判断地址是否落在 lynet 虚拟网段内。
+// 虚拟网段地址是隧道内部地址，绝不能作为 UDP 打洞候选：
+// 发往它的 UDP 包会被系统路由回本机 Wintun 网卡，又被 TUN 读循环
+// 重新封装发出，形成自激环路（表现为刚启动就持续数百 Mbps 上传，
+// 而用户并没有任何实际流量）。
+func (n *Node) isVirtualIP(ip netip.Addr) bool {
+	if !ip.IsValid() || !ip.Is4() {
+		return false
+	}
+	pfx, ok := n.tunnelPrefix.Load().(netip.Prefix)
+	return ok && pfx.Contains(ip)
+}
+
+// udpWrite 是所有节点间 UDP 发包的唯一出口。
+// 硬性禁止把任何节点间封包发往虚拟网段地址：这类包会被系统路由回
+// 本机 Wintun 网卡，被 TUN 读循环再次封装发送，形成自激环路，
+// 在极短时间内把上行带宽打满（实测 600~700Mbps，且无任何业务流量）。
+// 通信对端永远在物理网络上，虚拟 IP 只能出现在被封装的 IP 载荷里。
+func (n *Node) udpWrite(pkt []byte, dst netip.AddrPort) error {
+	if n.isVirtualIP(dst.Addr()) {
+		n.virtualDrop.Add(1)
+		if n.virtualDrop.Load() == 1 {
+			n.log.Printf("已拦截发往虚拟网段的隧道封包（%s），避免自激环路；若持续出现说明对端或服务端下发了错误的候选地址", dst)
+		}
+		return nil
+	}
+	_, err := n.udp.WriteToUDPAddrPort(pkt, dst)
+	if err != nil {
+		n.sendDrop.Add(1)
+	} else {
+		n.txPkts.Add(1)
+	}
+	return err
+}
+
+// ---------------------------------------------------------------- 后台循环
+
+func (n *Node) syncLoop() {
+	interval := 10 * time.Second
+	first := true
+	if err := n.sync(); err != nil {
+		n.log.Printf("同步服务器失败: %v", err)
+		n.setErr(err.Error())
+	} else {
+		n.serverOK.Store(true)
+		n.lastSync.Store(time.Now().Unix())
+		n.setErr("")
+		// 首次同步刚拿到 peers，立刻报到并打一轮洞，不等各自 ticker。
+		if first {
+			first = false
+			n.sendServerReg()
+			n.punchAll()
+		}
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-t.C:
+			if err := n.sync(); err != nil {
+				if n.serverOK.Swap(false) {
+					n.log.Printf("与服务器连接中断: %v", err)
+				}
+				n.setErr(err.Error())
+			} else {
+				if !n.serverOK.Swap(true) {
+					n.log.Printf("与服务器连接恢复")
+				}
+				n.lastSync.Store(time.Now().Unix())
+				n.setErr("")
+			}
+		}
+	}
+}
+
+func (n *Node) udpRegLoop() {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-t.C:
+			n.sendServerReg()
+		}
+	}
+}
+
+func (n *Node) sendServerReg() {
+	tok, _ := n.token.Load().(string)
+	if tok == "" {
+		return
+	}
+	buf := make([]byte, 0, 32)
+	buf = append(buf, 'L', 'Y', 'S', 1)
+	buf = append(buf, n.ID[:]...)
+	buf = append(buf, tok...)
+	sa, _ := n.serverUDP.Load().(netip.AddrPort)
+	if !sa.IsValid() {
+		return
+	}
+	_, _ = n.udp.WriteToUDPAddrPort(buf, sa)
+}
+
+func (n *Node) readLoop() {
+	// 固定到系统线程并提高优先级：收发是整条隧道的关键路径
+	runtime.LockOSThread()
+	boostIOThread()
+	r := &nodeReader{Node: n, decBuf: make([]byte, 0, 2048)}
+	buf := make([]byte, 262144)
+	for {
+		rn, addr, err := n.udp.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			select {
+			case <-n.stop:
+				return
+			default:
+			}
+			n.log.Printf("UDP 读取错误: %v", err)
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		if rn < 4 {
+			continue
+		}
+		if buf[0] == 'L' && buf[1] == 'Y' && buf[2] == 'S' {
+			n.handleServerPacket(buf[:rn], addr)
+			continue
+		}
+		if buf[0] == proto.Magic0 && buf[1] == proto.Magic1 && buf[2] == proto.Version {
+			n.rxPkts.Add(1)
+			// 同步处理完成后才复用 buf，不必再为每个报文复制一份。
+			r.handlePeerPacket(buf[:rn], addr)
+		} else if rn >= proto.FastHeaderLen+1 {
+			// 高速/明文报文头部特征不同，交给会话认证判定。
+			n.rxPkts.Add(1)
+			r.handlePeerPacket(buf[:rn], addr)
+		}
+	}
+}
+
+func (n *Node) handleServerPacket(pkt []byte, addr netip.AddrPort) {
+	if len(pkt) < 4 {
+		return
+	}
+	switch pkt[3] {
+	case 2: // 服务端确认，回带观测到的公网地址
+		if len(pkt) > 4 {
+			n.log.Printf("UDP 通路正常，服务器观测到本端地址 %s", string(pkt[4:]))
+		}
+	}
+}
+
+func (n *Node) session(p *Peer) (*proto.Session, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p.sess != nil {
+		return p.sess, nil
+	}
+	s, err := proto.NewSession(n.priv, p.Pub, n.ID, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	p.sess = s
+	return s, nil
+}
+
+func (n *Node) muxOf(p *Peer) *stream.Mux {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p.mux != nil {
+		return p.mux
+	}
+	peer := p
+	p.mux = stream.New(
+		func(frame []byte) error {
+			inner := make([]byte, 1+len(frame))
+			inner[0] = proto.InnerStream
+			copy(inner[1:], frame)
+			return n.sendInner(peer, proto.TypeData, inner)
+		},
+		n.dialLocal,
+	)
+	return p.mux
+}
+
+// sealFor 按协商结果选择封包方式：明文 > 头部认证 > 全加密。
+// 明文只在双方都声明 raw=1 时启用，老节点会继续走原来的加密路径。
+func (n *Node) sealFor(p *Peer, sess *proto.Session, typ byte, inner []byte, buf []byte) ([]byte, error) {
+	n.mu.RLock()
+	rawOK, fastOK := p.rawOK, p.fastOK
+	n.mu.RUnlock()
+	if n.Cfg.RawMode && rawOK {
+		return sess.SealRawInto(buf[:0], n.ID, p.ID, inner), nil
+	}
+	if n.Cfg.FastMode && fastOK && typ == proto.TypeData && len(inner) > 20 && inner[0] == proto.InnerIP {
+		return sess.SealFastInto(buf[:0], n.ID, p.ID, inner)
+	}
+	return sess.SealInto(buf[:0], typ, n.ID, p.ID, inner)
+}
+
+// dialLocal 在本机发起 TCP 连接。目标是本节点自己的虚拟 IP 时连接回环地址。
+func (n *Node) dialLocal(addr netip.AddrPort) (net.Conn, error) {
+	ip := addr.Addr()
+	if my := n.MyIP(); my != "" {
+		if own, err := netip.ParseAddr(my); err == nil && own == ip {
+			ip = netip.MustParseAddr("127.0.0.1")
+		}
+	}
+	d := net.Dialer{Timeout: 10 * time.Second}
+	return d.Dial("tcp", netip.AddrPortFrom(ip, addr.Port()).String())
+}
+
+func (n *Node) sendInner(p *Peer, typ byte, inner []byte) error {
+	n.mu.RLock()
+	sess := p.sess
+	active := p.active
+	has := p.hasActive
+	// active 长时间没有回包说明这条路径是黑洞（同 NAT 下服务端下发的私网
+	// local 地址可能跨网段不可达）。此时必须向所有候选发散，否则数据全发进
+	// 黑洞，对端收不到、也就永远没有回包来纠正。
+	stale := has && time.Since(time.Unix(0, p.activeSeen.Load())) > 3*time.Second
+	n.mu.RUnlock()
+	if sess == nil {
+		var err error
+		if sess, err = n.session(p); err != nil {
+			return err
+		}
+	}
+	if has && !stale {
+		buf := n.txPool.Get().([]byte)
+		pkt, err := n.sealFor(p, sess, typ, inner, buf)
+		if err != nil {
+			n.txPool.Put(buf[:0])
+			return err
+		}
+		err = n.udpWrite(pkt, active)
+		// 报文已在 WriteToUDPAddrPort 中复制进内核，可以立刻回收缓冲
+		if cap(pkt) <= 64<<10 {
+			n.txPool.Put(pkt[:0])
+		} else {
+			n.txPool.Put(buf[:0])
+		}
+		if err == nil && !n.isVirtualIP(active.Addr()) {
+			// 单向上传时本端几乎收不到对端数据，只有发出去的包能证明链路还活着。
+			// 用原子时间戳，避免每包抢全局锁。
+			p.lastSend.Store(time.Now().UnixNano())
+		}
+		return err
+	}
+	// 未直连或活跃地址失效：向所有候选地址发，用于 NAT 同时打洞 / 绕开黑洞路径。
+	pkt, err := n.sealFor(p, sess, typ, inner, nil)
+	if err != nil {
+		return err
+	}
+	for _, c := range p.candidates {
+		_ = n.udpWrite(pkt, c)
+	}
+	if len(inner) <= 512 {
+		return nil
+	}
+	// 纯 P2P：绝不经过服务端中转。打洞失败就是不通，不会偷偷改用中继。
+	return fmt.Errorf("lynet: 与 %s 尚未建立直连", p.Name)
+}
+
+func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
+	// 源地址落在虚拟网段内，说明这是隧道自身报文被路由回来的产物，
+	// 不可能是真实对端的物理地址。丢弃可防止它污染活跃路径与候选列表。
+	if n.isVirtualIP(addr.Addr()) {
+		return
+	}
+	sid, ok := proto.SenderID(pkt)
+	var p *Peer
+	var sess *proto.Session
+	if ok {
+		n.mu.RLock()
+		p = n.peers[sid]
+		if p != nil {
+			sess = p.sess
+		}
+		n.mu.RUnlock()
+	}
+	if sess == nil {
+		// 高速报文没有明文节点 ID：遍历候选会话，通过 16 字节认证标签识别。
+		n.mu.RLock()
+		for _, cand := range n.peers {
+			if cand.sess == nil {
+				continue
+			}
+			var header [20]byte
+			for i := range header {
+				header[i] = pkt[i] ^ cand.sess.HeaderMask()[i]
+			}
+			if cand.sess.AuthFast(pkt, header[:]) == nil {
+				p, sess = cand, cand.sess
+				break
+			}
+		}
+		n.mu.RUnlock()
+	}
+	if p == nil {
+		return
+	}
+	if sess == nil {
+		var err error
+		sess, err = n.session(p)
+		if err != nil {
+			return
+		}
+	}
+	typ, inner, err := proto.OpenInto(n.decBuf[:0], pkt, sess)
+	if err != nil {
+		return
+	}
+	if typ != proto.TypeFast && typ != proto.TypeRaw {
+		// 高速/明文分支返回的 inner 直接指向读缓冲，不能让它变成 decBuf，
+		// 否则下一次全加密解包的 dst 会与密文重叠导致数据损坏。
+		n.decBuf = inner[:0]
+	}
+	now := time.Now()
+	nowNano := now.UnixNano()
+	isKeep := len(inner) > 0 && inner[0] == proto.InnerKeep
+	isPong := len(inner) > 0 && inner[0] == proto.InnerPong
+	isPing := len(inner) > 0 && inner[0] == proto.InnerPing
+	// PUNCH/KEEP/PING 都是对端单方面发出的探测包，只证明"它→我"单向可达，
+	// 不能证明"我→它"通。旧逻辑把 PING 当普通数据包：对端每 2 秒向全部候选
+	// 发 PING，收到后按静态分数把 active 切到私网/历史地址；该地址单向可达时
+	// ACK 全发进黑洞、TCP 掉到几十 KB/s，几秒后才切回，形成"降速→慢慢恢复"
+	// 循环。现在只有 PONG（我主动探测的回包，双向铁证）和真实数据包能接管
+	// active，探测包只加入候选列表。
+	isCtl := typ == proto.TypePunch || isKeep || isPing
+	// 快路径：绝大多数数据来自当前活跃地址，不需要拿 n.mu，也不打分。
+	act, _ := p.activeFast.Load().(netip.AddrPort)
+	if !isCtl && act.IsValid() && act == addr {
+		p.activeSeen.Store(nowNano)
+		p.lastRecv.Store(nowNano)
+	} else {
+		n.mu.Lock()
+		// 对方从新的源端口回连（打洞 / peer-reflexive 地址），把它加入候选。
+		if isCtl {
+			n.addCandidateLocked(p, addr)
+		}
+		prev := p.active
+		prevHad := p.hasActive
+		switchTo := false
+		switch {
+		case !p.hasActive:
+			// 只有真实数据或 PONG 才建立 active，避免单向探测包锁定路径。
+			switchTo = !isCtl || isPong
+		case addr == p.active:
+			// 只有证明双向可达的 PONG / 数据包才刷新活跃计时
+			if !isCtl {
+				p.activeSeen.Store(nowNano)
+			}
+		case isPong:
+			// PONG 是我主动 ping 的回包，双向必然可达，最高优先级锁定
+			switchTo = true
+		case isCtl:
+			// 探测包不接管 active，只入候选表
+		case now.Sub(time.Unix(0, p.activeSeen.Load())) > 3*time.Second:
+			// 当前 active 超过 3 秒没有真正回包说明是黑洞，无条件切到
+			// 实际回包的地址，哪怕它分数更低。
+			switchTo = true
+		default:
+			// 当前路径健康时，更优地址才允许接管，避免来回抖动。
+			// 打分只在冷路径且确实需要比较时做，不再每包遍历网段缓存。
+			switchTo = n.endpointScore(addr) > p.activeScore
+		}
+		if switchTo {
+			p.active = addr
+			p.activeScore = n.endpointScore(addr)
+			p.hasActive = true
+			p.activeSeen.Store(nowNano)
+			p.activeFast.Store(addr)
+		}
+		if (!prevHad || prev != p.active) && now.Sub(time.Unix(0, p.lastSwLog.Load())) > 30*time.Second {
+			p.lastSwLog.Store(nowNano)
+			n.log.Printf("与 %s (%s) 建立 UDP 直连: %s", p.Name, p.IDString(), p.active)
+		}
+		p.lastRecv.Store(nowNano)
+		n.mu.Unlock()
+	}
+	if len(inner) == 0 {
+		return
+	}
+	switch inner[0] {
+	case proto.InnerIP:
+		// 入口也要过滤：其它节点若未升级，仍可能把底层 VPN 的控制包发进来。
+		if !n.blockedIPv4(inner[1:]) {
+			n.writeTUN(inner[1:])
+		}
+	case proto.InnerStream:
+		// 流帧可能会被上层排队，必须复制一份，不能指向复用缓冲
+		frame := make([]byte, len(inner)-1)
+		copy(frame, inner[1:])
+		n.muxOf(p).Handle(frame)
+	case proto.InnerPing:
+		if len(inner) >= 9 {
+			reply := make([]byte, 9)
+			reply[0] = proto.InnerPong
+			copy(reply[1:], inner[1:9])
+			_ = n.sendInner(p, proto.TypeData, reply)
+		}
+	case proto.InnerPong:
+		if len(inner) >= 9 {
+			ts := int64(binaryU64(inner[1:9]))
+			if ts > 0 {
+				rtt := time.Since(time.Unix(0, ts))
+				n.mu.Lock()
+				p.rtt = rtt
+				n.mu.Unlock()
+			}
+		}
+	case proto.InnerKeep:
+		fast, raw := false, false
+		for _, s := range proto.DecodeKeep(inner[1:]) {
+			if s == proto.KeepFastToken {
+				fast = true
+				continue
+			}
+			if s == proto.KeepRawToken {
+				raw = true
+				continue
+			}
+			if ap, err := netip.ParseAddrPort(s); err == nil {
+				n.mu.Lock()
+				n.addCandidateLocked(p, ap)
+				n.mu.Unlock()
+			}
+		}
+		if fast || raw {
+			n.mu.Lock()
+			if fast && !p.fastOK {
+				p.fastOK = true
+			}
+			if raw && !p.rawOK && n.Cfg.RawMode {
+				p.rawOK = true
+				n.log.Printf("与 %s 协商启用明文传输（完全放弃加密与认证）", p.Name)
+			}
+			n.mu.Unlock()
+		}
+	}
+	_ = typ
+}
+
+func (n *Node) writeTUN(pkt []byte) {
+	n.mu.RLock()
+	d := n.tunDev
+	n.mu.RUnlock()
+	if d == nil || len(pkt) < 20 {
+		return
+	}
+
+	if err := d.Write(pkt); err != nil {
+		n.tunDrop.Add(1)
+	}
+}
+
+func (n *Node) tunLauncher() {
+	cidr := ""
+	for {
+		select {
+		case <-n.stop:
+			return
+		default:
+		}
+		if v, ok := n.cidr.Load().(string); ok && v != "" {
+			cidr = v
+		}
+		if n.MyIP() != "" && cidr != "" {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	myIP := n.MyIP()
+	addr := myIP
+	if strings.Contains(cidr, "/") {
+		addr = myIP + "/" + strings.SplitN(cidr, "/", 2)[1]
+	}
+	for _, c := range n.conflictIfaces(cidr) {
+		n.log.Printf("警告: 虚拟网段 %s 与网卡 %s 地址重叠，可能造成路由冲突（ZeroTier 默认网段即 10.147.17.0/24，建议在服务端换网段）", cidr, c)
+	}
+	var prefix netip.Prefix
+	if v, ok := n.tunnelPrefix.Load().(netip.Prefix); ok {
+		prefix = v
+	}
+	mtu := effectiveMTU(n.Cfg.MTU, n.Cfg.Iface, prefix)
+	dev, err := tun.Open(n.Cfg.Iface, addr, mtu)
+	if err != nil {
+		n.log.Printf("打开 TUN 失败: %v（将以代理模式继续运行）", err)
+		n.setErr("tun: " + err.Error())
+		return
+	}
+	n.mu.Lock()
+	n.tunDev = dev
+	n.mu.Unlock()
+	n.log.Printf("虚拟网卡 %s 已就绪: %s (MTU %d, 配置 %d)", dev.Name(), addr, mtu, n.Cfg.MTU)
+
+	n.wg.Add(1)
+	defer n.wg.Done()
+	buf := make([]byte, 262144)
+	for {
+		rn, err := dev.Read(buf[1:])
+		if err != nil {
+			select {
+			case <-n.stop:
+				return
+			default:
+			}
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		// 只处理 IPv4：wintun/tun 上还会有 IPv6（mDNS/SSDP/RS 等）与畸形帧，
+		// 之前会把它们当成 IPv4 转发出去，造成大量无用小包（实测上万个/秒）。
+		if rn < 20 || buf[1]>>4 != 4 {
+			n.badPkt.Add(1)
+			continue
+		}
+		ihl := int(buf[1]&0x0f) * 4
+		if ihl < 20 || rn < ihl {
+			n.badPkt.Add(1)
+			continue
+		}
+		// 兜底防护：丢弃被系统路由回虚拟网卡的隧道自身报文。
+		// 一旦某条路径误指向虚拟 IP，发给它的 UDP 包会从 Wintun 读出来，
+		// 再次封装发送就会自激环路；这里直接掐断最后一环。
+		if n.isLoopedTunnelPacket(buf[1 : 1+rn]) {
+			n.loopDrop.Add(1)
+			continue
+		}
+		if n.blockedIPv4(buf[1 : 1+rn]) {
+			if n.blockedPkt.Add(1) == 1 {
+				n.log.Printf("已按 blocked_ports=%v 过滤 TUN 流量，避免与底层 VPN 互相嵌套形成环路", n.Cfg.BlockedPorts)
+			}
+			continue
+		}
+		dst := netip.AddrFrom4([4]byte{buf[17], buf[18], buf[19], buf[20]})
+		p := n.peerByIP(dst)
+		if p == nil {
+			n.badPkt.Add(1)
+			continue
+		}
+
+		switch buf[10] {
+		case 1:
+			n.icmpTx.Add(1)
+		case 6:
+			n.tcpTx.Add(1)
+		case 17:
+			n.udpTx.Add(1)
+		}
+
+		if buf[10] == 17 && (dst.IsMulticast() || dst == netip.MustParseAddr("10.88.255.255")) {
+			n.bcastTx.Add(1)
+		}
+
+		buf[0] = proto.InnerIP
+		_ = n.sendInner(p, proto.TypeData, buf[:rn+1])
+	}
+}
+
+func (n *Node) peerByIP(ip netip.Addr) *Peer {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	for _, p := range n.peers {
+		if p.IP == ip {
+			return p
+		}
+	}
+	return nil
+}
+
+// PeerByIP 供代理层使用。
+func (n *Node) PeerByIP(ip netip.Addr) *Peer {
+	return n.peerByIP(ip)
+}
+
+// Dial 通过指定对端建立一个隧道 TCP 流。
+func (n *Node) Dial(p *Peer, addr netip.AddrPort) (*stream.Stream, error) {
+	if my := n.MyIP(); my != "" && addr.Addr().String() == my {
+		addr = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), addr.Port())
+	}
+	return n.muxOf(p).Open(addr)
+}
+
+// IsSelfIP 判断 IP 是否为本节点虚拟 IP。
+func (n *Node) IsSelfIP(ip netip.Addr) bool {
+	my := n.MyIP()
+	return my != "" && my == ip.String()
+}
+
+func (n *Node) punchLoop() {
+	// 有节点未直连时 2 秒一次积极打洞；全部直连后降到 6 秒，显著降低 CPU。
+	t := time.NewTicker(2 * time.Second)
+	fast := 0
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-t.C:
+			n.punchAll()
+			// 开局约 4 秒高频探测，尽快收到 PONG 锁定可用 active 路径。
+			if fast < 8 {
+				fast++
+				t.Reset(500 * time.Millisecond)
+				continue
+			}
+			interval := 6 * time.Second
+			n.mu.RLock()
+			for _, p := range n.peers {
+				if !p.hasActive {
+					interval = 2 * time.Second
+					break
+				}
+			}
+			n.mu.RUnlock()
+			t.Reset(interval)
+		}
+	}
+}
+
+func (n *Node) punchAll() {
+	caps := []string{proto.KeepFastToken}
+	if n.Cfg.RawMode {
+		caps = append(caps, proto.KeepRawToken)
+	}
+	keep := proto.EncodeKeep(append(n.localEndpoints(), caps...))
+	now := time.Now()
+	n.mu.RLock()
+	peers := make([]*Peer, 0, len(n.peers))
+	for _, p := range n.peers {
+		peers = append(peers, p)
+	}
+	n.mu.RUnlock()
+
+	for _, p := range peers {
+		n.mu.RLock()
+		last := time.Unix(0, p.lastRecv.Load())
+		if t := time.Unix(0, p.lastSend.Load()); t.After(last) {
+			last = t
+		}
+		active := p.active
+		has := p.hasActive
+		cands := append([]netip.AddrPort(nil), p.candidates...)
+		n.mu.RUnlock()
+
+		if has && now.Sub(last) < 12*time.Second {
+			// 已直连：仅保活
+			keepInner := append([]byte{proto.InnerKeep}, keep...)
+			_ = n.sendInner(p, proto.TypeData, keepInner)
+			// 顺带测时延：每 3 秒一次，用于状态页展示传输层 RTT
+			ping := make([]byte, 9)
+			ping[0] = proto.InnerPing
+			binaryPutU64(ping[1:], uint64(now.UnixNano()))
+			if sess, err := n.session(p); err == nil {
+				if px, err := n.sealFor(p, sess, proto.TypeData, ping, nil); err == nil {
+					// 已直连时 PING 也只发 active：底层节点若还是旧版，会把收到的
+					// PING 当数据包并按静态分数切换 active，向全部候选发 PING 会
+					// 诱导对端把路径切到不可达地址，导致下载掉速。
+					if active.IsValid() {
+						_ = n.udpWrite(px, active)
+					}
+				}
+			}
+			continue
+		}
+		if has && now.Sub(last) >= 12*time.Second {
+			n.mu.Lock()
+			p.hasActive = false
+			p.activeFast.Store(netip.AddrPort{})
+			n.mu.Unlock()
+			n.log.Printf("与 %s 的直连超时，重新打洞", p.Name)
+		}
+		sess, err := n.session(p)
+		if err != nil {
+			continue
+		}
+		pkt, err := n.sealFor(p, sess, proto.TypePunch, append([]byte{proto.InnerKeep}, keep...), nil)
+		if err != nil {
+			continue
+		}
+		for _, c := range cands {
+			_ = n.udpWrite(pkt, c)
+		}
+		if has {
+			_ = n.udpWrite(pkt, active)
+		}
+		// 顺带测一下时延：无条件探测所有候选，让 PONG 找出真正双向可达的地址。
+		ping := make([]byte, 9)
+		ping[0] = proto.InnerPing
+		binaryPutU64(ping[1:], uint64(now.UnixNano()))
+		if px, err := n.sealFor(p, sess, proto.TypeData, ping, nil); err == nil {
+			for _, c := range cands {
+				_ = n.udpWrite(px, c)
+			}
+			if has {
+				_ = n.udpWrite(px, active)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------- 状态文件
+
+// PeerStatus 状态输出。
+type PeerStatus struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	IP       string `json:"ip"`
+	Platform string `json:"platform"`
+	Direct   bool   `json:"direct"`
+	Endpoint string `json:"endpoint"`
+	RTTms    int64  `json:"rtt_ms"`
+	LastRecv string `json:"last_recv"`
+	Online   bool   `json:"online"`
+}
+
+// Status 节点状态。
+type Status struct {
+	Updated         string       `json:"updated"`
+	NodeID          string       `json:"node_id"`
+	Name            string       `json:"name"`
+	VirtualIP       string       `json:"virtual_ip"`
+	CIDR            string       `json:"cidr"`
+	Mode            string       `json:"mode"`
+	Server          string       `json:"server"`
+	ServerConnected bool         `json:"server_connected"`
+	LastSync        string       `json:"last_sync"`
+	LastError       string       `json:"last_error"`
+	Peers           []PeerStatus `json:"peers"`
+}
+
+// Snapshot 生成当前状态。
+func (n *Node) Snapshot() Status {
+	st := Status{
+		Updated:         time.Now().Format(time.RFC3339),
+		NodeID:          n.Identity.ID,
+		Name:            n.Cfg.Name,
+		VirtualIP:       n.MyIP(),
+		Mode:            n.Cfg.Mode,
+		Server:          n.Cfg.Server,
+		ServerConnected: n.serverOK.Load(),
+	}
+	if v, ok := n.cidr.Load().(string); ok {
+		st.CIDR = v
+	}
+	if v := n.lastSync.Load(); v > 0 {
+		st.LastSync = time.Unix(v, 0).Format(time.RFC3339)
+	}
+	if v, ok := n.lastErr.Load().(string); ok {
+		st.LastError = v
+	}
+	n.mu.RLock()
+	for _, p := range n.peers {
+		ps := PeerStatus{
+			ID:       p.IDString(),
+			Name:     p.Name,
+			IP:       p.IP.String(),
+			Platform: p.Platform,
+			Direct:   p.hasActive && time.Since(time.Unix(0, p.lastRecv.Load())) < 15*time.Second,
+			RTTms:    p.rtt.Milliseconds(),
+			Online:   p.online,
+		}
+		if p.hasActive {
+			ps.Endpoint = p.active.String()
+		}
+		if v := p.lastRecv.Load(); v > 0 {
+			ps.LastRecv = time.Unix(0, v).Format(time.RFC3339)
+		}
+		st.Peers = append(st.Peers, ps)
+	}
+	n.mu.RUnlock()
+	return st
+}
+
+func (n *Node) statusLoop() {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	ticks := 0
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-t.C:
+			st := n.Snapshot()
+			b, err := json.MarshalIndent(st, "", "  ")
+			if err != nil {
+				continue
+			}
+			ticks++
+
+			if rx := n.rxPkts.Load(); rx > 0 && ticks%20 == 0 {
+
+				n.mu.RLock()
+				var sb strings.Builder
+				for _, pp := range n.peers {
+					if pp.rtt > 0 {
+						fmt.Fprintf(&sb, " %s=%.2fms", pp.Name, float64(pp.rtt.Microseconds())/1000)
+					}
+				}
+				n.mu.RUnlock()
+				n.log.Printf("统计: 收 %d 包 / 发 %d 包 / 写网卡失败 %d / 发送失败 %d / TUN 出包 tcp=%d udp=%d icmp=%d 广播=%d 非IPv4丢弃=%d 端口过滤丢弃=%d 自环丢弃=%d 虚拟网段拦截=%d 传输时延:%s", rx, n.txPkts.Load(), n.tunDrop.Load(), n.sendDrop.Load(), n.tcpTx.Load(), n.udpTx.Load(), n.icmpTx.Load(), n.bcastTx.Load(), n.badPkt.Load(), n.blockedPkt.Load(), n.loopDrop.Load(), n.virtualDrop.Load(), sb.String())
+			}
+			path := filepath.Join(n.Cfg.DataDir, "status.json")
+			tmp := path + ".tmp"
+			if err := os.WriteFile(tmp, b, 0o644); err == nil {
+				_ = os.Rename(tmp, path)
+			}
+		}
+	}
+}
+
+// IDString 返回节点 ID 的十六进制字符串。
+func (p *Peer) IDString() string { return hex.EncodeToString(p.ID[:]) }
+
+// isLoopedTunnelPacket 判断 TUN 读出的包是否是本机隧道封包被系统路由回虚拟网卡。
+// 自激环路的包一定同时满足：IPv4 + UDP + 目的 IP 在虚拟网段 + UDP 载荷带
+// lynet 报文魔数 'L”Y'（全加密/明文头）或可匹配任一会话的 fast 掩码头。
+// 正常业务包（即便发往虚拟 IP）载荷不会带 lynet 魔数，因此不会误伤。
+func (n *Node) isLoopedTunnelPacket(ip []byte) bool {
+	if len(ip) < 20 || ip[0]>>4 != 4 || ip[9] != 17 {
+		return false
+	}
+	ihl := int(ip[0]&0x0f) * 4
+	if ihl < 20 || len(ip) < ihl+8 {
+		return false
+	}
+	dst := netip.AddrFrom4([4]byte{ip[16], ip[17], ip[18], ip[19]})
+	if !n.isVirtualIP(dst) {
+		return false
+	}
+	payload := ip[ihl+8:]
+	if len(payload) < 4 {
+		return false
+	}
+	if payload[0] == proto.Magic0 && payload[1] == proto.Magic1 && payload[2] == proto.Version {
+		return true
+	}
+	// fast 头的 magic 被会话掩码隐藏，逐个会话尝试还原后校验。
+	if len(payload) >= proto.FastHeaderLen {
+		n.mu.RLock()
+		defer n.mu.RUnlock()
+		for _, p := range n.peers {
+			if p.sess == nil {
+				continue
+			}
+			m := p.sess.HeaderMask()
+			if payload[0]^m[0] == proto.Magic0 && payload[1]^m[1] == proto.Magic1 && payload[2]^m[2] == proto.Version {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// blockedIPv4 解析一个原始 IPv4 报文并检查端口黑名单。
+func (n *Node) blockedIPv4(ip []byte) bool {
+	if len(ip) < 20 || ip[0]>>4 != 4 {
+		return false
+	}
+	ihl := int(ip[0]&0x0f) * 4
+	if ihl < 20 || len(ip) < ihl {
+		return false
+	}
+	return n.blockedTUNPort(ip[9], ip, ihl, len(ip))
+}
+
+// blockedTUNPort 检查原始 IPv4 报文的 TCP/UDP 源端口或目的端口是否在黑名单中。
+// ip 从 IPv4 头第 0 字节开始，ihl 为头部长度，total 为整个 IP 报文长度。
+func (n *Node) blockedTUNPort(ipProto byte, ip []byte, ihl, total int) bool {
+	if len(n.Cfg.BlockedPorts) == 0 || (ipProto != 6 && ipProto != 17) {
+		return false
+	}
+	if ihl < 20 || total < ihl+4 || len(ip) < ihl+4 {
+		return false
+	}
+	sport := int(ip[ihl])<<8 | int(ip[ihl+1])
+	dport := int(ip[ihl+2])<<8 | int(ip[ihl+3])
+	for _, p := range n.Cfg.BlockedPorts {
+		if p > 0 && p <= 65535 && (sport == p || dport == p) {
+			return true
+		}
+	}
+	return false
+}
+
+func binaryPutU64(b []byte, v uint64) {
+	for i := 0; i < 8; i++ {
+		b[i] = byte(v >> (56 - 8*i))
+	}
+}
+
+func binaryU64(b []byte) uint64 {
+	var v uint64
+	for i := 0; i < 8; i++ {
+		v = v<<8 | uint64(b[i])
+	}
+	return v
+}

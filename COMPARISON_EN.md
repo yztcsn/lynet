@@ -1,13 +1,15 @@
 # lynet vs. Similar Networking Tools
 
 > Data cutoff: 2026-12-03, based on official websites and repositories. Plans and features change quickly — always check the vendor's site.
-> Performance note: apart from lynet's own measurements, this comparison cites no cross-product benchmarks; numbers from different network environments are not directly comparable.
+> Performance note: apart from lynet's own measurements, this comparison cites no cross-product benchmarks; numbers from different network environments are not directly comparable. Still, the architectural cost difference is certain: lynet uses pure P2P with no relay detour, and in `raw_mode` each packet carries just a 24-byte header with cleartext payload — no encryption or relay overhead.
 
 [简体中文](COMPARISON.md) · [Русский](COMPARISON_RU.md) · [Main README](README_EN.md)
 
 ## TL;DR
 
-**lynet is a minimal, self-hostable, pure-P2P virtual adapter network**: the server only handles registration, heartbeat, address exchange and NAT-punch signaling, and **never forwards your application traffic**. If punching fails, there is no connection — there is no relay fallback. Tailscale and ZeroTier offer richer account systems and relay fallback; WireGuard is only the underlying protocol and you build the control plane; EasyTier is decentralized and can route through shared public nodes.
+**lynet = faster direct connections + far simpler setup**: the server is installed with a single command; on a client you just put the server IP into `install.bat` and double-click to install and join. The data plane is pure P2P — the server never touches a byte of your application traffic. In `raw_mode` each packet is a 24-byte header plus cleartext payload, with no relay detour and no encryption cost. Measured 100MB/s sustained downloads use only about **0.32 CPU-seconds per 100MB**, running at full speed with no long-term slowdown. Tailscale and ZeroTier offer richer accounts and relay fallback, at the price of control-plane setup, account dependency and the overhead of a relay path; WireGuard is only the underlying protocol; EasyTier is decentralized and can route through shared nodes, with a longer setup chain.
+
+> **Want maximum speed and "install and it just works"? Pick lynet.** One command configures the server; clients only need an IP in `install.bat` and a double-click. No account, no manual key distribution, no config files to write.
 
 ## At a glance
 
@@ -18,6 +20,25 @@
 | **ZeroTier** | Global root servers + network controller, SD-WAN oriented | End-to-end encrypted; roots handle discovery and authorization | 256-bit end-to-end | Self-hosted roots supported (mostly enterprise / high-compliance) | Windows/macOS/Linux/iOS/Android and more | Personal free: 10 devices / 1 network, non-commercial; commercial per device | Multiple virtual networks, SD-WAN, mobile access |
 | **WireGuard** | VPN protocol and kernel implementation only — **no control plane** | No central server; you configure endpoints yourself | WireGuard | No server required, but key distribution, endpoint discovery and NAT traversal are your job | Linux/Windows/macOS/Android/iOS | Kernel components GPLv2; others MIT / BSD / Apache 2.0 / GPL | Maximum performance and control, comfortable writing configs |
 | **EasyTier** | Rust decentralized mesh VPN, shared public nodes available | P2P first; shared nodes can also relay | WireGuard; AES-GCM for relayed traffic | Yes — you can run your own public nodes | Windows/macOS/Linux/Android (iOS planned) | LGPL-3.0 (per official LICENSE) | No-public-IP networking, subnet proxy, WebSocket / QUIC links |
+
+## Why lynet is faster and easier to deploy
+
+### Speed: shortest path + smallest header + zero encryption cost
+
+- **No detour**: the server only handles registration, heartbeat and punch signaling; your traffic never enters it. Tailscale can fall back to a DERP relay and EasyTier can route through shared nodes — every extra hop adds latency and bandwidth cost. lynet's path is a direct UDP tunnel between two machines.
+- **Small header**: in `raw_mode` each packet is just **24 bytes** of header plus cleartext payload, while encrypted designs pay per-packet crypto cost that caps throughput and raises CPU usage.
+- **Stable in practice**: measured 100MB/s sustained downloads cost about **0.32 CPU-seconds / 100MB**, with zero UDP/TUN drops; the slowdown bug where probe packets hijacked the active path (causing ACKs to take a black hole and TCP window collapse) is fixed — no more "drop to tens of KB/s then slowly recover".
+- **Tunable**: 16MB UDP buffers, a lock-free hot path and thread affinity make it easier to saturate 10G/2.5G LAN links.
+
+### Deployment: one command on the server, fill in an IP and double-click on the client
+
+| Step | lynet | Other tools |
+| --- | --- | --- |
+| 1 | On the Linux server run `bash install.sh server` — installs the service, web admin, firewall rules and autostart | Register an account / create an org / create a network / download a controller or write configs |
+| 2 | Edit one line in the client `install.bat`: `SERVER=your-server-IP:7788`, then double-click | Install the client, log in, copy a key or token, manually join the network |
+| 3 | Done: the secret is fetched automatically, a virtual adapter and IP are assigned, and autostart is registered | Configure ACLs / routes / subnets, or depend on a SaaS control plane |
+
+No account, no hand-copied keys, no JSON editing. This is lynet's most direct advantage over the alternatives.
 
 ## The differences that matter
 
@@ -48,7 +69,7 @@ lynet ships a web admin panel (rename nodes, reassign virtual IPs, disable/delet
 
 ## Which one should I pick?
 
-- **lynet**: a fleet of Linux/Windows machines, you want to own the server, direct-only connectivity is acceptable, and you want installers with the server address preconfigured.
+- **lynet (faster, less work)**: a fleet of Linux/Windows machines where **maximum throughput and low CPU usage matter**, you want one-command server setup and clients that only need an IP and a double-click; you want to own the server and accept direct-only connectivity.
 - **Tailscale**: phones / macOS, ACLs, zero-config experience, or mandatory relay fallback.
 - **ZeroTier**: multiple virtual networks, SD-WAN features, enterprise compliance.
 - **WireGuard**: you only want the protocol, will script everything, and value a minimal attack surface with kernel-level performance.

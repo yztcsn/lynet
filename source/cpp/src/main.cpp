@@ -1,0 +1,1469 @@
+// lynet C++ Windows client (MinGW64 build)
+// Minimal data plane: HTTP register/sync, UDP punch, raw/encrypted packets, Wintun.
+#include <winsock2.h>
+#include <windows.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <winhttp.h>
+#include <bcrypt.h>
+#include "crypto.h"
+#include "json.h"
+#include "stream.h"
+#include "proxy.h"
+#include "ctl.h"
+#include "wintun.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cwchar>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
+
+using namespace std;
+
+static const int MAGIC0 = 0x4c, MAGIC1 = 0x59, VERSION = 1;
+static const int TYPE_PUNCH = 1, TYPE_DATA = 2, TYPE_FAST = 3, TYPE_RAW = 4;
+static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5;
+
+struct Config {
+    string server = "YOUR_SERVER_IP:7788";
+    string secret;
+    string name = "DELL_CPP";
+    string iface = "lynet";
+    string cidr;            // 安装脚本从 /api/join 写入，注册前即可识别虚拟网段
+    int mtu = 1400; // 物理网卡通常 1500，隧道封装约 100 字节，留足余量避免 IP 分片
+    int listen = 7789;
+    bool rawMode = true;
+    bool fastMode = true;
+    string mode = "tun";
+    string socks = "127.0.0.1:11080";
+    vector<string> forwards;
+    vector<int> blockedPorts;
+    vector<string> lanNetworks;
+    string control = "127.0.0.1:11079";
+    bool noTray = true;
+};
+
+static std::string envPath(const char* name) {
+    char buf[MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableA(name, buf, MAX_PATH);
+    return n ? string(buf, n) : string();
+}
+
+static bool readFile(const string& path, string& out) {
+    ifstream f(path, ios::binary);
+    if (!f) return false;
+    out.assign(istreambuf_iterator<char>(f), istreambuf_iterator<char>());
+    return true;
+}
+
+static void writeFile(const string& path, const string& data) {
+    ofstream f(path, ios::binary | ios::trunc);
+    f.write(data.data(), data.size());
+}
+
+static string dataDir() {
+    string d = envPath("ProgramData");
+    if (d.empty()) d = "C:\\ProgramData";
+    return d + "\\lynet";
+}
+
+static Config loadConfig() {
+    Config c;
+    string path = dataDir() + "\\lynet.json";
+    string s;
+    if (readFile(path, s)) {
+        JsonParser jp(s);
+        Json j = jp.parse();
+        if (!j.str("server").empty()) c.server = j.str("server");
+        if (!j.str("secret").empty()) c.secret = j.str("secret");
+        if (!j.str("name").empty()) c.name = j.str("name");
+        if (!j.str("iface").empty()) c.iface = j.str("iface");
+        if (!j.str("cidr").empty()) c.cidr = j.str("cidr");
+        if (j.integer("mtu")) c.mtu = j.integer("mtu");
+        if (j.integer("listen")) c.listen = j.integer("listen");
+        c.rawMode = j.has("raw_mode") ? j.boolean("raw_mode", true) : true;
+        c.fastMode = j.has("fast_mode") ? j.boolean("fast_mode", true) : true;
+        if (!j.str("mode").empty()) c.mode = j.str("mode");
+        if (!j.str("socks").empty()) c.socks = j.str("socks");
+        if (!j.str("control").empty()) c.control = j.str("control");
+        c.noTray = j.has("no_tray") ? j.boolean("no_tray", true) : true;
+        if (j.has("forwards")) for (auto& v : j.get("forwards").arr) if (v.type == Json::Str) c.forwards.push_back(v.s);
+        if (j.has("blocked_ports")) for (auto& v : j.get("blocked_ports").arr) if (v.type == Json::Num) c.blockedPorts.push_back((int)v.num);
+        if (j.has("lan_networks")) for (auto& v : j.get("lan_networks").arr) if (v.type == Json::Str) c.lanNetworks.push_back(v.s);
+        if (!j.has("blocked_ports")) c.blockedPorts.push_back(9993);
+    }
+    if (c.blockedPorts.empty()) c.blockedPorts.push_back(9993);
+    return c;
+}
+
+struct Identity {
+    uint8_t id[8] = {0};
+    uint8_t priv[32] = {0};
+    uint8_t pub[32] = {0};
+};
+
+static Identity loadIdentity() {
+    Identity id;
+    string path = dataDir() + "\\identity.json";
+    string s;
+    if (readFile(path, s)) {
+        JsonParser jp(s);
+        Json j = jp.parse();
+        string sid = j.str("id"), spriv = j.str("privkey"), spub = j.str("pubkey");
+        if (sid.size() == 16 && hexDecode(sid, id.id, 8) && base64Decode(spriv, id.priv, 32) && base64Decode(spub, id.pub, 32)) {
+            // 自愈：旧版本因 libsodium 加载失败把公钥写成全零（X25519 低阶点），
+            // 导致对端 ECDH 失败、只能靠 raw 明文通信；Linux 对端无法协商 raw 时
+            // 就完全不通。检测到全零公钥时用私钥重算并写回。
+            bool allZero = true;
+            for (int i = 0; i < 32; i++) if (id.pub[i]) { allZero = false; break; }
+            if (allZero) {
+                uint8_t fixed[32];
+                if (x25519PubFromPriv(id.priv, fixed)) {
+                    memcpy(id.pub, fixed, 32);
+                    ostringstream oss2;
+                    oss2 << "{\"id\":\"" << hexEncode(id.id,8) << "\",\"privkey\":\""
+                         << base64Encode(id.priv,32) << "\",\"pubkey\":\""
+                         << base64Encode(id.pub,32) << "\"}";
+                    writeFile(path, oss2.str());
+                    printf("[identity] 检测到全零公钥（低阶点），已用私钥重算修复\n");
+                } else {
+                    printf("[identity] ERROR: 无法重算公钥，libsodium 加载失败\n");
+                }
+            }
+            return id;
+        }
+    }
+    x25519Generate(id.priv, id.pub);
+    HCRYPTPROV h;
+    if (CryptAcquireContext(&h, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+        CryptGenRandom(h, 8, id.id);
+        CryptReleaseContext(h, 0);
+    } else {
+        mt19937_64 rng((uint64_t)time(NULL));
+        uint64_t v = rng();
+        memcpy(id.id, &v, 8);
+    }
+    Json out;
+    out.type = Json::Obj;
+    out.obj["id"] = Json(); out.obj["id"].type = Json::Str; out.obj["id"].s = hexEncode(id.id, 8);
+    out.obj["privkey"] = Json(); out.obj["privkey"].type = Json::Str; out.obj["privkey"].s = base64Encode(id.priv, 32);
+    out.obj["pubkey"] = Json(); out.obj["pubkey"].type = Json::Str; out.obj["pubkey"].s = base64Encode(id.pub, 32);
+    ostringstream oss;
+    oss << "{\"id\":\"" << hexEncode(id.id,8) << "\",\"privkey\":\"" << base64Encode(id.priv,32)
+        << "\",\"pubkey\":\"" << base64Encode(id.pub,32) << "\"}";
+    writeFile(path, oss.str());
+    return id;
+}
+
+static string httpPost(const string& server, const string& path, const string& body, const string& secret) {
+    string host = server, portStr = "7788";
+    size_t colon = server.find(':');
+    if (colon != string::npos) { host = server.substr(0, colon); portStr = server.substr(colon + 1); }
+    wstring whost(host.begin(), host.end()), wpath, wport(portStr.begin(), portStr.end());
+    wpath.assign(path.begin(), path.end());
+    if (wpath.empty() || wpath[0] != L'/') wpath.insert(wpath.begin(), L'/');
+    HINTERNET sess = WinHttpOpen(L"lynet-cpp/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!sess) return "";
+    // 默认 WinHTTP 超时可达数十秒，网络异常时会把启动流程整个卡住。
+    // 信令请求本身很小，3~8 秒足够；失败后由上层快速重试。
+    WinHttpSetTimeouts(sess, 3000, 3000, 5000, 8000);
+    HINTERNET conn = WinHttpConnect(sess, whost.c_str(), (INTERNET_PORT)_wtoi(wport.c_str()), 0);
+    if (!conn) { WinHttpCloseHandle(sess); return ""; }
+    HINTERNET req = WinHttpOpenRequest(conn, L"POST", wpath.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return ""; }
+    wstring hdr = L"Content-Type: application/json\r\nX-Lynet-Secret: ";
+    hdr += wstring(secret.begin(), secret.end());
+    WinHttpAddRequestHeaders(req, hdr.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    WinHttpSendRequest(req, NULL, 0, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0);
+    WinHttpReceiveResponse(req, NULL);
+    string resp;
+    DWORD got = 0;
+    char buf[8192];
+    while (WinHttpReadData(req, buf, sizeof(buf), &got) && got) resp.append(buf, got);
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess);
+    return resp;
+}
+
+struct Peer {
+    uint8_t id[8] = {0};
+    uint8_t pub[32] = {0};
+    string name, platform;
+    uint32_t ip = 0;
+    uint64_t activeKey = 0;           // 唯一真相源: 原子 (ip<<32)|port, 0=无直连
+    bool hasActive = false;
+    bool rawOK = false;
+    bool fastOK = false;
+    uint32_t seq = 0;
+    uint64_t lastRecv = 0, lastSend = 0;
+    vector<sockaddr_in> cands;
+    uint8_t key[32] = {0};
+    uint8_t fastKey[32] = {0};
+    uint8_t mask[20] = {0};
+    int activeScore = 0;
+    uint64_t activeSeen = 0;
+    uint64_t rttMs = 0;
+    bool online = false;
+};
+
+static Config g_cfg;
+static Identity g_id;
+static SOCKET g_udp = INVALID_SOCKET;
+static string g_token, g_ip = "10.88.0.7", g_cidr = "10.88.0.0/16", g_serverUdp;
+static recursive_mutex g_peerMu;
+static map<string, Peer> g_peers;
+// g_peers 只插入不删除，std::map 节点地址稳定，锁外持有 Peer* 是安全的。
+// Peer 必须保持可拷贝（sendKeep 的 PeerSnap 会整份复制），所以热字段不能用
+// std::atomic 成员，改用 GCC __atomic builtins 对 POD 字段做原子访问。
+// x86-64 上对齐的 1/4/8 字节原子操作是单条指令，无锁开销。
+static inline uint64_t packAddr(const sockaddr_in& a) {
+    return (uint64_t(uint32_t(a.sin_addr.S_un.S_addr)) << 32) | uint16_t(a.sin_port);
+}
+static inline sockaddr_in addrFromKey(uint64_t k) {
+    sockaddr_in a = {};
+    a.sin_family = AF_INET;
+    a.sin_port = (unsigned short)k;
+    a.sin_addr.S_un.S_addr = (uint32_t)(k >> 32);
+    return a;
+}
+static inline uint64_t aload(const uint64_t& v) { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+static inline void astore(uint64_t& v, uint64_t x) { __atomic_store_n(&v, x, __ATOMIC_RELEASE); }
+static inline uint32_t aload32(const uint32_t& v) { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+static inline void astore32(uint32_t& v, uint32_t x) { __atomic_store_n(&v, x, __ATOMIC_RELEASE); }
+static inline bool aloadb(const bool& v) { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+static inline void astoreb(bool& v, bool x) { __atomic_store_n(&v, x, __ATOMIC_RELEASE); }
+static inline int aloadi(const int& v) { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+static inline void astori(int& v, int x) { __atomic_store_n(&v, x, __ATOMIC_RELEASE); }
+atomic<bool> g_run(true);
+atomic<int> g_exitCode(0);
+atomic<bool> g_tunReady(false); // 虚拟网卡地址是否读回校验成功（诊断用）
+// 本地网段快照。旧实现只 push_back 不清空，sendKeep 每 2 秒、syncLoop 每 10 秒
+// 各调用一次 localEndpoints()，几小时后累积数千条重复项；endpointScore() 又在
+// 每个收到的数据包上遍历它，CPU 逐步被打满、UDP 丢包，TCP 反复降窗，表现为
+// 下载一段时间后掉到几十 KB/s 再慢慢恢复。现在每次调用整体替换为去重快照。
+static vector<pair<uint32_t,uint32_t>> g_localNets;
+static atomic<uint64_t> g_rxPkts(0), g_txPkts(0), g_udpDrop(0), g_tunDrop(0);
+static void streamHandle(Peer& p, const uint8_t* f, size_t n);
+static bool sameAddr(const sockaddr_in& a, const sockaddr_in& b);
+static string endpointString(const sockaddr_in& a);
+static string keyOf(const uint8_t id[8]) { return string((const char*)id, 8); }
+
+static void deriveKey(Peer& p) {
+    uint8_t shared[32];
+    x25519ScalarMult(shared, g_id.priv, p.pub);
+    uint8_t salt[16];
+    if (memcmp(g_id.id, p.id, 8) < 0) { memcpy(salt, g_id.id, 8); memcpy(salt + 8, p.id, 8); }
+    else { memcpy(salt, p.id, 8); memcpy(salt + 8, g_id.id, 8); }
+    hkdfSha256(shared, 32, salt, 16, "lynet-session-v1", p.key);
+    hkdfSha256(p.key, 32, NULL, 0, "lynet-fast-header-v1", p.fastKey);
+    static const uint8_t zeros[20] = {0};
+    static const uint8_t maskNonce[12] = {'l','y','n','e','t','-','h','e','a','d','e','r'};
+    uint8_t tag[16];
+    aesGcmEncrypt(p.fastKey, maskNonce, zeros, 20, NULL, 0, p.mask, tag);
+}
+
+static uint32_t ipToUint(const string& s) { return inet_addr(s.c_str()); }
+
+// 从 g_cidr 解析虚拟网段（主机序），缓存供热路径快速判断。
+static uint32_t g_virtualNet = 0, g_virtualMask = 0;
+static atomic<uint64_t> g_virtualDrop(0);
+static void updateVirtualNet() {
+    size_t slash = g_cidr.find('/');
+    if (slash == string::npos) { g_virtualNet = g_virtualMask = 0; return; }
+    int bits = atoi(g_cidr.substr(slash + 1).c_str());
+    if (bits <= 0 || bits > 32) { g_virtualNet = g_virtualMask = 0; return; }
+    uint32_t ip = ntohl(inet_addr(g_cidr.substr(0, slash).c_str()));
+    uint32_t mask = ~0u << (32 - bits);
+    g_virtualNet = ip & mask;
+    g_virtualMask = mask;
+}
+
+// isVirtualAddr 判断 sockaddr_in 的地址是否是虚拟网段内部地址。
+// 这类地址绝不能作为 UDP 打洞候选：发往它的包会被系统路由回本机
+// Wintun 网卡，又被 TUN 读循环重新封装发出，形成自激流量环路。
+// 注意：参数名不能叫 s_addr（winsock2.h 将其定义为 S_un.S_addr 宏）。
+static bool isVirtualAddr(uint32_t addr32 /* 网络字节序 */) {
+    return g_virtualMask && ((ntohl(addr32) & g_virtualMask) == g_virtualNet);
+}
+
+static vector<string> localEndpoints() {
+    vector<string> out;
+    vector<pair<uint32_t,uint32_t>> nets;
+    ULONG len = 15000;
+    vector<uint8_t> buf(len);
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL,
+                             (IP_ADAPTER_ADDRESSES*)buf.data(), &len) != NO_ERROR) return out;
+    wstring ifaceW(g_cfg.iface.begin(), g_cfg.iface.end());
+    for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
+        // 跳过 lynet 自己的虚拟网卡：它的地址是隧道内部地址，
+        // 当成打洞候选上报会让所有节点把流量发进隧道，形成自激环路。
+        if (a->FriendlyName && !_wcsicmp(a->FriendlyName, ifaceW.c_str())) continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next) {
+            sockaddr_in* sa = (sockaddr_in*)u->Address.lpSockaddr;
+            if (sa->sin_family != AF_INET || sa->sin_addr.S_un.S_addr == INADDR_LOOPBACK) continue;
+            if (isVirtualAddr(sa->sin_addr.S_un.S_addr)) continue;
+            char s[64];
+            snprintf(s, sizeof(s), "%s:%d", inet_ntoa(sa->sin_addr), g_cfg.listen);
+            out.push_back(s);
+            ULONG mask = 0;
+            for (IP_ADAPTER_PREFIX* px = a->FirstPrefix; px; px = px->Next) {
+                if (px->PrefixLength > 0 && px->PrefixLength <= 32) { mask = px->PrefixLength; break; }
+            }
+            if (mask) {
+                uint32_t ip = ntohl(sa->sin_addr.S_un.S_addr);
+                uint32_t m = ~0u << (32 - mask); // 主机序掩码
+                uint32_t net = ip & m;
+                bool dup = false;
+                for (auto& e : nets) if (e.first == net && e.second == m) { dup = true; break; }
+                if (!dup) nets.push_back({net, m});
+            }
+        }
+    }
+    // endpointScore() 只在持有 g_peerMu 时读 g_localNets，这里同锁整体替换快照。
+    {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        g_localNets.swap(nets);
+    }
+    return out;
+}
+
+static bool parseAddrPort(const string& s, sockaddr_in& out) {
+    size_t c = s.find(':');
+    if (c == string::npos || c == 0) return false;
+    string host = s.substr(0, c), port = s.substr(c + 1);
+    memset(&out, 0, sizeof(out));
+    out.sin_family = AF_INET;
+    out.sin_port = htons((unsigned short)atoi(port.c_str()));
+    out.sin_addr.S_un.S_addr = inet_addr(host.c_str());
+    return out.sin_addr.S_un.S_addr != INADDR_NONE;
+}
+
+static void udpSendTo(const sockaddr_in& addr, const uint8_t* p, int n) {
+    int r = sendto(g_udp, (const char*)p, n, 0, (sockaddr*)&addr, sizeof(addr));
+    if (r == n) g_txPkts.fetch_add(1, memory_order_relaxed);
+    else g_udpDrop.fetch_add(1, memory_order_relaxed);
+}
+
+#ifndef IP_UNICAST_IF
+#define IP_UNICAST_IF 31
+#endif
+
+// adapterHasIPv4 读回检查网卡是否真的配上了指定 IPv4 地址。
+// netsh 返回 0 不代表配置生效（全新网卡首次初始化时可能静默失败）。
+static bool adapterHasIPv4(const string& iface, uint32_t wantAddr /* 网络字节序 */) {
+    ULONG len = 15000;
+    vector<uint8_t> buf(len);
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                             NULL, (IP_ADAPTER_ADDRESSES*)buf.data(), &len) != NO_ERROR) return false;
+    wstring ifaceW(iface.begin(), iface.end());
+    for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
+        bool isOurs = (a->FriendlyName && !_wcsicmp(a->FriendlyName, ifaceW.c_str()));
+        if (!isOurs && a->FriendlyName && !wcsnicmp(a->FriendlyName, ifaceW.c_str(), ifaceW.size()))
+            isOurs = wcsstr(a->FriendlyName + ifaceW.size(), L"Tunnel") != NULL;
+        if (!isOurs) continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next) {
+            sockaddr_in* sa = (sockaddr_in*)u->Address.lpSockaddr;
+            if (sa->sin_family == AF_INET && sa->sin_addr.S_un.S_addr == wantAddr) return true;
+        }
+    }
+    return false;
+}
+
+// runHidden 静默执行系统命令（SYSTEM 计划任务 PATH 可能不含 System32，须传绝对路径）。
+static bool runHidden(const string& exe, const string& args) {
+    string line = "\"" + exe + "\" " + args;
+    vector<char> buf(line.begin(), line.end());
+    buf.push_back(0);
+    STARTUPINFOA si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessA(NULL, buf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return false;
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+static string netshPath() {
+    char dir[MAX_PATH] = {0};
+    GetWindowsDirectoryA(dir, MAX_PATH);
+    return string(dir) + "\\System32\\netsh.exe";
+}
+
+// setHighMetric 把虚拟网卡接口 metric 调到最大，避免 Windows 把发往服务端/
+// 对端公网地址的 UDP 包路由到隧道网卡（源 IP 变成虚拟 IP 会引发自激环路）。
+static void setHighMetric(const string& name) {
+    runHidden(netshPath(), "interface ipv4 set interface \"" + name + "\" metric=9999");
+}
+
+// adapterHasGateway 判断网卡是否配置了默认网关（0.0.0.0/0）。
+// 全新虚拟机常有多块虚拟网卡，必须选中真正能出公网的那块，否则打洞包源 IP 错误。
+static bool adapterHasGateway(IP_ADAPTER_ADDRESSES* a) {
+    for (IP_ADAPTER_GATEWAY_ADDRESS* g = a->FirstGatewayAddress; g; g = g->Next) {
+        if (g->Address.lpSockaddr && g->Address.lpSockaddr->sa_family == AF_INET) {
+            sockaddr_in* sa = (sockaddr_in*)g->Address.lpSockaddr;
+            if (sa->sin_addr.S_un.S_addr != INADDR_ANY) return true;
+        }
+    }
+    return false;
+}
+
+// primaryPhysicalIfIndex 选出主物理网卡索引：跳过回环、down 状态、lynet 网卡
+// 本身（注意 Wintun 的 FriendlyName 实际是 "<iface> Tunnel"），以及地址落在
+// 虚拟网段内的网卡。优先选有默认网关的网卡，避免多网卡虚拟机选错出口。
+static uint32_t primaryPhysicalIfIndex() {
+    ULONG len = 15000;
+    vector<uint8_t> buf(len);
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                             NULL, (IP_ADAPTER_ADDRESSES*)buf.data(), &len) != NO_ERROR) return 0;
+    wstring ifaceW(g_cfg.iface.begin(), g_cfg.iface.end());
+    uint32_t fallback = 0;
+    for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        // FriendlyName 可能是 "lynet Tunnel"，用前缀匹配跳过所有 lynet 网卡
+        if (a->FriendlyName && (!_wcsicmp(a->FriendlyName, ifaceW.c_str()) ||
+            (!wcsnicmp(a->FriendlyName, ifaceW.c_str(), ifaceW.size()) &&
+             wcsstr(a->FriendlyName + ifaceW.size(), L"Tunnel")))) continue;
+        bool hasPhysical = false;
+        for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next) {
+            sockaddr_in* sa = (sockaddr_in*)u->Address.lpSockaddr;
+            if (sa->sin_family != AF_INET || sa->sin_addr.S_un.S_addr == INADDR_LOOPBACK) continue;
+            if (isVirtualAddr(sa->sin_addr.S_un.S_addr)) continue;
+            hasPhysical = true;
+            break;
+        }
+        if (!hasPhysical) continue;
+        if (adapterHasGateway(a)) return a->IfIndex;
+        if (!fallback) fallback = a->IfIndex;
+    }
+    return fallback;
+}
+
+// bindOutboundInterface 用 IP_UNICAST_IF 把 UDP socket 出站锁定到物理网卡，
+// 保证注册包和打洞包的源 IP 不会是虚拟地址。该选项只影响内核选路，不影响收包。
+static void bindOutboundInterface() {
+    uint32_t idx = primaryPhysicalIfIndex();
+    if (!idx) return;
+    uint32_t v = htonl(idx); // Windows 要求网络字节序的接口索引
+    if (setsockopt(g_udp, IPPROTO_IP, IP_UNICAST_IF, (const char*)&v, sizeof(v)) != 0)
+        printf("[udp] IP_UNICAST_IF failed %d\n", WSAGetLastError());
+}
+
+// physicalMtu 返回主物理网卡的 MTU。隧道 MTU 必须按它扣掉封装开销，
+// 否则 Wintun 收 2700 字节的 IP 包，加 UDP 头后必然超过物理 1500，
+// 被拆成 IP 分片；分片丢包会让 TCP 反复降窗，表现为"开局很慢、慢慢爬"。
+static uint32_t primaryPhysicalMtu() {
+    uint32_t idx = primaryPhysicalIfIndex();
+    if (!idx) return 0;
+    ULONG len = 15000;
+    vector<uint8_t> buf(len);
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                             NULL, (IP_ADAPTER_ADDRESSES*)buf.data(), &len) != NO_ERROR) return 0;
+    for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next)
+        if (a->IfIndex == idx) return a->Mtu;
+    return 0;
+}
+
+static int effectiveTunnelMtu() {
+    int mtu = g_cfg.mtu > 0 ? g_cfg.mtu : 1400;
+    uint32_t phys = primaryPhysicalMtu();
+    // raw 封装 24 + IP 20 + UDP 8 = 52；加密封装 48+16+20+8 = 92。
+    // 统一留 100 字节，确保任何模式都不分片。
+    if (phys >= 576 && mtu > (int)phys - 100) mtu = (int)phys - 100;
+    return mtu < 576 ? 576 : mtu;
+}
+
+static void randomBytes(uint8_t* p, int n) {
+    HCRYPTPROV h;
+    if (CryptAcquireContext(&h, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+        CryptGenRandom(h, n, p); CryptReleaseContext(h, 0);
+    } else for (int i = 0; i < n; i++) p[i] = rand();
+}
+
+// GCM 的 nonce 只要求同一密钥下不重复，不要求密码学随机。
+// 原实现每包都 CryptAcquireContext + CryptGenRandom（内核态），是吞吐瓶颈。
+// 启动时取 4 字节随机前缀，之后用原子计数器拼出 12 字节唯一 nonce。
+static uint8_t g_noncePrefix[4] = {0};
+static atomic<uint64_t> g_nonceCounter(0);
+static void initFastNonce() { randomBytes(g_noncePrefix, 4); }
+static inline void fastNonce(uint8_t out[12]) {
+    memcpy(out, g_noncePrefix, 4);
+    uint64_t c = g_nonceCounter.fetch_add(1, memory_order_relaxed);
+    for (int i = 0; i < 8; i++) out[4 + i] = uint8_t(c >> (8 * i));
+}
+
+// seal 写入调用方提供的缓冲：高速隧道下每包一次 vector 堆分配会让分配器
+// 成为热点并在突发时产生延迟尖峰；调用方都是同步 sendto，缓冲可安全复用。
+static void seal(Peer& p, int typ, const vector<uint8_t>& inner, vector<uint8_t>& out) {
+    if (g_cfg.fastMode && aloadb(p.fastOK) && !g_cfg.rawMode && typ == TYPE_DATA && inner.size() > 20 && inner[0] == INNER_IP) {
+        uint8_t header[20] = {MAGIC0, MAGIC1, VERSION, TYPE_FAST};
+        memcpy(header + 4, g_id.id, 8);
+        memcpy(header + 12, p.id, 8);
+        out.resize(48 + inner.size());
+        for (int i = 0; i < 20; i++) out[i] = header[i] ^ p.mask[i];
+        uint8_t nonce[12]; fastNonce(nonce);
+        memcpy(&out[20], nonce, 12);
+        uint8_t tag[16], dummy = 0;
+        aesGcmEncrypt(p.fastKey, nonce, &dummy, 0, header, 20, &dummy, tag);
+        memcpy(&out[32], tag, 16);
+        memcpy(&out[48], inner.data(), inner.size());
+        return;
+    }
+    if (g_cfg.rawMode && aloadb(p.rawOK)) {
+        out.resize(24 + inner.size());
+        out[0]=MAGIC0; out[1]=MAGIC1; out[2]=VERSION; out[3]=TYPE_RAW;
+        memcpy(&out[4], g_id.id, 8); memcpy(&out[12], p.id, 8);
+        uint32_t seq = htonl(__atomic_add_fetch(&p.seq, 1, __ATOMIC_RELAXED));
+        memcpy(&out[20], &seq, 4);
+        memcpy(&out[24], inner.data(), inner.size());
+        return;
+    }
+    out.resize(32 + inner.size() + 16);
+    out[0]=MAGIC0; out[1]=MAGIC1; out[2]=VERSION; out[3]=(uint8_t)typ;
+    memcpy(&out[4], g_id.id, 8); memcpy(&out[12], p.id, 8);
+    uint8_t nonce[12]; fastNonce(nonce);
+    memcpy(&out[20], nonce, 12);
+    uint8_t tag[16];
+    aesGcmEncrypt(p.key, nonce, inner.data(), inner.size(), out.data(), 20, &out[32], tag);
+    memcpy(&out[32 + inner.size()], tag, 16);
+}
+
+// udpSendSafe 是所有节点间封包的唯一出口：硬拦截发往虚拟网段的封包。
+// 这类包会被系统路由回本机 Wintun 网卡，又被 TUN 读循环二次封装，
+// 形成自激环路并瞬间打满上行带宽（实测 600~700Mbps）。
+static void udpSendSafe(const sockaddr_in& addr, const uint8_t* p, int n) {
+    if (isVirtualAddr(addr.sin_addr.S_un.S_addr)) {
+        g_virtualDrop++;
+        return;
+    }
+    udpSendTo(addr, p, n);
+}
+
+static void sendToPeer(Peer& p, int typ, const vector<uint8_t>& inner) {
+    // 线程本地缓冲：sendto 在返回前已把数据拷进内核，可立即复用。
+    static thread_local vector<uint8_t> pkt;
+    seal(p, typ, inner, pkt);
+
+    // 发包热路径：只原子读 active 快照，完全不碰 g_peerMu。
+    // 直连健康时数据包只发 active 一条路径，绝不能向其它候选发散：
+    // 服务端下发的每个 peer 最多带 16 个历史/私网端点，一起发等于
+    // 把每个包复制十几份，上行带宽被放大、对端被重复包淹没，吞吐腰斩。
+    uint64_t key = aload(p.activeKey);
+    uint64_t seen = aload(p.activeSeen);
+    uint64_t now = GetTickCount64();
+    if (key && now - seen <= 3000) {
+        udpSendSafe(addrFromKey(key), pkt.data(), (int)pkt.size());
+        return;
+    }
+    // 冷路径：未直连或 active 超过 3 秒无回包（黑洞）才向所有候选发散，
+    // 此时才需要锁保护 cands 的遍历。
+    lock_guard<recursive_mutex> lk(g_peerMu);
+    for (auto& a : p.cands) udpSendSafe(a, pkt.data(), (int)pkt.size());
+}
+
+static string encodeKeep(const vector<string>& items) {
+    string out;
+    unsigned char n = 0;
+    for (auto& s : items) if (s.size() < 255) n++;
+    out += char(n);
+    for (auto& s : items) {
+        if (s.size() >= 255) continue;
+        out += char(s.size());
+        out += s;
+    }
+    return out;
+}
+
+static vector<string> decodeKeep(const uint8_t* p, size_t n) {
+    vector<string> out;
+    if (!n) return out;
+    int cnt = p[0]; size_t off = 1;
+    for (int i = 0; i < cnt && off < n; i++) {
+        size_t l = p[off++];
+        if (off + l > n) break;
+        out.push_back(string((const char*)p + off, l));
+        off += l;
+    }
+    return out;
+}
+
+static int endpointScore(const sockaddr_in& a) {
+    uint32_t ip = ntohl(a.sin_addr.S_un.S_addr);
+    for (auto& n : g_cfg.lanNetworks) {
+        size_t slash = n.find('/');
+        if (slash == string::npos) continue;
+        uint32_t net = ntohl(inet_addr(n.substr(0, slash).c_str()));
+        int bits = atoi(n.substr(slash + 1).c_str());
+        if (bits <= 0 || bits > 32) continue;
+        uint32_t mask = ~0u << (32 - bits);
+        if ((ip & mask) == (net & mask)) return 4;
+    }
+    for (auto& n : g_localNets) if ((ip & n.second) == n.first) return 3;
+    uint8_t b0 = uint8_t(ip >> 24), b1 = uint8_t((ip >> 16) & 255);
+    if (b0 == 10 || (b0 == 172 && b1 >= 16 && b1 <= 31) || (b0 == 192 && b1 == 168)) return 2;
+    return 1;
+}
+
+// 自环报文计数（供状态接口观察）
+static atomic<uint64_t> g_loopDrop(0);
+
+// isLoopedTunnelPacket 判断从 Wintun 读出的包是否是本机隧道封包被路由回虚拟网卡：
+// IPv4 + UDP + 目的 IP 落在虚拟网段 + UDP 载荷带 lynet 魔数。
+// 不依赖目的端口：对端可能从任意端口发包，只要载荷是本协议的封包就判定为自环。
+// fast 头的魔数被会话掩码隐藏，逐个会话还原后校验。
+static bool isLoopedTunnelPacket(const uint8_t* ip, size_t n) {
+    if (n < 20 || (ip[0] >> 4) != 4 || ip[9] != 17) return false;
+    size_t ihl = size_t(ip[0] & 15) * 4;
+    if (ihl < 20 || n < ihl + 8) return false;
+    uint32_t dst = 0;
+    memcpy(&dst, ip + 16, 4);
+    if (!isVirtualAddr(dst)) return false;
+    const uint8_t* payload = ip + ihl + 8;
+    size_t pn = n - ihl - 8;
+    if (pn < 4) return false;
+    if (payload[0] == MAGIC0 && payload[1] == MAGIC1 && payload[2] == VERSION) return true;
+    if (pn >= 20) {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        for (auto& kv : g_peers) {
+            const uint8_t* m = kv.second.mask;
+            if (!m[0]) continue;
+            if ((payload[0] ^ m[0]) == MAGIC0 && (payload[1] ^ m[1]) == MAGIC1 && (payload[2] ^ m[2]) == VERSION) return true;
+        }
+    }
+    return false;
+}
+
+static bool blockedIPv4(const uint8_t* ip, size_t n) {
+    if (g_cfg.blockedPorts.empty() || n < 20 || (ip[0] >> 4) != 4) return false;
+    size_t ihl = size_t(ip[0] & 15) * 4;
+    if (ihl < 20 || n < ihl + 4 || (ip[9] != 6 && ip[9] != 17)) return false;
+    int sport = (ip[ihl] << 8) | ip[ihl + 1];
+    int dport = (ip[ihl + 2] << 8) | ip[ihl + 3];
+    for (int p : g_cfg.blockedPorts) if (p > 0 && p <= 65535 && (sport == p || dport == p)) return true;
+    return false;
+}
+
+static uint64_t nowUnixNano() {
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    uint64_t v = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return (v - 116444736000000000ULL) * 100;
+}
+
+static bool sameAddr(const sockaddr_in& a, const sockaddr_in& b) {
+    return a.sin_addr.S_un.S_addr == b.sin_addr.S_un.S_addr && a.sin_port == b.sin_port;
+}
+
+static void handleInner(Peer& p, const uint8_t* inner, size_t n, const sockaddr_in& from) {
+    if (!n) return;
+    if (inner[0] == INNER_KEEP) {
+        auto items = decodeKeep(inner + 1, n - 1);
+        bool fast = false, raw = false;
+        for (auto& s : items) {
+            if (s == "fast=1") fast = true;
+            else if (s == "raw=1") raw = true;
+            else {
+                sockaddr_in a;
+                if (parseAddrPort(s, a) && !isVirtualAddr(a.sin_addr.S_un.S_addr) && a.sin_addr.S_un.S_addr != ipToUint(g_ip)) {
+                    lock_guard<recursive_mutex> lk(g_peerMu);
+                    bool exists = false;
+                    for (auto& c : p.cands) if (sameAddr(c, a)) { exists = true; break; }
+                    if (!exists && p.cands.size() < 16) p.cands.push_back(a);
+                }
+            }
+        }
+        if (fast) astoreb(p.fastOK, true);
+        if (raw && g_cfg.rawMode) astoreb(p.rawOK, true);
+    } else if (inner[0] == INNER_IP) {
+        extern void tunWrite(const uint8_t*, size_t);
+        if (!blockedIPv4(inner + 1, n - 1)) tunWrite(inner + 1, n - 1);
+    } else if (inner[0] == INNER_PING && n >= 9) {
+        vector<uint8_t> reply(9);
+        reply[0] = INNER_PONG;
+        memcpy(&reply[1], inner + 1, 8);
+        sendToPeer(p, TYPE_DATA, reply);
+    } else if (inner[0] == INNER_PONG && n >= 9) {
+        uint64_t ts = 0;
+        for (int i = 0; i < 8; i++) ts = (ts << 8) | inner[1 + i];
+        if (ts) {
+            uint64_t rtt = nowUnixNano() - ts;
+            astore(p.rttMs, rtt / 1000000);
+        }
+    } else if (inner[0] == INNER_STREAM) {
+        streamHandle(p, inner + 1, n - 1);
+    }
+}
+
+static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) {
+    if (n < 24) return;
+    // 源地址落在虚拟网段内，说明是隧道自身报文被路由回来的产物，
+    // 不可能是真实对端的物理地址；丢弃以免污染活跃路径与候选列表。
+    if (isVirtualAddr(from.sin_addr.S_un.S_addr)) return;
+    int typ = 0;
+    // 收包线程独占该缓冲；handleInner 内的所有消费（tunWrite / Mux::handle）
+    // 都是同步复制，返回即可复用，避免每包一次堆分配。
+    static thread_local vector<uint8_t> inner;
+    Peer* pp = NULL;
+    // 只在"找到 Peer"这件事上持锁，拿到指针后立即释放。g_peers 只插入不删除，
+    // std::map 节点地址稳定，指针在锁外始终有效；密钥/mask 握手时写一次后只读。
+    {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        if (pkt[0] == MAGIC0 && pkt[1] == MAGIC1 && pkt[2] == VERSION && pkt[3] == TYPE_RAW) {
+            typ = TYPE_RAW;
+            auto it = g_peers.find(keyOf(pkt + 4));
+            if (it == g_peers.end()) return;
+            pp = &it->second;
+            inner.assign(pkt + 24, pkt + n);
+        } else if (pkt[0] == MAGIC0 && pkt[1] == MAGIC1 && pkt[2] == VERSION && (pkt[3] == TYPE_DATA || pkt[3] == TYPE_PUNCH)) {
+            typ = pkt[3];
+            auto it = g_peers.find(keyOf(pkt + 4));
+            if (it == g_peers.end() || n < 48) return;
+            pp = &it->second;
+            inner.resize(n - 48);
+            if (!aesGcmDecrypt(pp->key, pkt + 20, pkt + 32, n - 48, pkt + n - 16, pkt, 20, inner.data())) return;
+        } else if (n >= 49) {
+            // Fast: 头被会话掩码隐藏，遍历 peers 用 tag 认领。
+            for (auto& kv : g_peers) {
+                Peer& cand = kv.second;
+                if (!aloadb(cand.fastOK)) continue;
+                uint8_t h[20];
+                for (int i = 0; i < 20; i++) h[i] = pkt[i] ^ cand.mask[i];
+                if (h[0] != MAGIC0 || h[1] != MAGIC1 || h[2] != VERSION || h[3] != TYPE_FAST) continue;
+                uint8_t dummy = 0;
+                if (!aesGcmDecrypt(cand.fastKey, pkt + 20, &dummy, 0, pkt + 32, h, 20, &dummy)) continue;
+                typ = TYPE_FAST;
+                pp = &cand;
+                inner.assign(pkt + 48, pkt + n);
+                break;
+            }
+            if (!pp) return;
+        } else return;
+    }
+
+    uint64_t now = GetTickCount64();
+    bool isKeep = !inner.empty() && inner[0] == INNER_KEEP;
+    bool isPong = !inner.empty() && inner[0] == INNER_PONG;
+    bool isPing = !inner.empty() && inner[0] == INNER_PING;
+    // PUNCH/KEEP/PING 都是对端单方面发出的探测包，只能证明"它→我"单向通，
+    // 不能证明"我→它"可达。旧逻辑里 PING 被视为普通数据包，对端每 2 秒向
+    // 全部候选发 PING，我方收到后按静态分数把 active 切到某条私网地址；
+    // 该地址实际不可达时 ACK 全发进黑洞、对端 TCP 掉到几十 KB/s，3 秒后才
+    // 切回，于是出现"过一段时间降速、慢慢恢复"的循环。
+    // 规则：只有 PONG（我主动探测的回包，双向可达铁证）和真正的数据包
+    // 可以接管 active；探测包只能加入候选列表。
+    bool isCtl = typ == TYPE_PUNCH || isKeep || isPing;
+    // active 决策全部走原子快照，收包热路径无锁。
+    // 顺序：先写 active/activeKey/activeScore，最后 astoreb(hasActive) 发布；
+    // 发包线程 acquire 读到 hasActive=true 时其它字段必然已可见。
+    if (!aloadb(pp->hasActive)) {
+        if (!isCtl || isPong) {
+            astore(pp->activeKey, packAddr(from));
+            astori(pp->activeScore, endpointScore(from)); astore(pp->activeSeen, now);
+            astoreb(pp->hasActive, true);
+        }
+    } else if (aload(pp->activeKey) == packAddr(from)) {
+        // 热路径：绝大多数数据包来自当前 active，只做一次原子写刷新计时。
+        // 探测包不刷新活跃计时，避免单向地址被永久锁成 active。
+        if (!isCtl) astore(pp->activeSeen, now);
+    } else {
+        // 冷路径才计算分数：下载时该分支几乎不进入，避免每包遍历本地网段表。
+        int sc = endpointScore(from);
+        uint64_t seen = aload(pp->activeSeen);
+        bool take = isPong || (!isCtl && (seen == 0 || now - seen > 3000 || sc > aloadi(pp->activeScore)));
+        if (take) {
+            // PONG 双向可达，最高优先级锁定；数据包来自实际回包地址，
+            // 当前 active 超 3 秒无真正回包时无条件接管；其余只允许更高分
+            // （同局域网）地址在路径健康时接管。
+            printf("[peer %s] 活跃地址 %s 切换到 %s(score=%d)%s\n",
+                   hexEncode(pp->id,8).c_str(), endpointString(addrFromKey(aload(pp->activeKey))).c_str(),
+                   endpointString(from).c_str(), sc, isPong ? " [PONG确认]" : isCtl ? " [控制包]" : "");
+            astore(pp->activeKey, packAddr(from));
+            astori(pp->activeScore, sc); astore(pp->activeSeen, now);
+        }
+    }
+    if (isCtl) {
+        // 候选表只在控制包（低频）时增删，这里才加锁。
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        bool exists = false;
+        for (auto& c : pp->cands) if (sameAddr(c, from)) { exists = true; break; }
+        if (!exists && pp->cands.size() < 16) pp->cands.push_back(from);
+    }
+    astore(pp->lastRecv, now);
+    astoreb(pp->online, true);
+    handleInner(*pp, inner.data(), inner.size(), from);
+}
+
+string g_proxySocks, g_myIp;
+vector<string> g_proxyForwards;
+static mutex g_muxesMu;
+static map<string, shared_ptr<Mux>> g_muxes;
+
+shared_ptr<Mux> muxForIp(const string& ip) {
+    string key;
+    {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        uint32_t want = ipToUint(ip);
+        for (auto& kv : g_peers) if (kv.second.ip == want) { key = kv.first; break; }
+    }
+    if (key.empty()) return nullptr;
+    lock_guard<mutex> lk(g_muxesMu);
+    auto it = g_muxes.find(key);
+    if (it != g_muxes.end()) return it->second;
+    auto sendFn = [key](const vector<uint8_t>& f) {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        auto pit = g_peers.find(key);
+        if (pit == g_peers.end()) return;
+        vector<uint8_t> inner(f.size() + 1);
+        inner[0] = INNER_STREAM;
+        memcpy(&inner[1], f.data(), f.size());
+        sendToPeer(pit->second, TYPE_DATA, inner);
+    };
+    auto m = make_shared<Mux>(sendFn, dialLocal);
+    g_muxes[key] = m;
+    return m;
+}
+
+static void streamHandle(Peer& p, const uint8_t* f, size_t n) {
+    lock_guard<mutex> lk(g_muxesMu);
+    auto it = g_muxes.find(keyOf(p.id));
+    if (it != g_muxes.end()) it->second->handle(f, n);
+}
+
+// 线程绑核 + 提优先级：收发两个热线程绑到不同 CPU 核，避免互相抢占和
+// L1/L2 cache 抖动；16 核机器从 1 号核开始分配，给系统中断留出核 0。
+// 失败时静默回退到系统默认调度，不影响正确性。
+static atomic<int> g_coreSeq(0);
+static void bindHotThread(const char* name) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    DWORD n = si.dwNumberOfProcessors;
+    if (n < 2) return;
+    int idx = g_coreSeq.fetch_add(1, memory_order_relaxed);
+    DWORD core = 1 + (DWORD)idx % (n - 1);
+    SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << core);
+    printf("[thread] %s -> core %lu (priority above normal)\n", name, core);
+}
+
+static void udpLoop() {
+    bindHotThread("udp");
+    while (g_run) {
+        char buf[65536];
+        sockaddr_in from; int fl = sizeof(from);
+        int n = recvfrom(g_udp, buf, sizeof(buf), 0, (sockaddr*)&from, &fl);
+        if (n > 0) {
+            g_rxPkts.fetch_add(1, memory_order_relaxed);
+            handleUdpPacket((uint8_t*)buf, n, from);
+        }
+    }
+}
+
+// sendKeep 返回是否所有在线节点都已直连。
+//
+// 原实现有两个会直接拖垮下载吞吐的问题：
+// 1) 全程持有 g_peerMu，锁内向每个节点的全部候选（最多 16 个）群发 PUNCH+PING。
+//    收包线程每包也要拿同一把锁，于是每 2 秒被堵一次；同时几百个 UDP 包在
+//    几毫秒内灌进上行队列，本机发出的 TCP ACK 被排队/丢弃，对端反复降窗，
+//    表现就是下载掉到几十 KB/s 后慢慢恢复。
+// 2) 已直连节点仍把所有候选当目标发 PUNCH，纯属放大 16 倍的无用流量。
+// 现在遵循 Go 版策略：已直连只往 active 发 KEEP；PING 仍覆盖全部候选用于
+// 发现更优路径，但不再发 PUNCH，且发包在锁外完成。
+static bool sendKeep() {
+    vector<string> items = localEndpoints();
+    items.push_back("fast=1");
+    if (g_cfg.rawMode) items.push_back("raw=1");
+    string keep = encodeKeep(items);
+    vector<uint8_t> keepInner(1 + keep.size());
+    keepInner[0] = INNER_KEEP;
+    memcpy(&keepInner[1], keep.data(), keep.size());
+
+    vector<uint8_t> ping(9);
+    ping[0] = INNER_PING;
+    uint64_t ts = nowUnixNano();
+    for (int i = 7; i >= 0; i--) { ping[1 + i] = uint8_t(ts & 255); ts >>= 8; }
+
+    struct PeerSnap {
+        string key;
+        Peer p;
+        bool healthy = false;
+    };
+    vector<PeerSnap> snaps;
+    bool allDirect = true;
+    {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        uint64_t now = GetTickCount64();
+        for (auto& kv : g_peers) {
+            Peer& p = kv.second;
+            // 与 Go 版一致：12 秒没有任何收发才判定直连超时，
+            // 单边上传时收不到对端数据也不会被误判。
+            bool has = aloadb(p.hasActive);
+            uint64_t lr = aload(p.lastRecv), ls = aload(p.lastSend);
+            if (has && now - max(lr, ls) >= 12000) {
+                astoreb(p.hasActive, false); astore(p.activeKey, 0);
+                printf("[peer %s] direct timeout, re-punching\n", hexEncode(p.id,8).c_str());
+                has = false;
+            }
+            PeerSnap s;
+            s.key = kv.first;
+            s.p = p; // 快照后封包/发包全部在锁外；seq 只在本副本上递增
+            s.healthy = has;
+            if (aloadb(p.online) && !has) allDirect = false;
+            snaps.push_back(std::move(s));
+        }
+    }
+
+    vector<uint8_t> pkt, pp;
+    for (auto& s : snaps) {
+        Peer& p = s.p;
+        if (s.healthy) {
+            // 已直连：KEEP 只走 active，绝不再向历史候选发散。
+            seal(p, TYPE_DATA, keepInner, pkt);
+            udpSendSafe(addrFromKey(p.activeKey), pkt.data(), (int)pkt.size());
+        } else {
+            // 未直连：PUNCH 向全部候选打洞，让对端回包建立双向路径。
+            seal(p, TYPE_PUNCH, keepInner, pkt);
+            for (auto& c : p.cands) udpSendSafe(c, pkt.data(), (int)pkt.size());
+            if (p.activeKey) udpSendSafe(addrFromKey(p.activeKey), pkt.data(), (int)pkt.size());
+        }
+        seal(p, TYPE_DATA, ping, pp);
+        if (s.healthy) {
+            // 已直连时 PING 也只发 active：老版本会对收到的 PING 做静态分数
+            // 切换，向全部候选发 PING 会诱导对端把 active 切到不可达地址。
+            udpSendSafe(addrFromKey(p.activeKey), pp.data(), (int)pp.size());
+        } else {
+            // 未直连才向全部候选发 PING，用 PONG 找出真正双向可达的路径。
+            for (auto& c : p.cands) udpSendSafe(c, pp.data(), (int)pp.size());
+            if (p.activeKey) udpSendSafe(addrFromKey(p.activeKey), pp.data(), (int)pp.size());
+        }
+
+        if (s.healthy) {
+            lock_guard<recursive_mutex> lk(g_peerMu);
+            auto it = g_peers.find(s.key);
+            if (it != g_peers.end()) astore(it->second.lastSend, GetTickCount64());
+        }
+    }
+    return allDirect;
+}
+
+static void punchLoop() {
+    int fastTicks = 0;
+    while (g_run) {
+        bool allDirect = sendKeep();
+        // 开局 8 轮 500ms 尽快收敛；之后全部直连降到 6 秒（与 Go 版一致），
+        // 否则维持 2 秒。低频发包减少上行突发，给 TCP ACK 留出队列余量。
+        int delay = (++fastTicks <= 8) ? 500 : (allDirect ? 6000 : 2000);
+        Sleep(delay);
+    }
+}
+
+static string jsonEscape(const string& s) {
+    string out;
+    for (char c : s) {
+        if (c == '"' || c == '\\') { out += '\\'; out += c; }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else out += c;
+    }
+    return out;
+}
+
+static bool doRegister() {
+    ostringstream body;
+    body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
+         << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.0\"}";
+    string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret);
+    JsonParser jp(resp); Json j = jp.parse();
+    g_token = j.str("token");
+    if (!j.str("ip").empty()) g_ip = j.str("ip");
+    if (!j.str("cidr").empty()) g_cidr = j.str("cidr");
+    updateVirtualNet();
+    g_serverUdp = j.str("server_udp");
+    printf("[register] token=%s ip=%s cidr=%s\n", g_token.c_str(), g_ip.c_str(), g_cidr.c_str());
+    return !g_token.empty();
+}
+
+static void sendServerReg() {
+    if (g_token.empty() || g_serverUdp.empty()) return;
+    size_t c = g_serverUdp.find(':');
+    if (c == string::npos) return;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)atoi(g_serverUdp.substr(c+1).c_str()));
+    addr.sin_addr.S_un.S_addr = inet_addr(g_serverUdp.substr(0,c).c_str());
+    vector<uint8_t> p(4 + 8 + g_token.size());
+    p[0]='L'; p[1]='Y'; p[2]='S'; p[3]=1;
+    memcpy(&p[4], g_id.id, 8);
+    memcpy(&p[12], g_token.data(), g_token.size());
+    udpSendTo(addr, p.data(), p.size());
+}
+
+// applyNet 处理服务端下发的虚拟地址/网段变更，热更新网卡配置。
+// 服务端可能重新分配 IP，若不同步改网卡，其他客户端仍按旧 IP 访问，表现为不通。
+static void applyNet(const string& ip, const string& cidr) {
+    bool changed = false;
+    if (!ip.empty() && ip != g_ip) { g_ip = ip; changed = true; }
+    if (!cidr.empty() && cidr != g_cidr) { g_cidr = cidr; updateVirtualNet(); changed = true; }
+    if (!changed) return;
+    size_t slash = g_cidr.find('/');
+    int bits = slash == string::npos ? 16 : atoi(g_cidr.substr(slash + 1).c_str());
+    uint32_t m = (bits > 0 && bits <= 32) ? htonl(~0u << (32 - bits)) : htonl(0xffff0000u);
+    in_addr ia; ia.S_un.S_addr = m;
+    string mask = inet_ntoa(ia);
+    for (int i = 0; i < 6; i++) {
+        string args = "interface ipv4 set address name=\"" + g_cfg.iface + "\" source=static address=" + g_ip + " mask=" + mask + " gateway=none";
+        if (runHidden(netshPath(), args)) break;
+        Sleep(300);
+    }
+    g_myIp = g_ip;
+    printf("[sync] 虚拟网卡地址已更新为 %s/%s\n", g_ip.c_str(), g_cidr.c_str());
+}
+
+static void syncLoop() {
+    int ticks = 0;
+    while (g_run) {
+        auto eps = localEndpoints();
+        ostringstream ep;
+        ep << "[";
+        for (size_t i = 0; i < eps.size(); i++) { if (i) ep << ","; ep << "\"" << jsonEscape(eps[i]) << "\""; }
+        ep << "]";
+        ostringstream body;
+        body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"token\":\"" << g_token
+             << "\",\"name\":\"" << jsonEscape(g_cfg.name) << "\",\"platform\":\"windows\",\"pubkey\":\""
+             << base64Encode(g_id.pub,32) << "\",\"udp_port\":" << g_cfg.listen
+             << ",\"local_endpoints\":" << ep.str() << "}";
+        string resp = httpPost(g_cfg.server, "/api/sync", body.str(), g_cfg.secret);
+        JsonParser jp(resp); Json j = jp.parse();
+        if (!j.str("error").empty()) {
+            printf("[sync] %s, re-register\n", j.str("error").c_str());
+            doRegister();
+        } else {
+            applyNet(j.str("ip"), j.str("cidr"));
+            g_serverUdp = j.str("server_udp");
+            lock_guard<recursive_mutex> lk(g_peerMu);
+            for (auto& jp2 : j.get("peers").arr) {
+                string sid = jp2.str("id");
+                uint8_t id[8];
+                if (sid.size() != 16 || !hexDecode(sid, id, 8)) continue;
+                if (memcmp(id, g_id.id, 8) == 0) continue;
+                Peer& p = g_peers[keyOf(id)];
+                memcpy(p.id, id, 8);
+                base64Decode(jp2.str("pubkey"), p.pub, 32);
+                p.ip = ipToUint(jp2.str("ip"));
+                p.name = jp2.str("name");
+                p.platform = jp2.str("platform");
+                astoreb(p.online, jp2.boolean("online"));
+                if (!p.key[0]) deriveKey(p);
+                // 只把在线节点的地址加入候选。服务端会为已离线但仍保留的节点
+                // 下发历史 local_endpoints，这些地址往往是黑洞；它们的私网分数
+                // 又高于公网观测地址，一旦被选为 active 就会导致"有 IP 但谁也
+                // ping 不通"。在线节点自己会在 keep 包里带来有效地址。
+                if (!aloadb(p.online)) continue;
+                for (auto& je : jp2.get("endpoints").arr) {
+                    sockaddr_in a;
+                    if (je.type == Json::Str && parseAddrPort(je.s, a) && !isVirtualAddr(a.sin_addr.S_un.S_addr)) {
+                        bool exists = false;
+                        for (auto& c : p.cands) if (c.sin_addr.S_un.S_addr == a.sin_addr.S_un.S_addr && c.sin_port == a.sin_port) { exists = true; break; }
+                        if (!exists && p.cands.size() < 16) p.cands.push_back(a);
+                    }
+                }
+            }
+        }
+        // 每次 sync 都立刻向服务端 UDP 端口报到，否则对端要等下一次 10 秒
+        // sync 才能拿到我的 endpoint，开局会凭空多出十秒不通。
+        sendServerReg();
+        // 第一波 punchLoop 跑在 sync 之前，当时还没有任何对端，等 2 秒太慢；
+        // 首次拿到 peers 后立即补一轮 PUNCH/PING。
+        if (ticks == 0) sendKeep();
+        // 开局 5 次用 1 秒间隔加速收敛，之后恢复 10 秒低频轮询。
+        Sleep(++ticks <= 5 ? 1000 : 10000);
+    }
+}
+
+/* ---------- Wintun ---------- */
+typedef WINTUN_ADAPTER_HANDLE (*CreateAdapterFn)(LPCWSTR, LPCWSTR, GUID*);
+typedef WINTUN_ADAPTER_HANDLE (*OpenAdapterFn)(LPCWSTR);
+typedef void (*CloseAdapterFn)(WINTUN_ADAPTER_HANDLE);
+typedef WINTUN_SESSION_HANDLE (*StartSessionFn)(WINTUN_ADAPTER_HANDLE, DWORD);
+typedef void (*EndSessionFn)(WINTUN_SESSION_HANDLE);
+typedef BYTE* (*ReceivePacketFn)(WINTUN_SESSION_HANDLE, DWORD*, DWORD*);
+typedef void (*ReleaseReceiveFn)(WINTUN_SESSION_HANDLE, BYTE*);
+typedef BYTE* (*AllocateSendFn)(WINTUN_SESSION_HANDLE, DWORD);
+typedef void (*SendPacketFn)(WINTUN_SESSION_HANDLE, BYTE*);
+typedef HANDLE (*GetReadEventFn)(WINTUN_SESSION_HANDLE);
+
+static HMODULE g_wintun = NULL;
+static WINTUN_SESSION_HANDLE g_session = NULL;
+static ReceivePacketFn fnReceive = NULL;
+static ReleaseReceiveFn fnRelease = NULL;
+static AllocateSendFn fnAllocate = NULL;
+static SendPacketFn fnSend = NULL;
+static GetReadEventFn fnReadEvent = NULL;
+
+void tunWrite(const uint8_t* p, size_t n) {
+    if (!fnAllocate || !fnSend || !g_session || n > 65535) { g_tunDrop.fetch_add(1, memory_order_relaxed); return; }
+    BYTE* out = fnAllocate(g_session, (DWORD)n);
+    if (!out) { g_tunDrop.fetch_add(1, memory_order_relaxed); return; } // 环形缓冲满：这里丢包会让对端 TCP 降窗
+    memcpy(out, p, n);
+    fnSend(g_session, out);
+}
+
+static bool initWintun() {
+    g_wintun = LoadLibraryA("wintun.dll");
+    if (!g_wintun) { printf("[tun] cannot load wintun.dll\n"); return false; }
+    CreateAdapterFn create = (CreateAdapterFn)GetProcAddress(g_wintun, "WintunCreateAdapter");
+    OpenAdapterFn open = (OpenAdapterFn)GetProcAddress(g_wintun, "WintunOpenAdapter");
+    StartSessionFn start = (StartSessionFn)GetProcAddress(g_wintun, "WintunStartSession");
+    fnReceive = (ReceivePacketFn)GetProcAddress(g_wintun, "WintunReceivePacket");
+    fnRelease = (ReleaseReceiveFn)GetProcAddress(g_wintun, "WintunReleaseReceivePacket");
+    fnAllocate = (AllocateSendFn)GetProcAddress(g_wintun, "WintunAllocateSendPacket");
+    fnSend = (SendPacketFn)GetProcAddress(g_wintun, "WintunSendPacket");
+    fnReadEvent = (GetReadEventFn)GetProcAddress(g_wintun, "WintunGetReadWaitEvent");
+    if (!create || !open || !start || !fnReceive || !fnRelease || !fnAllocate || !fnSend || !fnReadEvent) return false;
+    wstring name(g_cfg.iface.begin(), g_cfg.iface.end());
+    WINTUN_ADAPTER_HANDLE adapter = create(name.c_str(), L"lynet", NULL);
+    if (!adapter) adapter = open(name.c_str());
+    if (!adapter) return false;
+    g_session = start(adapter, 0x1000000);
+    if (!g_session) return false;
+
+    string mask = "255.255.0.0";
+    {
+        size_t slash = g_cidr.find('/');
+        if (slash != string::npos) {
+            int bits = atoi(g_cidr.substr(slash + 1).c_str());
+            uint32_t m = bits ? htonl(~0u << (32 - bits)) : 0;
+            mask = inet_ntoa(*(in_addr*)&m);
+        }
+    }
+    // 刚创建适配器时 netsh 偶尔还查不到它；全新机器上 Wintun 首次装驱动更要等十几秒。
+    // 必须确认地址真正配上，否则系统不会生成通往虚拟网段的路由，
+    // 表现为"显示虚拟 IP 却访问不了其他客户端"。
+    bool addrOK = false;
+    uint32_t want = inet_addr(g_ip.c_str());
+    for (int i = 0; i < 40; i++) {
+        string args = "interface ipv4 set address name=\"" + g_cfg.iface + "\" source=static address=" + g_ip + " mask=" + mask + " gateway=none";
+        runHidden(netshPath(), args);
+        // 以读回结果为准：netsh 返回 0 也可能没真正生效
+        if (adapterHasIPv4(g_cfg.iface, want)) { addrOK = true; break; }
+        Sleep(500);
+    }
+    if (!addrOK) {
+        printf("[tun] 严重: 网卡 %s 未能配置地址 %s（读回校验失败），虚拟网络将不可用\n", g_cfg.iface.c_str(), g_ip.c_str());
+        printf("[tun] 请检查 Wintun 驱动是否安装成功（首次安装可能需要重启），或以管理员手动运行一次\n");
+    }
+    g_tunReady.store(addrOK);
+    // 显式添加虚拟网段路由：gateway=none 时 Windows 一般会生成 on-link 路由，
+    // 但全新网卡/异常路由表下可能缺失，显式加一条确保封包进入 Wintun。
+    {
+        size_t slash = g_cidr.find('/');
+        string net = slash == string::npos ? "10.88.0.0/16" : g_cidr;
+        if (slash != string::npos) {
+            int bits = atoi(g_cidr.substr(slash + 1).c_str());
+            in_addr na; na.S_un.S_addr = htonl(ntohl(inet_addr(g_cidr.substr(0, slash).c_str())) & (~0u << (32 - bits)));
+            net = string(inet_ntoa(na)) + "/" + g_cidr.substr(slash + 1);
+        }
+        runHidden(netshPath(), "interface ipv4 add route " + net + " interface=\"" + g_cfg.iface + "\" metric=5 store=active");
+    }
+    // PowerShell 的 Set-NetIPInterface 更可靠，netsh 作为兜底；MTU 不一致会腰斩吞吐。
+    int tunMtu = effectiveTunnelMtu();
+    {
+        char dir[MAX_PATH] = {0};
+        GetWindowsDirectoryA(dir, MAX_PATH);
+        string ps = string(dir) + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        string expr = "Set-NetIPInterface -InterfaceAlias '" + g_cfg.iface + "' -NlMtuBytes " + to_string(tunMtu) + " -ErrorAction Stop";
+        if (!runHidden(ps, "-NoProfile -NonInteractive -Command \"" + expr + "\""))
+            runHidden(netshPath(), "interface ipv4 set subinterface \"" + g_cfg.iface + "\" mtu=" + to_string(tunMtu) + " store=persistent");
+    }
+    setHighMetric(g_cfg.iface);
+    printf("[tun] %s %s/%s mtu=%d(phys=%u) metric=9999\n", g_cfg.iface.c_str(), g_ip.c_str(), mask.c_str(), tunMtu, primaryPhysicalMtu());
+    return true;
+}
+
+static void processTunPacket(const BYTE* pkt, DWORD size) {
+    if (isLoopedTunnelPacket(pkt, size)) {
+        g_loopDrop++;
+    } else if (size >= 20 && (pkt[0] >> 4) == 4 && !blockedIPv4(pkt, size)) {
+        uint32_t dst;
+        memcpy(&dst, pkt + 16, 4);
+        Peer* target = NULL;
+        {
+            // 只在"按目的 IP 找 Peer"这一步持锁，拿到稳定指针后立即释放。
+            lock_guard<recursive_mutex> lk(g_peerMu);
+            for (auto& kv : g_peers) if (kv.second.ip == dst) { target = &kv.second; break; }
+        }
+        if (target) {
+            static thread_local vector<uint8_t> inner;
+            inner.resize(size + 1);
+            inner[0] = INNER_IP;
+            memcpy(&inner[1], pkt, size);
+            // sendToPeer 已改为无锁，lastSend 原子写，整段发包不再持全局锁。
+            sendToPeer(*target, TYPE_DATA, inner);
+            astore(target->lastSend, GetTickCount64());
+        }
+    }
+}
+
+static void tunLoop() {
+    bindHotThread("tun");
+    HANDLE ev = fnReadEvent(g_session);
+    while (g_run) {
+        bool any = false;
+        // 突发负载下先连续排空环形队列（Wintun 官方建议），避免每包一次内核等待。
+        for (int i = 0; i < 64; i++) {
+            DWORD size = 0;
+            BYTE* pkt = fnReceive(g_session, &size, NULL);
+            if (!pkt) break;
+            any = true;
+            processTunPacket(pkt, size);
+            fnRelease(g_session, pkt);
+        }
+        if (any) continue;
+        ResetEvent(ev);
+        // 闭合"清事件与包到达之间"的竞态窗口：清完后再取一次，
+        // 否则包已在队列里却仍要等满 50ms，ACK 延迟会拖垮对端拥塞窗口。
+        DWORD size = 0;
+        BYTE* pkt = fnReceive(g_session, &size, NULL);
+        if (pkt) {
+            processTunPacket(pkt, size);
+            fnRelease(g_session, pkt);
+            continue;
+        }
+        WaitForSingleObject(ev, 50);
+    }
+}
+
+static string endpointString(const sockaddr_in& a) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s:%d", inet_ntoa(a.sin_addr), ntohs(a.sin_port));
+    return buf;
+}
+
+static string jsonEscCtl(const string& s) {
+    string o;
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += c; }
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else o += c;
+    }
+    return o;
+}
+
+string statusJson() {
+    ostringstream o;
+    o << "{\"updated\":\"" << jsonEscCtl("") << "\",\"node_id\":\"" << hexEncode(g_id.id,8)
+      << "\",\"name\":\"" << jsonEscCtl(g_cfg.name) << "\",\"virtual_ip\":\"" << g_ip
+      << "\",\"cidr\":\"" << g_cidr << "\",\"mode\":\"" << g_cfg.mode
+      << "\",\"server\":\"" << jsonEscCtl(g_cfg.server) << "\",\"server_connected\":"
+      << (g_token.empty() ? "false" : "true") << ",\"last_sync\":\"\",\"last_error\":\"\",\"peers\":[";
+    lock_guard<recursive_mutex> lk(g_peerMu);
+    bool first = true;
+    for (auto& kv : g_peers) {
+        Peer& p = kv.second;
+        if (!first) o << ",";
+        first = false;
+        char ipbuf[32];
+        struct in_addr ia; ia.S_un.S_addr = p.ip;
+        o << "{\"id\":\"" << hexEncode(p.id,8) << "\",\"name\":\"" << jsonEscCtl(p.name)
+          << "\",\"ip\":\"" << inet_ntoa(ia) << "\",\"platform\":\"" << jsonEscCtl(p.platform) << "\",\"direct\":"
+          << (aloadb(p.hasActive) ? "true" : "false") << ",\"endpoint\":\""
+          << (aload(p.activeKey) ? jsonEscCtl(endpointString(addrFromKey(aload(p.activeKey)))) : "") << "\",\"rtt_ms\":" << aload(p.rttMs)
+          << ",\"last_recv\":\"\",\"online\":" << (aloadb(p.online) ? "true" : "false") << "}";
+    }
+    o << "],\"tun_ready\":" << (g_tunReady.load() ? "true" : "false")
+      << ",\"loop_drop\":" << g_loopDrop.load() << ",\"virtual_drop\":" << g_virtualDrop.load()
+      << ",\"rx_pkts\":" << g_rxPkts.load() << ",\"tx_pkts\":" << g_txPkts.load()
+      << ",\"udp_drop\":" << g_udpDrop.load() << ",\"tun_drop\":" << g_tunDrop.load()
+      << ",\"local_nets\":" << g_localNets.size() << "}";
+    return o.str();
+}
+
+static void printStatusCli(bool peersOnly) {
+    string j = httpGetCtl("/ctl/status");
+    if (j.empty()) {
+        string path = dataDir() + "\\status.json";
+        readFile(path, j);
+    }
+    if (j.empty()) { printf("lynet is not running\n"); return; }
+    JsonParser jp(j);
+    Json st = jp.parse();
+    if (peersOnly) {
+        printf("%-18s %-14s %-16s %-6s %-8s %s\n", "名称", "虚拟IP", "平台", "直连", "RTT", "对端地址");
+        for (auto& p : st.get("peers").arr) {
+            string rtt = p.integer("rtt_ms") ? to_string(p.integer("rtt_ms")) + "ms" : string("-");
+            string ep = p.str("endpoint").empty() ? string("-") : p.str("endpoint");
+            printf("%-18s %-14s %-16s %-6s %-8s %s\n", p.str("name").c_str(), p.str("ip").c_str(),
+                   p.str("platform").c_str(), p.boolean("direct") ? "是" : "否", rtt.c_str(), ep.c_str());
+        }
+    } else {
+        printf("节点名称   : %s\n虚拟 IP    : %s\n运行模式   : %s\n服务器     : %s\n在线对端   : %zu\n",
+               st.str("name").c_str(), st.str("virtual_ip").c_str(), st.str("mode").c_str(),
+               st.str("server").c_str(), st.get("peers").arr.size());
+        if (st.has("tun_ready"))
+            printf("网卡就绪   : %s\n", st.boolean("tun_ready") ? "是" : "否（虚拟网络不可用，请检查 Wintun 驱动）");
+    }
+}
+
+static bool startDetached() {
+    char exe[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    STARTUPINFOA si = {}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    string cmd = string("\"") + exe + "\" run";
+    BOOL ok = CreateProcessA(NULL, (LPSTR)cmd.data(), NULL, NULL, FALSE,
+                             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi);
+    if (ok) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    return ok != FALSE;
+}
+
+static int cliMain(int argc, char** argv) {
+    if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
+    string cmd = argv[1];
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.0 (windows/amd64)\n"); return 0; }
+    if (cmd == "help" || cmd == "-h" || cmd == "--help") {
+        printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
+        return 0;
+    }
+    if (cmd == "status" || cmd == "st") { printStatusCli(false); return 0; }
+    if (cmd == "peers" || cmd == "ls") { printStatusCli(true); return 0; }
+    if (cmd == "diag") {
+        // 诊断：打印本机各候选目标下，UDP socket（含 IP_UNICAST_IF 绑定）实际选源 IP。
+        WSADATA wsa; WSAStartup(MAKEWORD(2,2), &wsa);
+        g_cfg = loadConfig();
+        uint32_t idx = primaryPhysicalIfIndex();
+        printf("cfg.iface=%s cfg.listen=%d physicalIfIndex=%u\n", g_cfg.iface.c_str(), g_cfg.listen, idx);
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        sockaddr_in bindAddr; memset(&bindAddr,0,sizeof(bindAddr));
+        bindAddr.sin_family = AF_INET; bindAddr.sin_addr.S_un.S_addr = htonl(INADDR_ANY); bindAddr.sin_port = htons(0);
+        bind(s,(sockaddr*)&bindAddr,sizeof(bindAddr));
+        if (idx) { uint32_t v = htonl(idx); setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char*)&v, sizeof(v)); }
+        const char* targets[] = {"YOUR_SERVER_IP","192.0.2.10","192.0.2.1","10.88.0.2"};
+        for (auto t : targets) {
+            sockaddr_in sa; memset(&sa,0,sizeof(sa));
+            sa.sin_family = AF_INET; sa.sin_port = htons(7789);
+            inet_pton(AF_INET, t, &sa.sin_addr);
+            connect(s,(sockaddr*)&sa,sizeof(sa));
+            sockaddr_in local; int len=sizeof(local);
+            getsockname(s,(sockaddr*)&local,&len);
+            char src[64]; inet_ntop(AF_INET,&local.sin_addr,src,sizeof(src));
+            printf("  -> %-16s src=%s:%d\n", t, src, ntohs(local.sin_port));
+            // 断开以便下次 connect 重新选路
+            sockaddr_in un; memset(&un,0,sizeof(un)); un.sin_family=AF_UNSPEC;
+            connect(s,(sockaddr*)&un,sizeof(un));
+        }
+        closesocket(s);
+        return 0;
+    }
+    if (cmd == "ip" || cmd == "myip") {
+        string j = httpGetCtl("/ctl/status");
+        if (j.empty()) { string p = dataDir() + "\\status.json"; readFile(p, j); }
+        JsonParser jp(j); Json st = jp.parse();
+        if (st.str("virtual_ip").empty()) return 1;
+        printf("%s\n", st.str("virtual_ip").c_str());
+        return 0;
+    }
+    if (cmd == "stop") { printf(httpPostCtl("/ctl/stop") ? "已发送停止命令\n" : "lynet 未运行\n"); return 0; }
+    if (cmd == "start") { printf(startDetached() ? "已启动\n" : "启动失败\n"); return 0; }
+    if (cmd == "restart") {
+        httpPostCtl("/ctl/stop");
+        Sleep(500);
+        printf(startDetached() ? "已重启\n" : "启动失败\n");
+        return 0;
+    }
+    printf("未知命令: %s\n", cmd.c_str());
+    return 1;
+}
+
+int main() {
+    initFastNonce();
+    // 客户端日志与 status/peers 输出均为 UTF-8；Windows 控制台默认 GBK，
+    // 不切换代码页就会显示成"鑺傜偣鍚嶇О"这类乱码。
+    SetConsoleOutputCP(65001);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    { int cr = cliMain(__argc, __argv); if (cr != 2) return cr == 1 ? 1 : 0; }
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    g_cfg = loadConfig();
+    if (!g_cfg.cidr.empty()) g_cidr = g_cfg.cidr;
+    updateVirtualNet();
+    g_id = loadIdentity();
+    printf("[init] id=%s name=%s server=%s\n", hexEncode(g_id.id,8).c_str(), g_cfg.name.c_str(), g_cfg.server.c_str());
+
+    g_udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)g_cfg.listen);
+    addr.sin_addr.S_un.S_addr = INADDR_ANY;
+    if (bind(g_udp, (sockaddr*)&addr, sizeof(addr)) < 0) { printf("[udp] bind failed %d\n", WSAGetLastError()); return 1; }
+    // Windows UDP 默认缓冲区偏小，高速隧道下容易丢包，TCP 会反复降窗、速度爬不上来。
+    // 与 Go 版保持一致用 16MB：按 1400 字节报文计可吸收约 0.14 秒的调度/锁延迟尖峰。
+    int sockBuf = 16 * 1024 * 1024;
+    setsockopt(g_udp, SOL_SOCKET, SO_RCVBUF, (const char*)&sockBuf, sizeof(sockBuf));
+    setsockopt(g_udp, SOL_SOCKET, SO_SNDBUF, (const char*)&sockBuf, sizeof(sockBuf));
+    DWORD tv = 100;
+    setsockopt(g_udp, SOL_SOCKET, SO_RCVTIMEO, (char*)&tv, sizeof(tv));
+    bindOutboundInterface();
+
+    // 必须先拿到服务端分配的虚拟 IP 再配置网卡。注册失败时绝不能用代码里的
+    // 默认 10.88.0.7 顶上——那样多个节点会撞同一个 IP，互相访问不了。
+    bool registered = false;
+    for (int i = 0; i < 6; i++) {
+        if (doRegister()) { registered = true; break; }
+        printf("[register] 注册失败，2 秒后重试 (%d/6)，请检查服务器地址/密钥/网络\n", i + 1);
+        Sleep(2000);
+    }
+    if (!registered) {
+        printf("[register] 无法向 %s 注册，退出（计划任务会自动重启）\n", g_cfg.server.c_str());
+        return 1;
+    }
+    g_myIp = g_ip;
+    g_proxySocks = g_cfg.socks;
+    g_proxyForwards = g_cfg.forwards;
+    if (g_cfg.mode == "proxy") {
+        printf("[mode] proxy, socks=%s forwards=%zu\n", g_cfg.socks.c_str(), g_cfg.forwards.size());
+        startProxy();
+    }
+
+    // 注册拿到 token/server_udp 后立刻报到：原来要等 sync 的偶数 tick（10 秒），
+    // 这期间对端根本不知道我的 UDP endpoint，是开局最明显的十秒空窗。
+    sendServerReg();
+
+    // 网卡初始化（全新机器首次装 Wintun 驱动时读回校验可能要十几秒）与信令、
+    // 打洞并行：注册已完成，sync/punch 都不依赖网卡就绪，不必再串行等待。
+    thread tTun([&]() {
+        if (g_cfg.mode == "proxy") { while (g_run) Sleep(1000); return; }
+        if (!initWintun()) {
+            printf("[tun] init failed\n");
+            g_exitCode = 1;
+            g_run = false;
+            return;
+        }
+        tunLoop();
+    });
+    thread tUdp(udpLoop);
+    thread tSync(syncLoop);
+    thread tPunch(punchLoop);
+    startCtl();
+    tUdp.join(); tTun.join(); tSync.join(); tPunch.join();
+    return g_exitCode.load();
+}

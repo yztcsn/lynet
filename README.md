@@ -207,6 +207,7 @@ sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手�
 github_release/
 ├── README.md / README_EN.md / README_RU.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # 同类软件对比
+├── source/                         # 完整源码（C++ / Go，已去除公网服务器 IP）
 ├── server/linux/                   # 自建服务端（可选）
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64
