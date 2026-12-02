@@ -27,9 +27,9 @@ The public server is only a **signaling / heartbeat server**: node registration,
 
 ### 1. Join the network
 
-Install the client on every machine (Windows shown here; see section 3 for Linux):
+Install the client on every machine (both Windows and Linux are covered in this section):
 
-1. Grab the whole `client/windows-go-headless/` (headless) or `client/windows-cpp/` (C++) directory from this repository;
+1. Grab the whole `client/windows-go-headless/` (headless), `client/windows-cpp/` (C++) or `client/linux/` (Linux) directory from this repository;
 2. Right-click `install.bat` → **Run as administrator**;
 3. The server address `47.108.48.69:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
 
@@ -57,7 +57,9 @@ When the "direct" column reads "yes", the P2P tunnel is up. From then on `ssh ro
 
 ---
 
-## 2. Windows Clients
+## 2. Client Installation (Windows / Linux)
+
+### Windows clients
 
 Two preconfigured builds are included; **both only need the SERVER line in `install.bat` changed, then double-click to install**:
 
@@ -89,6 +91,21 @@ lynet restart    # restart the client
 ```
 
 > Note: the uninstaller intentionally leaves the Wintun adapter `lynet` in place (to avoid removing another client's adapter). Remove it manually in Device Manager if needed.
+
+### Linux client
+
+`client/linux/` ships amd64 / arm64 binaries using the kernel TUN device and a systemd service for boot autostart:
+
+```bash
+cd client/linux
+sudo bash install.sh client -s 47.108.48.69:7788   # author's heartbeat server by default; secret fetched automatically
+# self-hosted server with open_join disabled:
+sudo bash install.sh client -s <your-server-ip> -k <secret>
+```
+
+The script creates the kernel TUN adapter `lynet`, assigns a `10.88.x.y` address, installs the `lynet` systemd service and tunes UDP buffers. Check with `lynet status` / `lynet peers` / `lynet ip`; remove with `sudo bash uninstall.sh`.
+
+> Replace the `-s` value with `your-public-ip:7788` to switch to your private network.
 
 ---
 
@@ -125,13 +142,14 @@ The web panel can rename nodes, reassign virtual IPs (hot-applied within 10 seco
 
 ### Pointing clients at your server
 
-Change `SERVER` in `install.bat` to `your-public-ip:7788`. If you disabled `open_join` (add `"open_join": false` to `/etc/lynet/server.json`), also pass `-Secret <your-secret>` in `install.ps1`.
+For Windows clients, change `SERVER` in `install.bat` to `your-public-ip:7788`. If you disabled `open_join` (add `"open_join": false` to `/etc/lynet/server.json`), also pass `-Secret <your-secret>` in `install.ps1`.
 
-Linux client:
+Linux client (in `client/linux/`):
 
 ```bash
-bash install.sh client -s <your-server-ip>        # only the address is needed
-bash install.sh client -s <ip> -k <secret>        # when open_join is off
+cd client/linux
+sudo bash install.sh client -s <your-server-ip>        # only the address is needed
+sudo bash install.sh client -s <ip> -k <secret>        # when open_join is off
 ```
 
 ---
@@ -192,6 +210,7 @@ github_release/
 │   ├── install.sh
 │   └── uninstall.sh
 └── client/
+    ├── linux/                      # Linux client (amd64 / arm64 + install scripts)
     ├── windows-cpp/                # C++ client (SERVER preconfigured)
     └── windows-go-headless/        # headless Go client (SERVER preconfigured)
 ```
