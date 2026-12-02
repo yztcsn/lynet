@@ -3,8 +3,10 @@
 > Self-hosted server supported (or use the author's heartbeat server out of the box). No relay. No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack.
 >
 > 中文: [README.md](README.md) · Русский: [README_RU.md](README_RU.md)
->
-> Comparison with Tailscale / ZeroTier / WireGuard / EasyTier: [中文](COMPARISON.md) · [English](COMPARISON_EN.md) · [Русский](COMPARISON_RU.md)
+
+| Comparison with | 中文 | English | Русский |
+| --- | --- | --- | --- |
+| Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
 lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
 
@@ -169,7 +171,7 @@ sudo bash install.sh client -s <ip> -k <secret>        # when open_join is off
 
 | Item | Default | Notes |
 | --- | --- | --- |
-| Subnet | `10.88.0.0/16` | Must not overlap existing networks or ZeroTier subnets |
+| Subnet | `10.88.0.0/16` | Must not overlap existing networks |
 | MTU | `1400` | Keep both ends equal; do not exceed 1420 on plain 1500 Ethernet |
 | Node port | `7788` | TCP registration/heartbeat + UDP punch signaling, same port |
 | Client listen | `7789` | UDP |
@@ -177,9 +179,9 @@ sudo bash install.sh client -s <ip> -k <secret>        # when open_join is off
 | UDP buffers | 16 MiB | sysctl tuning applied by the installer |
 | `raw_mode` | `true` | Cleartext header after negotiation, lowest CPU; `false` restores full encryption |
 | `fast_mode` | `true` | Payload unencrypted, header authenticated only; falls back with older peers |
-| `blocked_ports` | `[9993]` | Prevents traffic loops with ZeroTier |
+| `blocked_ports` | `[9993]` | Prevents traffic loops with other networking tools |
 
-> If your ZeroTier also uses `10.88.x`, change `cidr` in the server's `server.json` (e.g. `10.99.0.0/16`) and restart.
+> If another network also uses `10.88.x`, change `cidr` in the server's `server.json` (e.g. `10.99.0.0/16`) and restart.
 
 ## 6. FAQ
 
