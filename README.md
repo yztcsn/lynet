@@ -27,9 +27,9 @@ lynet 是一个**纯 P2P 的异地虚拟局域网**工具。它用 TUN 虚拟网
 
 ### 1. 加入网络
 
-在每一台需要组网的机器上安装客户端（下面以 Windows 为例，Linux 见第三节）：
+在每一台需要组网的机器上安装客户端（Windows 与 Linux 的安装方式都在本节）：
 
-1. 下载本仓库 `client/windows-go-headless/`（无界面版）或 `client/windows-cpp/`（C++ 版）整个目录；
+1. 下载本仓库 `client/windows-go-headless/`（无界面版）、`client/windows-cpp/`（C++ 版）或 `client/linux/`（Linux）整个目录；
 2. 右键 `install.bat` → **以管理员身份运行**；
 3. 脚本内置服务器地址 `47.108.48.69:7788`，会自动向服务端领取网络密钥、生成节点配置、创建名为 `lynet` 的虚拟网卡并分配 `10.88.x.y`，然后注册开机自启。
 
@@ -57,7 +57,9 @@ ping 10.88.0.6  # 队友的虚拟 IP
 
 ---
 
-## 二、Windows 客户端
+## 二、客户端安装（Windows / Linux）
+
+### Windows 客户端
 
 本仓库提供两个预配置版本，**都只需改 `install.bat` 里的 SERVER 一行，双击即装**：
 
@@ -89,6 +91,21 @@ lynet restart    # 重启客户端
 ```
 
 > 注意：Wintun 虚拟网卡 `lynet` 卸载脚本不会自动删除（避免误删另一套客户端的网卡），需要时请在设备管理器中移除。
+
+### Linux 客户端
+
+`client/linux/` 内含 amd64 / arm64 预编译二进制，使用内核 TUN，注册 systemd 服务开机自启：
+
+```bash
+cd client/linux
+sudo bash install.sh client -s 47.108.48.69:7788   # 默认作者心跳服务器，密钥自动领取
+# 自建服务端且关闭 open_join 时：
+sudo bash install.sh client -s <你的服务器IP> -k <密钥>
+```
+
+脚本会创建内核 TUN 网卡 `lynet`、分配 `10.88.x.y`、安装 `lynet` systemd 服务并优化 UDP 缓冲区。安装后可用 `lynet status` / `lynet peers` / `lynet ip` 查看状态，卸载运行 `sudo bash uninstall.sh`。
+
+> `-s` 后面换成你自建服务端的 `公网IP:7788` 即可切到私有网络。
 
 ---
 
@@ -125,13 +142,14 @@ Web 管理后台可以重命名节点、重新分配虚拟 IP（客户端 10 秒
 
 ### 让客户端连你的服务器
 
-把客户端 `install.bat` 的 `SERVER` 改成你自己的 `公网IP:7788`。如果自建时关闭了 `open_join`（在 `/etc/lynet/server.json` 加 `"open_join": false`），还需要在 `install.ps1` 里给 `-Secret <你的密钥>`。
+Windows 客户端把 `install.bat` 的 `SERVER` 改成你自己的 `公网IP:7788`。如果自建时关闭了 `open_join`（在 `/etc/lynet/server.json` 加 `"open_join": false`），还需要在 `install.ps1` 里给 `-Secret <你的密钥>`。
 
-Linux 客户端安装：
+Linux 客户端（在 `client/linux/` 目录）：
 
 ```bash
-bash install.sh client -s <你的服务器IP>        # 只需服务器地址，密钥自动领取
-bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手动指定
+cd client/linux
+sudo bash install.sh client -s <你的服务器IP>        # 只需服务器地址，密钥自动领取
+sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手动指定
 ```
 
 ---
@@ -192,6 +210,7 @@ github_release/
 │   ├── install.sh
 │   └── uninstall.sh
 └── client/
+    ├── linux/                      # Linux 客户端（amd64 / arm64 + 安装脚本）
     ├── windows-cpp/                # C++ 客户端（预配置 SERVER）
     └── windows-go-headless/        # Go 无界面客户端（预配置 SERVER）
 ```
