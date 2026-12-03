@@ -35,11 +35,11 @@ Install the client on every machine (both Windows and Linux are covered in this 
 
 1. Grab the whole `client/windows-go-headless/` (headless), `client/windows-cpp/` (C++) or `client/linux/` (Linux) directory from this repository;
 2. Right-click `install.bat` → **Run as administrator**;
-3. The server address `47.108.48.69:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
+3. The server address `YOUR_SERVER_IP:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
 
 > Want a different server? Edit one line at the top of `install.bat`:
 > ```bat
-> set "SERVER=47.108.48.69:7788"
+> set "SERVER=YOUR_SERVER_IP:7788"
 > ```
 
 ### 2. Verify
@@ -102,7 +102,7 @@ lynet restart    # restart the client
 
 ```bash
 cd client/linux
-sudo bash install.sh client -s 47.108.48.69:7788   # author's heartbeat server by default; secret fetched automatically
+sudo bash install.sh client -s YOUR_SERVER_IP:7788   # author's heartbeat server by default; secret fetched automatically
 # self-hosted server with open_join disabled:
 sudo bash install.sh client -s <your-server-ip> -k <secret>
 ```
