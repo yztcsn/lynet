@@ -1273,7 +1273,7 @@ static bool doRegister() {
     ostringstream body;
     body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
          << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
-         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.6\"}";
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.7\"}";
     string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
     if (!g_token.empty() && resp.find("error") != string::npos) {
         g_token.clear();
@@ -1647,7 +1647,7 @@ static bool startDetached() {
 static int cliMain(int argc, char** argv) {
     if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
     string cmd = argv[1];
-    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.6 (windows/amd64)\n"); return 0; }
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.7 (windows/amd64)\n"); return 0; }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
         return 0;
