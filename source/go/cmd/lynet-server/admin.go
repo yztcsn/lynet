@@ -267,6 +267,19 @@ func (s *server) adminMux() http.Handler {
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	})
+	mux.HandleFunc("/api/admin/delete-offline", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authed(r) {
+			w.WriteHeader(401)
+			writeJSON(w, map[string]any{"error": "未登录"})
+			return
+		}
+		removed, err := s.adminDeleteOffline()
+		if err != nil {
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "removed": removed})
+	})
 	mux.HandleFunc("/api/admin/leases", func(w http.ResponseWriter, r *http.Request) {
 		if !s.authed(r) {
 			w.WriteHeader(401)
@@ -383,6 +396,29 @@ func (s *server) adminReleaseLeases(ids []string) (int, error) {
 	return released, nil
 }
 
+// adminDeleteOffline 删除所有离线节点并释放其租约，返回删除数量。
+// 在线节点（含 30 秒宽限内）不会被删除，避免误删正在重连的客户端。
+func (s *server) adminDeleteOffline() (int, error) {
+	now := time.Now().Unix()
+	s.mu.Lock()
+	removed := 0
+	for id, n := range s.st.Nodes {
+		if nodeOnline(n, now) {
+			continue
+		}
+		name, ip := n.Name, n.IP
+		delete(s.st.Nodes, id)
+		s.releaseLease(id)
+		removed++
+		s.lg.Printf("管理端：一键清理离线节点 %s (%s)，已释放 IP %s", name, id, ip)
+	}
+	s.mu.Unlock()
+	if removed > 0 {
+		s.save()
+	}
+	return removed, nil
+}
+
 func (s *server) adminAction(action, id, value string) error {
 	s.mu.Lock()
 	err := s.applyActionLocked(action, id, value)
@@ -407,6 +443,10 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		}
 		ns.Name = v
 		ns.CustomName = true
+		// 管理页表格以租约为基础渲染，租约名不同步会导致改完仍显示旧名字。
+		if lease := s.st.Leases[id]; lease != nil {
+			lease.Name = v
+		}
 		s.lg.Printf("管理端：%s 重命名为 %s", id, v)
 	case "setip":
 		if ns == nil {
@@ -582,10 +622,13 @@ input[type=checkbox]{width:auto;cursor:pointer}
       </div>
     </div>
     <div class="card table-wrap" style="padding:6px 10px">
-      <div class="bar-actions" style="margin:4px 0">
+      <div class="bar-actions" style="margin:4px 0;flex-wrap:wrap;row-gap:6px">
         <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allNode" onchange="toggleAll(this.checked)"> 全选</label>
         <button class="danger small" onclick="releaseSelected()">批量释放选中 IP</button>
-        <span class="sub" style="margin:0">勾选后批量释放 IP；释放后地址回到池子，客户端下次心跳重新分配。</span>
+        <label style="margin:0 0 0 6px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="offlineOnly" onchange="renderRows()"> 只看离线</label>
+        <span class="tag" id="offlineCount">离线 0</span>
+        <button class="danger small" onclick="deleteOffline()">一键删除离线主机</button>
+        <span class="sub" style="margin:0">勾选后批量释放 IP；「一键删除离线主机」只清理离线节点（30 秒宽限内视为在线），并释放其 IP。</span>
       </div>
       <table>
         <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:210px">操作</th></tr></thead>
@@ -648,8 +691,17 @@ function load(){
       for(var i=0;i<4;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)-(y[i]||0)}
       return 0
     });
+    window._rows=rows;window._cidr=d.cidr;
+    $('offlineCount').textContent='离线 '+rows.filter(function(n){return n.hasNode&&!n.online}).length;
+    renderRows()
+  })
+}
+function renderRows(){
+    var rows=window._rows||[],d={cidr:window._cidr||''};
+    var onlyOff=$('offlineOnly')&&$('offlineOnly').checked;
     var tb=$('tb');tb.innerHTML='';$('allNode').checked=false;
     rows.forEach(function(n){
+      if(onlyOff&&!(n.hasNode&&!n.online))return;
       var tr=document.createElement('tr');
       var age=n.ageSec||0;
       var ageText=age<2?'刚刚':(age<60?age+' 秒前':(age<3600?Math.floor(age/60)+' 分钟前':Math.floor(age/3600)+' 小时前'));
@@ -690,7 +742,6 @@ function load(){
       }
       tb.appendChild(tr);
     });
-  })
 }
 function toggleAll(checked){document.querySelectorAll('.node-chk').forEach(function(c){c.checked=checked})}
 function releaseSelected(){
@@ -700,6 +751,17 @@ function releaseSelected(){
   api('/api/admin/action',{action:'releaseips',ids:ids}).then(function(d){
     if(d.error){alert(d.error);return}
     load()
+  })
+}
+function deleteOffline(){
+  var off=(window._rows||[]).filter(function(n){return n.hasNode&&!n.online});
+  if(!off.length){alert('当前没有离线主机');return}
+  var names=off.slice(0,8).map(function(n){return n.name+'('+n.ip+')'}).join('、');
+  if(off.length>8)names+=' 等';
+  if(!confirm('确认删除全部 '+off.length+' 台离线主机？\n'+names+'\n删除后即释放其 IP。'))return
+  api('/api/admin/delete-offline',{}).then(function(d){
+    if(d.error){alert(d.error);return}
+    alert('已清理 '+d.removed+' 台离线主机');load()
   })
 }
 function btn(text,fn,cls){
