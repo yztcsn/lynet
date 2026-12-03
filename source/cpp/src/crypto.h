@@ -10,7 +10,7 @@ bool base64Decode(const std::string& s, uint8_t* out, size_t len);
 
 void x25519Generate(uint8_t priv[32], uint8_t pub[32]);
 bool x25519PubFromPriv(const uint8_t priv[32], uint8_t pub[32]);
-void x25519ScalarMult(uint8_t out[32], const uint8_t priv[32], const uint8_t pub[32]);
+bool x25519ScalarMult(uint8_t out[32], const uint8_t priv[32], const uint8_t pub[32]);
 
 bool hkdfSha256(const uint8_t* secret, size_t secretLen,
                 const uint8_t* salt, size_t saltLen,
