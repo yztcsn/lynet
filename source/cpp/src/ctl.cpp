@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cstdlib>
 #include <fstream>
 
 #include <sstream>
@@ -43,8 +44,13 @@ static std::string nowIso() {
     return buf;
 }
 
+static std::string ctlDataDir() {
+    const char* pd = getenv("ProgramData");
+    return pd ? std::string(pd) + "\\lynet" : std::string("C:\\ProgramData\\lynet");
+}
+
 void writeStatus() {
-    std::string path = "C:\\ProgramData\\lynet\\status.json";
+    std::string path = ctlDataDir() + "\\status.json";
     std::string tmp = path + ".tmp";
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     f << statusJson() << "\n";
