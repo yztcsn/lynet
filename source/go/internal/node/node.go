@@ -5,7 +5,9 @@ package node
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -30,7 +32,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.1"
+const Version = "1.0.2"
 
 // Peer 是一个对端节点。
 type Peer struct {
@@ -53,8 +55,11 @@ type Peer struct {
 	lastRecv   atomic.Int64
 	lastSend   atomic.Int64
 	lastSwLog  atomic.Int64
-	rtt        time.Duration
-	online     bool
+	// 激进打洞的扫描窗口状态，受 n.mu 保护。
+	scanStart time.Time
+	scanRound int
+	rtt       time.Duration
+	online    bool
 
 	sess *proto.Session
 	mux  *stream.Mux
@@ -1206,7 +1211,8 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 			reply := make([]byte, 9)
 			reply[0] = proto.InnerPong
 			copy(reply[1:], inner[1:9])
-			_ = n.sendInner(p, proto.TypeData, reply)
+			// 回到**来源地址**：端口扫描/对称 NAT 打洞只有这样才能收到确认。
+			_ = n.replyTo(p, addr, reply)
 		}
 	case proto.InnerPong:
 		if len(inner) >= 9 {
@@ -1417,7 +1423,8 @@ func (n *Node) punchLoop() {
 			n.mu.RLock()
 			for _, p := range n.peers {
 				if !p.hasActive {
-					interval = 2 * time.Second
+					// 有节点没直连时 1 秒一轮：既发传统 punch，也做一轮端口预测扫描。
+					interval = 1 * time.Second
 					break
 				}
 			}
@@ -1515,7 +1522,137 @@ func (n *Node) punchAll() {
 			}
 			n.mu.Unlock()
 		}
+		// 传统候选全部打不通时，对公网地址做端口预测扫描（对称 NAT 兜底）。
+		n.scanPeer(p, cands, sess, now)
 	}
+}
+
+// ---------------------------------------------------------------- 激进打洞
+//
+// 对称型 NAT（Symmetric NAT 与运营商级 CGNAT）按「目标地址+端口」独立分配外部
+// 端口：双方从服务端拿到的都是"朝服务器方向"的映射，互相对打时包既撞不上对方
+// 的映射，回包也会被自己的 NAT 当成新连接丢掉，纯候选互打必然失败。
+//
+// 纯 P2P 下唯一可行的办法是"把对端端口扫出来，并且双方同时扫"：
+//  1. 端口预测：家用/企业 NAT 常按 +1、+2 递增分配外部端口，围绕观测端口探测 ±N；
+//  2. 随机扫描：其余配额在 1024..65535 均匀取样，双方同时扫描时构成生日悖论，
+//     端口撞上的概率随时间快速累积；
+//  3. peer-reflexive 回包：对端从未知源端口打进来时，PONG 必须回到该源地址，
+//     而不是旧 active——否则扫描方永远收不到确认，扫了也白扫。
+//
+// 带宽上限约 96 包/秒/对端（每包 ~40 字节），只在长时间未直连时启用，
+// 打满 40 秒后冷却 25 秒，不会长时间持续扫描。
+const (
+	scanBatch     = 96               // 每轮探测端口数
+	scanPredict   = 16               // 以观测端口为中心做 ±N 精确预测
+	scanIdleAfter = 8 * time.Second  // 双向静默超过这个时间才启用扫描
+	scanRunFor    = 40 * time.Second // 单次连续扫描时长
+	scanCooldown  = 25 * time.Second // 扫描窗口结束后的冷却时长
+)
+
+// predictPorts 生成一轮探测端口：先围绕观测端口做小步长预测，再随机补齐。
+func predictPorts(base uint16) []uint16 {
+	out := make([]uint16, 0, scanBatch)
+	for d := 1; d <= scanPredict/2; d++ {
+		if v := int(base) + d; v <= 65535 {
+			out = append(out, uint16(v))
+		}
+		if v := int(base) - d; v >= 1024 {
+			out = append(out, uint16(v))
+		}
+	}
+	var b [2]byte
+	for len(out) < scanBatch {
+		if _, err := rand.Read(b[:]); err != nil {
+			break
+		}
+		if v := int(binary.BigEndian.Uint16(b[:])); v >= 1024 {
+			out = append(out, uint16(v))
+		}
+	}
+	return out
+}
+
+// scanPeer 对长期打不通的对端做端口预测扫描（只针对公网候选）。
+func (n *Node) scanPeer(p *Peer, cands []netip.AddrPort, sess *proto.Session, now time.Time) {
+	if !n.Cfg.AggressivePunch || len(cands) == 0 {
+		return
+	}
+	// 双向静默不足 scanIdleAfter 说明链路正常，不需要扫。
+	if seen := p.activeSeen.Load(); seen != 0 && now.Sub(time.Unix(0, seen)) < scanIdleAfter {
+		return
+	}
+	pub := make([]netip.AddrPort, 0, 2)
+	for _, c := range cands {
+		ip := c.Addr()
+		if ip.IsValid() && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsUnspecified() {
+			pub = append(pub, c)
+		}
+	}
+	if len(pub) == 0 {
+		return // 只有私网候选：属于局域网可达场景，扫描没有意义
+	}
+
+	n.mu.Lock()
+	if p.scanStart.IsZero() || now.Sub(p.scanStart) > scanRunFor+scanCooldown {
+		p.scanStart = now
+		p.scanRound = 0
+	}
+	round := p.scanRound
+	if now.Sub(p.scanStart) > scanRunFor {
+		n.mu.Unlock()
+		return // 冷却中，避免长时间持续扫描
+	}
+	p.scanRound++
+	n.mu.Unlock()
+
+	if round == 0 {
+		n.log.Printf("与 %s 长时间未直连，开始端口预测扫描（对称 NAT 兜底，%d 包/轮）", p.Name, scanBatch)
+	}
+
+	ping := make([]byte, 9)
+	ping[0] = proto.InnerPing
+	binaryPutU64(ping[1:], uint64(now.UnixNano()))
+	pkt, err := n.sealFor(p, sess, proto.TypeData, ping, nil)
+	if err != nil {
+		return
+	}
+	// 同一个加密包可以复用到多个目标端口：外层 UDP 目标不参与认证，
+	// 对端解密后按**来源地址**识别路径，这正是 peer-reflexive 的基础。
+	for i, port := range predictPorts(pub[0].Port()) {
+		dst := pub[0].Addr()
+		if len(pub) > 1 && i%2 == 1 {
+			dst = pub[1].Addr()
+		}
+		_ = n.udpWrite(pkt, netip.AddrPortFrom(dst, port))
+	}
+}
+
+// replyTo 把回应包发回"这个包的来源地址"。
+//
+// 传统打洞里对端只会从已知候选发探测，回 active 就够了。但端口预测扫描会从
+// 未知源端口打进来；如果 PONG 仍发往旧 active，扫描方永远收不到确认。
+// 来源就是当前 active 时仍走 sendInner（保留黑洞发散逻辑），否则直接回源地址。
+func (n *Node) replyTo(p *Peer, addr netip.AddrPort, inner []byte) error {
+	n.mu.RLock()
+	active := p.active
+	has := p.hasActive
+	n.mu.RUnlock()
+	if has && active == addr {
+		return n.sendInner(p, proto.TypeData, inner)
+	}
+	if !addr.IsValid() || n.isVirtualIP(addr.Addr()) {
+		return nil
+	}
+	sess, err := n.session(p)
+	if err != nil {
+		return err
+	}
+	pkt, err := n.sealFor(p, sess, proto.TypeData, inner, nil)
+	if err != nil {
+		return err
+	}
+	return n.udpWrite(pkt, addr)
 }
 
 // ---------------------------------------------------------------- 状态文件
