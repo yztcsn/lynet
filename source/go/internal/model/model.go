@@ -29,6 +29,17 @@ type SyncReq struct {
 	PubKey         string   `json:"pubkey"`
 	UDPPort        int      `json:"udp_port"`
 	LocalEndpoints []string `json:"local_endpoints"`
+	// Unconnected 是本机当前未直连的在线节点 ID 列表（hex）。
+	// 服务端据此向双方下发定向打洞任务（PunchHint），在统一时隙用实时地址互打。
+	Unconnected []string `json:"unconnected,omitempty"`
+}
+
+// PunchHint 服务端下发的定向打洞任务：在 At 时刻朝 TargetID 的 Endpoints 发包。
+// Endpoints 是服务端最近观测到的目标公网地址，比客户端本地缓存更准。
+type PunchHint struct {
+	TargetID  string   `json:"target_id"`
+	Endpoints []string `json:"endpoints"`
+	At        int64    `json:"at"`
 }
 
 // PeerInfo 一个对端节点。
@@ -53,5 +64,8 @@ type SyncResp struct {
 	// RendezvousAt 是服务端建议的下一个全局会合打洞时刻（Unix 秒）。
 	// 所有节点对齐到同一批时隙同时发包，提高 NAT 同时打洞的命中率。
 	RendezvousAt int64 `json:"rendezvous_at"`
-	Error        string `json:"error"`
+	// PunchHints 是服务端为"互相连不上"的节点对计算的定向打洞任务。
+	// 客户端在 At 时刻对指定目标用给定地址发包，与对端同时打开 NAT 映射。
+	PunchHints []PunchHint `json:"punch_hints,omitempty"`
+	Error      string      `json:"error"`
 }
