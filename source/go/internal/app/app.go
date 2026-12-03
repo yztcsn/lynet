@@ -47,8 +47,11 @@ func Run(cfgPath string, lg *log.Logger) error {
 		}
 	}
 	if c.Control != "" {
-		if _, err := ctl.Serve(c.Control, n, shutdown); err != nil {
+		ctlSrv, err := ctl.Serve(c.Control, n, shutdown)
+		if err != nil {
 			lg.Printf("本地控制接口不可用（%s）: %v", c.Control, err)
+		} else {
+			defer ctlSrv.Close()
 		}
 	}
 	if !c.NoTray {
@@ -73,9 +76,9 @@ func StatusText(n *node.Node) string {
 	s := fmt.Sprintf("节点：%s\n虚拟 IP：%s\n服务器：%s（%s）\n对端：%d 个\n",
 		st.Name, st.VirtualIP, st.Server, map[bool]string{true: "已连接", false: "未连接"}[st.ServerConnected], len(st.Peers))
 	for _, p := range st.Peers {
-		direct := "直连"
-		if !p.Direct {
-			direct = "未直连"
+		direct := "未直连"
+		if p.Direct {
+			direct = "直连"
 		}
 		s += fmt.Sprintf("  · %s  %s  %s\n", p.Name, p.IP, direct)
 	}
