@@ -172,10 +172,11 @@ static bool writeEmbedded(const char* path, const unsigned char* start, const un
 
 static HMODULE sodiumModule() {
     static HMODULE h = NULL;
-    if (h != NULL) return h;
+    static std::once_flag once;
+    std::call_once(once, []() {
     // 1) 常规路径（安装目录已有 DLL，且机器装了运行库时最快）
     h = LoadLibraryA("libsodium.dll");
-    if (h) return h;
+    if (h) return;
     // 2) 释放嵌入的 DLL 到 ProgramData 再加载
     char dir[MAX_PATH];
     embeddedDataDir(dir);
@@ -189,17 +190,18 @@ static HMODULE sodiumModule() {
     if (GetFileAttributesA(sodiumPath) == INVALID_FILE_ATTRIBUTES)
         writeEmbedded(sodiumPath, _binary_libsodium_dll_start, _binary_libsodium_dll_end);
     // DLL 依赖链需要同目录优先：把该目录加入 DLL 搜索路径。
-    SetDllDirectoryA(dir);
-    h = LoadLibraryA(sodiumPath);
-    if (!h) h = LoadLibraryA("libsodium.dll");
+        h = LoadLibraryExA(sodiumPath, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+        if (!h) h = LoadLibraryA("libsodium.dll");
+    });
     return h;
 }
 
-void x25519ScalarMult(uint8_t out[32], const uint8_t priv[32], const uint8_t pub[32]) {
+bool x25519ScalarMult(uint8_t out[32], const uint8_t priv[32], const uint8_t pub[32]) {
     HMODULE h = sodiumModule();
     ScMultFn fn = h ? (ScMultFn)GetProcAddress(h, "crypto_scalarmult_curve25519") : NULL;
-    if (fn) { fn(out, priv, pub); return; }
+    if (fn) return fn(out, priv, pub) == 0;
     memset(out, 0, 32);
+    return false;
 }
 
 bool x25519PubFromPriv(const uint8_t priv[32], uint8_t pub[32]) {
