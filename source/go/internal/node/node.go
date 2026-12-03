@@ -1582,6 +1582,12 @@ func (n *Node) scanPeer(p *Peer, cands []netip.AddrPort, sess *proto.Session, no
 	if seen := p.activeSeen.Load(); seen != 0 && now.Sub(time.Unix(0, seen)) < scanIdleAfter {
 		return
 	}
+	// 还没收到过对端任何包（对端刚上线或尚未开始打洞）时先不扫：
+	// 开局 8 轮 500ms 的高频互打需要上行队列余量，此时叠加 96 包/轮
+	// 会制造无谓的瞬时突发。等对端发来第一个 punch，lastRecv 就有了。
+	if p.lastRecv.Load() == 0 {
+		return
+	}
 	pub := make([]netip.AddrPort, 0, 2)
 	for _, c := range cands {
 		ip := c.Addr()
