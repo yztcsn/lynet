@@ -42,11 +42,7 @@ const usage = `lynet - 自建异地虚拟局域网（P2P，无中继）
 `
 
 func main() {
-	// Windows 数据面只有 2 个收包协程 + 1 个 TUN 协程，限制 P 数量可减少
-	// 调度器跨核唤醒开销；Linux 侧负载不同，保持默认。
-	if runtime.GOOS == "windows" {
-		runtime.GOMAXPROCS(2)
-	}
+	// Thread/scheduler tuning is intentionally disabled; use Go defaults.
 	// 性能诊断：LYNET_PPROF=127.0.0.1:6060 时开启 pprof
 	if addr := os.Getenv("LYNET_PPROF"); addr != "" {
 		go func() { _ = http.ListenAndServe(addr, nil) }()
@@ -168,6 +164,7 @@ func initConfig(path string, kv map[string]string) error {
 	c.MTU = 1400
 	c.FastMode = true
 	c.RawMode = true
+	c.AggressivePunch = true
 	c.BlockedPorts = []int{9993}
 	c.DataDir = filepath.Dir(path)
 	if v := kv["listen"]; v != "" && v != "0" {
