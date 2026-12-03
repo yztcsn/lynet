@@ -1072,6 +1072,8 @@ static void scanPeer(const string& key, Peer& snap, const vector<sockaddr_in>& c
         Peer& p = it->second;
         uint64_t seen = aload(p.activeSeen);
         if (seen && now - seen < SCAN_IDLE_AFTER) return; // 双向链路正常，不扫
+        // 还没收到过对端任何包时先不扫：开局高频互打需要上行队列余量。
+        if (aload(p.lastRecv) == 0) return;
         if (!p.scanStart || now - p.scanStart > SCAN_RUN_FOR + SCAN_COOLDOWN) {
             p.scanStart = now;
             p.scanRound = 0;
