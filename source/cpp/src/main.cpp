@@ -44,6 +44,8 @@ static const int MAGIC0 = 0x4c, MAGIC1 = 0x59, VERSION = 1;
 static const int TYPE_PUNCH = 1, TYPE_DATA = 2, TYPE_FAST = 3, TYPE_RAW = 4;
 static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5;
 
+static string jsonEscape(const string& s); // 定义在下方，saveToken/注册请求提前使用
+
 struct Config {
     string server = "47.108.48.69:7788";
     string secret;
@@ -59,6 +61,8 @@ struct Config {
     vector<string> forwards;
     vector<int> blockedPorts;
     vector<string> lanNetworks;
+    vector<string> excludeNetworks; // 不可作为 UDP 打洞候选的 overlay/容器网段
+    string token;                   // 服务端下发的节点令牌，持久化避免重启被 403
     // 激进打洞：对长期打不通的公网候选做端口预测 + 随机端口扫描，
     // 并用 peer-reflexive 回包确认新路径。默认开启。
     bool aggressivePunch = true;
@@ -114,6 +118,12 @@ static Config loadConfig() {
         if (j.has("forwards")) for (auto& v : j.get("forwards").arr) if (v.type == Json::Str) c.forwards.push_back(v.s);
         if (j.has("blocked_ports")) for (auto& v : j.get("blocked_ports").arr) if (v.type == Json::Num) c.blockedPorts.push_back((int)v.num);
         if (j.has("lan_networks")) for (auto& v : j.get("lan_networks").arr) if (v.type == Json::Str) c.lanNetworks.push_back(v.s);
+        if (j.has("exclude_networks")) {
+            for (auto& v : j.get("exclude_networks").arr) if (v.type == Json::Str) c.excludeNetworks.push_back(v.s);
+        } else {
+            c.excludeNetworks = {"172.16.0.0/12", "10.147.0.0/16", "10.242.0.0/16"};
+        }
+        c.token = j.str("token");
         if (!j.has("blocked_ports")) c.blockedPorts.push_back(9993);
     }
     return c;
@@ -251,6 +261,10 @@ struct Peer {
     // 激进打洞的扫描窗口状态（受 g_peerMu 保护）
     uint64_t scanStart = 0;
     int scanRound = 0;
+    // 首次发现时间（GetTickCount64 毫秒）。对称 NAT 下双方 lastRecv 恒为 0，
+    // 若以 lastRecv 为扫描硬门槛就会互相等待、扫描永不启动。改用上线后宽限期
+    // 兜底，单方主动扫描即可撞开对端映射。
+    uint64_t firstSeen = 0;
     // 对端最近一次打进来的源端口：对称 NAT 每换目标就重新分配端口（通常 +1
     // 递增），这是预测它"分配给我们"的端口的最佳基线。
     uint32_t lastPort = 0;
@@ -261,6 +275,50 @@ struct Peer {
 static Config g_cfg;
 static Identity g_id;
 static SOCKET g_udp = INVALID_SOCKET;
+
+// saveToken 把注册得到的节点令牌持久化回 lynet.json。token 是 32 位十六进制串，
+// 无需转义。保留文件里已有的其它字段，避免覆盖用户配置。
+static void saveToken(const string& token) {
+    if (g_cfg.token == token) return;
+    string path = dataDir() + "\\lynet.json";
+    string s;
+    Json all;
+    if (readFile(path, s)) {
+        JsonParser jp(s);
+        all = jp.parse();
+    } else {
+        all.type = Json::Obj;
+    }
+    Json tok; tok.type = Json::Str; tok.s = token;
+    all.obj["token"] = tok;
+    ostringstream oss;
+    oss << "{";
+    bool first = true;
+    for (auto& kv : all.obj) {
+        if (!first) oss << ",";
+        first = false;
+        oss << "\"" << kv.first << "\":";
+        const Json& v = kv.second;
+        if (v.type == Json::Str) oss << "\"" << jsonEscape(v.s) << "\"";
+        else if (v.type == Json::Num) oss << (int64_t)v.num;
+        else if (v.type == Json::Bool) oss << (v.b ? "true" : "false");
+        else if (v.type == Json::Arr) {
+            oss << "[";
+            bool f2 = true;
+            for (auto& e : v.arr) {
+                if (!f2) oss << ",";
+                f2 = false;
+                if (e.type == Json::Str) oss << "\"" << jsonEscape(e.s) << "\"";
+                else if (e.type == Json::Num) oss << (int64_t)e.num;
+                else if (e.type == Json::Bool) oss << (e.b ? "true" : "false");
+            }
+            oss << "]";
+        } else oss << "null";
+    }
+    oss << "}";
+    writeFile(path, oss.str());
+    g_cfg.token = token;
+}
 static string g_token, g_ip = "10.88.0.7", g_cidr = "10.88.0.0/16", g_serverUdp;
 static string g_lastSync, g_lastError;
 static recursive_mutex g_peerMu;
@@ -323,23 +381,50 @@ static uint32_t ipToUint(const string& s) { return inet_addr(s.c_str()); }
 // 从 g_cidr 解析虚拟网段（主机序），缓存供热路径快速判断。
 static uint32_t g_virtualNet = 0, g_virtualMask = 0;
 static atomic<uint64_t> g_virtualDrop(0);
+struct NetRange { uint32_t net, mask; };
+static vector<NetRange> g_excludeNets; // overlay/容器网段（ZeroTier/Docker 等）
 static void updateVirtualNet() {
     size_t slash = g_cidr.find('/');
-    if (slash == string::npos) { g_virtualNet = g_virtualMask = 0; return; }
-    int bits = atoi(g_cidr.substr(slash + 1).c_str());
-    if (bits <= 0 || bits > 32) { g_virtualNet = g_virtualMask = 0; return; }
-    uint32_t ip = ntohl(inet_addr(g_cidr.substr(0, slash).c_str()));
-    uint32_t mask = ~0u << (32 - bits);
-    g_virtualNet = ip & mask;
-    g_virtualMask = mask;
+    if (slash == string::npos) { g_virtualNet = g_virtualMask = 0; } else {
+        int bits = atoi(g_cidr.substr(slash + 1).c_str());
+        if (bits <= 0 || bits > 32) { g_virtualNet = g_virtualMask = 0; } else {
+            uint32_t ip = ntohl(inet_addr(g_cidr.substr(0, slash).c_str()));
+            uint32_t mask = ~0u << (32 - bits);
+            g_virtualNet = ip & mask;
+            g_virtualMask = mask;
+        }
+    }
+    // 解析 exclude_networks：这些网段的地址在对端 overlay 内部可达，
+    // 但从公网不可达，一旦作为候选就会形成隧道套隧道。
+    g_excludeNets.clear();
+    for (const string& cidr : g_cfg.excludeNetworks) {
+        size_t s = cidr.find('/');
+        if (s == string::npos) continue;
+        int bits = atoi(cidr.substr(s + 1).c_str());
+        if (bits <= 0 || bits > 32) continue;
+        uint32_t ip = ntohl(inet_addr(cidr.substr(0, s).c_str()));
+        uint32_t mask = ~0u << (32 - bits);
+        g_excludeNets.push_back({ip & mask, mask});
+    }
 }
 
-// isVirtualAddr 判断 sockaddr_in 的地址是否是虚拟网段内部地址。
+// isVirtualAddr 判断 sockaddr_in 的地址是否是 lynet 虚拟网段内部地址。
 // 这类地址绝不能作为 UDP 打洞候选：发往它的包会被系统路由回本机
 // Wintun 网卡，又被 TUN 读循环重新封装发出，形成自激流量环路。
 // 注意：参数名不能叫 s_addr（winsock2.h 将其定义为 S_un.S_addr 宏）。
 static bool isVirtualAddr(uint32_t addr32 /* 网络字节序 */) {
     return g_virtualMask && ((ntohl(addr32) & g_virtualMask) == g_virtualNet);
+}
+
+// isOverlayAddr 判断地址是否落在第三方 overlay/容器网段（ZeroTier/Docker 等）。
+// 与 isVirtualAddr 分开：网卡枚举/选路仍用 isVirtualAddr，避免把 172.16.x
+// 的企业物理网卡误判为虚拟网卡；只有打洞候选/收发包才额外排除 overlay 段。
+static bool isOverlayAddr(uint32_t addr32 /* 网络字节序 */) {
+    uint32_t h = ntohl(addr32);
+    for (const NetRange& r : g_excludeNets) {
+        if ((h & r.mask) == r.net) return true;
+    }
+    return false;
 }
 
 // getAdaptersBuf 用动态缓冲调用 GetAdaptersAddresses。
@@ -449,6 +534,12 @@ static bool parseAddrPort(const string& s, sockaddr_in& out) {
 }
 
 static void udpSendTo(const sockaddr_in& addr, const uint8_t* p, int n) {
+    // 兜底：绝不允许把隧道封包发往 lynet 虚拟网段或第三方 overlay 网段，
+    // 否则会形成自激环路 / 隧道套隧道。
+    if (isVirtualAddr(addr.sin_addr.S_un.S_addr) || isOverlayAddr(addr.sin_addr.S_un.S_addr)) {
+        g_virtualDrop.fetch_add(1, memory_order_relaxed);
+        return;
+    }
     int r = sendto(g_udp, (const char*)p, n, 0, (sockaddr*)&addr, sizeof(addr));
     if (r == n) g_txPkts.fetch_add(1, memory_order_relaxed);
     else g_udpDrop.fetch_add(1, memory_order_relaxed);
@@ -842,7 +933,9 @@ static void handleInner(Peer& p, const uint8_t* inner, size_t n, const sockaddr_
             else if (s == "raw=1") raw = true;
             else {
                 sockaddr_in a;
-                if (parseAddrPort(s, a) && !isVirtualAddr(a.sin_addr.S_un.S_addr) && a.sin_addr.S_un.S_addr != ipToUint(g_ip)) {
+                if (parseAddrPort(s, a) && !isVirtualAddr(a.sin_addr.S_un.S_addr)
+                    && !isOverlayAddr(a.sin_addr.S_un.S_addr)
+                    && a.sin_addr.S_un.S_addr != ipToUint(g_ip)) {
                     lock_guard<recursive_mutex> lk(g_peerMu);
                     bool exists = false;
                     for (auto& c : p.cands) if (sameAddr(c, a)) { exists = true; break; }
@@ -1067,6 +1160,7 @@ static void udpLoop() {
 static const int SCAN_BATCH = 96;
 static const int SCAN_PREDICT = 32;
 static const uint64_t SCAN_IDLE_AFTER = 8000;
+static const uint64_t SCAN_FIRST_GRACE = 6000; // 首次发现宽限期，覆盖开局高频打洞
 static const uint64_t SCAN_RUN_FOR = 40000;
 static const uint64_t SCAN_COOLDOWN = 25000;
 
@@ -1110,8 +1204,13 @@ static void scanPeer(const string& key, Peer& snap, const vector<sockaddr_in>& c
         Peer& p = it->second;
         uint64_t seen = aload(p.activeSeen);
         if (seen && now - seen < SCAN_IDLE_AFTER) return; // 双向链路正常，不扫
-        // 还没收到过对端任何包时先不扫：开局高频互打需要上行队列余量。
-        if (aload(p.lastRecv) == 0) return;
+        // 首次发现后的宽限期内不扫：开局高频互打需要上行队列余量。
+        // 对称 NAT 下双方 lastRecv 恒为 0、互相等待对方先发包，若以此为
+        // 永久门槛则扫描永不启动。宽限期过后即便零回包也主动扫描，由
+        // peer-reflexive 回包完成握手（与 Go 客户端一致）。
+        uint64_t first = p.firstSeen ? p.firstSeen : now;
+        if (!p.firstSeen) p.firstSeen = first;
+        if (now - first < SCAN_FIRST_GRACE) return;
         uint64_t cycle = SCAN_RUN_FOR + SCAN_COOLDOWN;
         if (!p.scanStart || now - p.scanStart > cycle) {
             p.scanStart = now;
@@ -1273,14 +1372,19 @@ static bool doRegister() {
     ostringstream body;
     body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
          << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
-         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.7\"}";
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.9\"}";
     string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
     if (!g_token.empty() && resp.find("error") != string::npos) {
         g_token.clear();
         resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
     }
     JsonParser jp(resp); Json j = jp.parse();
+    if (!j.str("error").empty()) {
+        printf("[register] 失败: %s\n", j.str("error").c_str());
+        return false;
+    }
     g_token = j.str("token");
+    if (!g_token.empty()) saveToken(g_token); // 持久化，重启后仍可证明节点所有权
     if (!j.str("ip").empty()) g_ip = j.str("ip");
     if (!j.str("cidr").empty()) g_cidr = j.str("cidr");
     updateVirtualNet();
@@ -1358,6 +1462,7 @@ static void syncLoop() {
                 string key = keyOf(id);
                 seen.insert(key);
                 Peer& p = g_peers[key];
+                if (!p.firstSeen) p.firstSeen = nowMs();
                 memcpy(p.id, id, 8);
                 uint8_t newPub[32] = {0};
                 string pubStr = jp2.str("pubkey");
@@ -1380,7 +1485,8 @@ static void syncLoop() {
                 if (!aloadb(p.online)) continue;
                 for (auto& je : jp2.get("endpoints").arr) {
                     sockaddr_in a;
-                    if (je.type == Json::Str && parseAddrPort(je.s, a) && !isVirtualAddr(a.sin_addr.S_un.S_addr)) {
+                    if (je.type == Json::Str && parseAddrPort(je.s, a) && !isVirtualAddr(a.sin_addr.S_un.S_addr)
+                        && !isOverlayAddr(a.sin_addr.S_un.S_addr)) {
                         bool exists = false;
                         for (auto& c : p.cands) if (c.sin_addr.S_un.S_addr == a.sin_addr.S_un.S_addr && c.sin_port == a.sin_port) { exists = true; break; }
                         if (!exists && p.cands.size() < 16) p.cands.push_back(a);
@@ -1647,7 +1753,7 @@ static bool startDetached() {
 static int cliMain(int argc, char** argv) {
     if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
     string cmd = argv[1];
-    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.7 (windows/amd64)\n"); return 0; }
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.9 (windows/amd64)\n"); return 0; }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
         return 0;
@@ -1723,6 +1829,7 @@ int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     g_cfg = loadConfig();
+    g_token = g_cfg.token; // 加载持久化的节点令牌，避免重启后被服务端 403 拒绝
     if (!g_cfg.cidr.empty()) g_cidr = g_cfg.cidr;
     updateVirtualNet();
     g_id = loadIdentity();
