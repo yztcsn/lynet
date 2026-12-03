@@ -1,5 +1,7 @@
 // lynet-server 是 lynet 的公网协调服务器：负责节点注册、虚拟 IP 分配、
-// 心跳与公网地址交换（供客户端同时打洞）。数据面不经过服务器。
+// 心跳与公网地址交换（供客户端同时打洞）。
+//
+// 服务端不接触数据面：所有报文都在节点之间点对点传输。
 package main
 
 import (
@@ -11,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -28,7 +31,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.0"
+const Version = "1.0.6"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -47,6 +50,9 @@ type Config struct {
 	StatePath   string `json:"state_path"`
 	AdminListen string `json:"admin_listen"`        // Web 管理界面监听地址
 	OpenJoin    *bool  `json:"open_join,omitempty"` // 是否允许仅凭服务器地址自动领取网络密钥（默认 true）
+	// LeaseTTLHours 租约有效期（小时）。节点离线超过该时长后，地址被回收，
+	// 重新上线时重新分配。默认 168（7 天），设为负数表示永不回收。
+	LeaseTTLHours int `json:"lease_ttl_hours,omitempty"`
 }
 
 type nodeState struct {
@@ -66,26 +72,28 @@ type nodeState struct {
 	CreatedAt  int64    `json:"created_at"`
 }
 
-// leaseState 永久租约：节点注销/删除后 IP 仍归该 ID，直到管理员手动释放。
+// leaseState 租约：节点与虚拟 IP 的绑定关系。
+// 不再永久保留——节点删除/注销立即释放，长期离线由 sweepLeases 回收。
 type leaseState struct {
 	IP        string `json:"ip"`
-	Name      string `json:"name,omitempty"`       // 节点名称快照，节点删除后仍可辨认
+	Name      string `json:"name,omitempty"`       // 节点名称快照，便于回收日志辨认
 	CreatedAt int64  `json:"created_at,omitempty"` // 租约创建时间
 }
 
 type state struct {
 	Nodes  map[string]*nodeState  `json:"nodes"`
-	Leases map[string]*leaseState `json:"leases"` // nodeID -> 永久租约
+	Leases map[string]*leaseState `json:"leases"` // nodeID -> 租约
 }
 
 type server struct {
-	cfg   Config
-	mu    sync.Mutex
-	st    *state
-	udp   *net.UDPConn
-	adv   string
-	lg    *log.Logger
-	admin *adminAccount
+	cfg    Config
+	mu     sync.Mutex
+	saveMu sync.Mutex // 串行化落盘，避免多个协程写同一个 .tmp 文件
+	st     *state
+	udp    *net.UDPConn
+	adv    string
+	lg     *log.Logger
+	admin  *adminAccount
 }
 
 func main() {
@@ -102,10 +110,11 @@ func main() {
 
 	lg := log.New(os.Stdout, "", log.LstdFlags)
 	cfg := Config{
-		Listen:      "0.0.0.0:7788",
-		CIDR:        "10.88.0.0/16",
-		StatePath:   "/var/lib/lynet/state.json",
-		AdminListen: "0.0.0.0:19999",
+		Listen:        "0.0.0.0:7788",
+		CIDR:          "10.88.0.0/16",
+		StatePath:     "/var/lib/lynet/state.json",
+		AdminListen:   "127.0.0.1:19999",
+		LeaseTTLHours: 168,
 	}
 	if b, err := os.ReadFile(*cfgPath); err == nil {
 		if err := json.Unmarshal(b, &cfg); err != nil {
@@ -114,11 +123,24 @@ func main() {
 	} else if !os.IsNotExist(err) {
 		lg.Fatalf("读取配置失败: %v", err)
 	}
+	// 0 视为未配置，用默认 7 天；负数表示不回收。
+	if cfg.LeaseTTLHours == 0 {
+		cfg.LeaseTTLHours = 168
+	}
+	// leaseJanitor 会换算成秒，过大时乘法会溢出成负数，等同于意外关闭回收。
+	if cfg.LeaseTTLHours > 0 && int64(cfg.LeaseTTLHours) > math.MaxInt64/3600 {
+		lg.Fatalf("lease_ttl_hours 过大，可能导致溢出")
+	}
 	if cfg.Secret == "" {
 		lg.Fatalf("配置缺少 secret")
 	}
-	if _, err := netip.ParsePrefix(cfg.CIDR); err != nil {
+	pfx, err := netip.ParsePrefix(cfg.CIDR)
+	if err != nil {
 		lg.Fatalf("cidr 非法: %v", err)
+	}
+	// 地址分配把 IPv4 当作 uint32 计算，必须拒绝 IPv6 与掩码过宽/过窄的网段。
+	if !pfx.Addr().Is4() || pfx.Bits() < 8 || pfx.Bits() > 30 {
+		lg.Fatalf("cidr 非法: 必须是 IPv4 且掩码位数在 8-30 之间（当前 %s）", cfg.CIDR)
 	}
 
 	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}}}
@@ -144,6 +166,7 @@ func main() {
 		lg.Fatalf("UDP 监听失败: %v", err)
 	}
 	go s.udpLoop()
+	go s.leaseJanitor()
 
 	if err := s.startAdmin(); err != nil {
 		lg.Printf("警告: %v", err)
@@ -245,16 +268,24 @@ func (s *server) auth(next func(http.ResponseWriter, *http.Request, []byte)) htt
 	}
 }
 
+// validNodeID 校验节点 ID 是否为 8 字节的十六进制串（16 个 hex 字符）。
+func validNodeID(id string) bool {
+	b, err := hex.DecodeString(id)
+	return err == nil && len(b) == 8
+}
+
 func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []byte) {
 	var req model.RegisterReq
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, model.RegisterResp{Error: "请求解析失败"})
 		return
 	}
-	if len(req.ID) != 16 || req.PubKey == "" {
+	if !validNodeID(req.ID) || req.PubKey == "" {
 		writeJSON(w, model.RegisterResp{Error: "节点 ID 或公钥非法"})
 		return
 	}
+	// 已注册节点用该头证明所有权；令牌只在首次注册时下发。
+	claimToken := r.Header.Get("X-Lynet-Token")
 	s.mu.Lock()
 	ns := s.st.Nodes[req.ID]
 	if ns != nil && ns.Banned {
@@ -262,7 +293,27 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 		writeJSON(w, model.RegisterResp{Error: "该节点已被管理员禁用"})
 		return
 	}
-	if ns == nil {
+	token := ""
+	if ns != nil {
+		// 已有节点必须提供正确令牌，否则任何人都能用同一 ID 冒领/接管节点。
+		if claimToken == "" || claimToken != ns.Token {
+			s.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			writeJSON(w, model.RegisterResp{Error: "节点令牌缺失或不匹配，拒绝接管已有节点"})
+			return
+		}
+		// 租约被释放后 ns.IP 会被清空，重连时在这里重新分配。
+		if ns.IP == "" {
+			ip, err := s.allocIPLocked(req.ID, req.Name)
+			if err != nil {
+				s.mu.Unlock()
+				writeJSON(w, model.RegisterResp{Error: err.Error()})
+				return
+			}
+			ns.IP = ip
+		}
+	} else {
 		ip, err := s.allocIPLocked(req.ID, req.Name)
 		if err != nil {
 			s.mu.Unlock()
@@ -276,6 +327,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 			CreatedAt: time.Now().Unix(),
 		}
 		s.st.Nodes[req.ID] = ns
+		token = ns.Token
 		s.lg.Printf("新节点注册 %s (%s) -> %s", req.Name, req.ID, ip)
 	}
 	ns.Name = req.Name
@@ -283,7 +335,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 	ns.PubKey = req.PubKey
 	ns.UDPPort = req.UDPPort
 	ns.LastSeen = time.Now().Unix()
-	ip, token := ns.IP, ns.Token
+	ip := ns.IP
 	s.mu.Unlock()
 	s.save()
 
@@ -312,9 +364,9 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	lease := s.st.Leases[req.ID]
 	// 租约被管理端释放、或网段调整过（例如从 10.88 迁移），在下次心跳重新分配新地址，
 	// 让「释放IP」对在线客户端也能真正生效（约 10 秒后热更新）。
-	if lease == nil || lease.IP == "" || !s.inCIDRLocked(ns.IP) || lease.IP != ns.IP {
+	if lease == nil || lease.IP == "" || !s.inCIDRLocked(ns.IP) || lease.IP != ns.IP || s.ipUsedByOtherOnlineLocked(ns.IP, req.ID) {
 		if newIP, err := s.allocIPLocked(req.ID, ns.Name); err == nil {
-			s.lg.Printf("节点 %s 的地址 %s 租约失效/网段变更，重新分配为 %s", ns.Name, ns.IP, newIP)
+			s.lg.Printf("节点 %s 的地址 %s 租约失效/网段变更/地址冲突，重新分配为 %s", ns.Name, ns.IP, newIP)
 			ns.IP = newIP
 		}
 	}
@@ -355,12 +407,18 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	writeJSON(w, resp)
 }
 
+// handleDeregister 节点主动退出网络：删除节点并释放租约，地址立刻回到池子。
+// 正常关机不走这个接口（客户端不发注销），所以重启不会换 IP。
 func (s *server) handleDeregister(w http.ResponseWriter, r *http.Request, body []byte) {
 	var req model.SyncReq
-	_ = json.Unmarshal(body, &req)
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, map[string]string{"error": "请求解析失败"})
+		return
+	}
 	s.mu.Lock()
 	if ns := s.st.Nodes[req.ID]; ns != nil && ns.Token == req.Token {
 		delete(s.st.Nodes, req.ID)
+		s.releaseLease(req.ID)
 	}
 	s.mu.Unlock()
 	s.save()
@@ -387,28 +445,49 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request, body []byt
 	writeJSON(w, map[string]any{"count": len(out), "nodes": out})
 }
 
+// addrToU32 / u32ToAddr 用于把 IPv4 地址当作序号计算，避免手工拼字节。
+func addrToU32(a netip.Addr) uint32 {
+	b := a.As4()
+	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+}
+
+func u32ToAddr(u uint32) netip.Addr {
+	return netip.AddrFrom4([4]byte{byte(u >> 24), byte(u >> 16), byte(u >> 8), byte(u)})
+}
+
 // allocIPLocked 为新节点分配虚拟 IP。
-// 规则：1) 同一节点 ID 重连时优先复用其永久租约；2) 新节点从可用地址中随机取一个，
-// 而不是从 .2 开始顺序分配；3) 分配结果写入 Leases 永久保留，节点注销/删除后不回收。
+// 规则：
+//  1. 同一节点 ID 重连时沿用现有租约，避免每次重连换地址；
+//  2. 新节点按 /24 成段顺序填充：先把 10.88.0.1~10.88.0.254 用完，再开 10.88.1.x，
+//     地址在管理页和日志里成段聚集，便于人眼排查；网段本身小于 /24 时按网段本身；
+//  3. 段内地址仍然随机取，不暴露节点数量或上线顺序；
+//  4. 租约不再永久，节点删除/长期离线由 sweepLeases 回收。
 func (s *server) allocIPLocked(id string, name string) (string, error) {
 	pfx, err := netip.ParsePrefix(s.cfg.CIDR)
 	if err != nil {
 		return "", err
 	}
-	base := pfx.Masked().Addr()
+	// 防御性校验：addrToU32 只能处理 IPv4，掩码过宽/过窄也会让块计算失真。
+	if !pfx.Addr().Is4() || pfx.Bits() < 8 || pfx.Bits() > 30 {
+		return "", fmt.Errorf("网段 %s 非法：仅支持 IPv4 且掩码位数 8-30", s.cfg.CIDR)
+	}
 
-	// 永久租约：同一 ID 之前分过的 IP 且仍在当前网段内，直接复用
+	// 已有租约：同一 ID 之前分过的 IP 且仍在当前网段内，直接复用。
+	// 但若该地址仍被其他在线节点引用，说明状态已冲突，不能复用，重新分配。
 	if leased := s.st.Leases[id]; leased != nil && leased.IP != "" {
 		if a, err := netip.ParseAddr(leased.IP); err == nil && pfx.Contains(a) {
-			// 名称快照随时间更新，便于租约列表辨认已删除的节点
-			if name != "" && leased.Name != name {
-				leased.Name = name
+			if !s.ipUsedByOtherOnlineLocked(leased.IP, id) {
+				// 名称快照随时间更新，便于回收日志辨认
+				if name != "" && leased.Name != name {
+					leased.Name = name
+				}
+				return leased.IP, nil
 			}
-			return leased.IP, nil
+			s.lg.Printf("节点 %s 的租约地址 %s 仍被其他在线节点占用，改为重新分配", id, leased.IP)
 		}
 	}
 
-	// 汇总已被占用的地址：在线节点 + 全部永久租约
+	// 汇总已被占用的地址：节点 + 全部租约
 	used := map[string]bool{}
 	for _, n := range s.st.Nodes {
 		used[n.IP] = true
@@ -417,40 +496,121 @@ func (s *server) allocIPLocked(id string, name string) (string, error) {
 		used[lease.IP] = true
 	}
 
-	b := base.As4()
-	limit := 1 << (32 - pfx.Bits())
-	// 可用区间 [2, limit-2]，即排除网络地址、base+1 保留位与广播地址。
-	span := limit - 3
-	if span <= 0 {
+	baseU := addrToU32(pfx.Masked().Addr())
+	total := uint32(1) << (32 - pfx.Bits())
+	if total <= 2 {
 		return "", errors.New("地址池太小，无法分配")
 	}
-	// 用 crypto/rand 生成随机偏移，从随机位置起环形扫描到第一个空闲地址，
-	// 保证分配结果分散、不按 .2/.3/.4 顺序增长。
-	offBig, err := rand.Int(rand.Reader, big.NewInt(int64(span)))
-	if err != nil {
-		return "", err
+	// 填充块大小：默认按 /24 成段分配；网段本身比 /24 还小时按网段本身。
+	blockBits := pfx.Bits()
+	if blockBits < 24 {
+		blockBits = 24
 	}
-	start := 2 + int(offBig.Int64())
-	for k := 0; k < span; k++ {
-		i := 2 + (start-2+k)%span
-		ip := netip.AddrFrom4([4]byte{b[0], b[1], byte(i >> 8), byte(i)})
-		if !used[ip.String()] {
-			if s.st.Leases == nil {
-				s.st.Leases = map[string]*leaseState{}
+	blockSize := uint32(1) << (32 - blockBits)
+	lastU := baseU + total - 1 // 整个网段的广播地址
+
+	for off := uint32(0); off < total; off += blockSize {
+		lo := off + 1             // 跳过 10.88.x.0（网络地址）
+		hi := off + blockSize - 1 // 上界排除，即跳过 10.88.x.255（广播地址）
+		free := make([]uint32, 0, hi-lo)
+		for i := lo; i < hi; i++ {
+			u := baseU + i
+			if u == baseU || u == lastU {
+				continue
 			}
-			s.st.Leases[id] = &leaseState{IP: ip.String(), Name: name, CreatedAt: time.Now().Unix()}
-			return ip.String(), nil
+			if !used[u32ToAddr(u).String()] {
+				free = append(free, u)
+			}
 		}
+		if len(free) == 0 {
+			// 该段已满，继续下一个段（10.88.0.x -> 10.88.1.x）
+			continue
+		}
+		offBig, err := rand.Int(rand.Reader, big.NewInt(int64(len(free))))
+		if err != nil {
+			return "", err
+		}
+		ip := u32ToAddr(free[offBig.Int64()])
+		if s.st.Leases == nil {
+			s.st.Leases = map[string]*leaseState{}
+		}
+		s.st.Leases[id] = &leaseState{IP: ip.String(), Name: name, CreatedAt: time.Now().Unix()}
+		return ip.String(), nil
 	}
 	return "", errors.New("地址池已耗尽")
 }
 
-// releaseLease 仅供管理端显式释放永久租约使用（客户端注销不会调用）。
+// ipUsedByOtherOnlineLocked 判断 ip 是否仍被除 exceptID 之外的在线节点引用。
+// 调用方需持有 s.mu。
+func (s *server) ipUsedByOtherOnlineLocked(ip, exceptID string) bool {
+	now := time.Now().Unix()
+	for id, n := range s.st.Nodes {
+		if id != exceptID && n != nil && n.IP == ip && nodeOnline(n, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseLease 释放某个节点的租约，地址回到池子。
+// 所有仍引用该 IP 的节点都被清空 IP，等待下一次心跳/注册重新分配，
+// 避免租约删除后旧地址仍被在线节点占用、又被分给新节点造成双节点同 IP。
 func (s *server) releaseLease(id string) {
+	lease := s.st.Leases[id]
+	if lease != nil {
+		for _, n := range s.st.Nodes {
+			if n != nil && n.IP == lease.IP {
+				n.IP = ""
+			}
+		}
+	}
 	delete(s.st.Leases, id)
 }
 
-// udpLoop 只观测客户端公网地址（供打洞）并回带观测结果，不转发任何节点间数据。
+// sweepLeases 回收不再需要的租约，使租约不再"永久"：
+//   - 节点记录已不存在（被删除/注销）→ 立即释放其租约；
+//   - 节点离线超过 ttl 秒 → 连节点带租约一起清理，地址回到池子。
+//
+// 返回被回收的条数，调用方据此决定是否落盘。
+func (s *server) sweepLeases(now, ttl int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := 0
+	for id, lease := range s.st.Leases {
+		ns := s.st.Nodes[id]
+		if ns == nil {
+			delete(s.st.Leases, id)
+			s.lg.Printf("租约回收：节点 %s (%s) 已不存在，释放 %s", lease.Name, id, lease.IP)
+			removed++
+			continue
+		}
+		if ttl > 0 && ns.LastSeen > 0 && now-ns.LastSeen > ttl {
+			delete(s.st.Leases, id)
+			delete(s.st.Nodes, id)
+			s.lg.Printf("租约回收：节点 %s (%s) 离线超过 %d 小时，释放 %s", ns.Name, id, ttl/3600, ns.IP)
+			removed++
+		}
+	}
+	return removed
+}
+
+// leaseJanitor 周期性回收租约。
+func (s *server) leaseJanitor() {
+	ttl := int64(s.cfg.LeaseTTLHours) * 3600
+	// 启动先扫一次，清掉旧版本遗留的孤儿租约。
+	if s.sweepLeases(time.Now().Unix(), ttl) > 0 {
+		s.save()
+	}
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for range t.C {
+		if s.sweepLeases(time.Now().Unix(), ttl) > 0 {
+			s.save()
+		}
+	}
+}
+
+// udpLoop 观测客户端公网地址，用于节点之间的同时打洞。
 func (s *server) udpLoop() {
 	buf := make([]byte, 65536)
 	for {
@@ -458,18 +618,26 @@ func (s *server) udpLoop() {
 		if err != nil {
 			return
 		}
+		if n < 4 {
+			continue
+		}
 		if n < 12 {
 			continue
 		}
 		switch {
 		case buf[0] == 'L' && buf[1] == 'Y' && buf[2] == 'S' && buf[3] == 1:
 			id := hex.EncodeToString(buf[4:12])
+			if !validNodeID(id) {
+				continue
+			}
 			token := string(buf[12:n])
-			observed := s.observe(addr)
+			// 先校验身份，未注册/令牌错误的报文不做任何观测处理。
 			s.mu.Lock()
 			ns := s.st.Nodes[id]
-			ok := ns != nil && ns.Token == token
+			ok := ns != nil && validNodeID(ns.ID) && ns.Token == token
+			var observed string
 			if ok {
+				observed = s.observe(addr)
 				ns.Observed = observed
 				ns.ObservedAt = time.Now().Unix()
 				ns.LastSeen = time.Now().Unix()
@@ -531,12 +699,17 @@ func (s *server) pubIP() netip.Addr {
 }
 
 func (s *server) save() {
+	// 先在 s.mu 下序列化快照，释放锁后再做文件 IO，避免与持有 s.mu 的路径死锁。
 	s.mu.Lock()
 	b, err := json.MarshalIndent(s.st, "", "  ")
 	s.mu.Unlock()
 	if err != nil {
 		return
 	}
+	// 多个协程（心跳落盘、管理端操作、退出）可能同时 save，必须串行化整个
+	// marshal→写 tmp→rename 过程，否则共用 .tmp 会互相覆盖/读到半截文件。
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	_ = os.MkdirAll(filepath.Dir(s.cfg.StatePath), 0o755)
 	tmp := s.cfg.StatePath + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err == nil {
@@ -581,8 +754,12 @@ func (s *server) load() {
 	}
 	s.st = &st
 	// 老版本状态文件可能没有 created_at：用已有的首次心跳记录补齐显示。
-	// 同时把当前在册节点的 IP 作为永久租约继承，升级后这些 IP 不会被随机分配给新节点。
+	// 同时把当前在册节点的 IP 继承为租约，升级后这些 IP 不会被分给新节点。
 	for id, n := range st.Nodes {
+		if n == nil {
+			delete(st.Nodes, id)
+			continue
+		}
 		if n.CreatedAt == 0 && n.LastSeen > 0 {
 			n.CreatedAt = n.LastSeen
 		}
