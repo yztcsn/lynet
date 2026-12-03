@@ -1,0 +1,56 @@
+package main
+
+import (
+	"testing"
+	"time"
+
+	"lynet/internal/model"
+)
+
+// TestPunchHintsLockedBidirectional 验证服务端为"互相想连"的两个节点
+// 计算出的 hint 指向彼此，并带上最新观测地址。
+func TestPunchHintsLockedBidirectional(t *testing.T) {
+	now := time.Now().Unix()
+	s := &server{
+		st: &state{Nodes: map[string]*nodeState{}},
+		wantPunch: map[string]map[string]int64{},
+	}
+	const a, b, c = "nodeA", "nodeB", "nodeC"
+	s.st.Nodes[a] = &nodeState{ID: a, LastSeen: now, Observed: "1.1.1.1:1000", ObservedAt: now}
+	s.st.Nodes[b] = &nodeState{ID: b, LastSeen: now, Observed: "2.2.2.2:2000", ObservedAt: now}
+	s.st.Nodes[c] = &nodeState{ID: c, LastSeen: now, Observed: "3.3.3.3:3000", ObservedAt: now}
+
+	// A 想连 B（单向）：A 和 B 都应收到指向对方的 hint。
+	s.wantPunch[a] = map[string]int64{b: now}
+	hintsA := s.punchHintsLocked(a, 12345)
+	hintsB := s.punchHintsLocked(b, 12345)
+	assertHint(t, hintsA, b, "2.2.2.2:2000", 12345)
+	assertHint(t, hintsB, a, "1.1.1.1:1000", 12345)
+	if len(s.punchHintsLocked(c, 12345)) != 0 {
+		t.Fatal("unrelated node C must receive no hint")
+	}
+
+	// 过期观测地址不应作为 hint 端点。
+	s.st.Nodes[b].ObservedAt = now - 200
+	if len(s.punchHintsLocked(a, 12345)) != 0 {
+		t.Fatal("stale observed endpoint must be skipped")
+	}
+}
+
+func assertHint(t *testing.T, hints []model.PunchHint, target, endpoint string, at int64) {
+	t.Helper()
+	for _, h := range hints {
+		if h.TargetID == target {
+			if h.At != at {
+				t.Fatalf("hint %s at=%d, want %d", target, h.At, at)
+			}
+			for _, e := range h.Endpoints {
+				if e == endpoint {
+					return
+				}
+			}
+			t.Fatalf("hint %s endpoints=%v, want %s", target, h.Endpoints, endpoint)
+		}
+	}
+	t.Fatalf("no hint for target %s (hints=%v)", target, hints)
+}
