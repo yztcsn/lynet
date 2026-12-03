@@ -32,7 +32,7 @@ C++ 版是绿色版，无需编译环境。两种安装方式：
 
 **方式一：一键安装（推荐）**
 右键 `install.bat` → 以管理员身份运行（**不要直接双击 ps1**，系统执行策略会拦截）。脚本会自动：向服务器 `GET /api/join` 领取网络密钥（服务端 `open_join` 默认开启，只需服务器地址）、写入 `C:\ProgramData\lynet\lynet.json`（节点名取计算机名）、注册 `lynet-cpp` SYSTEM 计划任务（开机自启、崩溃自动重启），然后**等虚拟网卡真正出现**再做三件关键事：把网卡从默认的「公用网络」改为「专用网络」、放行该网卡入站与 ICMP ping、补上虚拟网段路由——全新虚拟机上缺这几步会表现为"装完显示 IP 但 ping 不通对端"。最后校验网卡实际地址并打印。
-也可用命令行指定：`powershell -ExecutionPolicy Bypass -File install.ps1 -Server 47.108.48.69:7788`；服务端关闭了免密钥加入时追加 `-Secret <密钥>`。
+也可用命令行指定：`powershell -ExecutionPolicy Bypass -File install.ps1 -Server YOUR_SERVER_IP:7788`；服务端关闭了免密钥加入时追加 `-Secret <密钥>`。
 安装结束会自动做连通性自检（挑一个在线节点 ping），并打印 `网卡就绪` 状态。`lynet-cpp.exe status` 新增 `tun_ready` 字段：为"否"表示虚拟网卡地址读回校验失败（多见于 Wintun 驱动首次安装未生效，需重启或管理员手动跑一次），此时虚拟网络不可用——即使 status 里能看到虚拟 IP。
 
 
