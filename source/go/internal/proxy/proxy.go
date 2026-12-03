@@ -123,7 +123,24 @@ func handleSocks(n *node.Node, c net.Conn, lg *log.Logger) {
 		return
 	}
 	nm := int(buf[1])
+	if nm == 0 || nm > len(buf) {
+		c.Close()
+		return
+	}
 	if _, err := io.ReadFull(c, buf[:nm]); err != nil {
+		c.Close()
+		return
+	}
+	// 客户端必须提供 NO AUTH(0) 方法；否则回复 0xFF 表示没有可接受的方法。
+	noAuth := false
+	for _, m := range buf[:nm] {
+		if m == 0 {
+			noAuth = true
+			break
+		}
+	}
+	if !noAuth {
+		_, _ = c.Write([]byte{5, 255})
 		c.Close()
 		return
 	}
@@ -162,14 +179,28 @@ func handleSocks(n *node.Node, c net.Conn, lg *log.Logger) {
 		host := string(buf[:l])
 		addrs, err := net.LookupIP(host)
 		if err != nil || len(addrs) == 0 {
-			c.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0})
+			_, _ = c.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0})
 			c.Close()
 			return
 		}
-		if v4 := addrs[0].To4(); v4 != nil {
-			ip, _ = netip.AddrFromSlice(v4)
-		} else {
-			ip, _ = netip.AddrFromSlice(addrs[0])
+		// 遍历全部解析结果：优先取 IPv4，全是 IPv6 时退回首个可用地址。
+		for _, a := range addrs {
+			v4 := a.To4()
+			if v4 != nil {
+				if got, ok := netip.AddrFromSlice(v4); ok {
+					ip = got
+					break
+				}
+			} else if !ip.IsValid() {
+				if got, ok := netip.AddrFromSlice(a); ok {
+					ip = got
+				}
+			}
+		}
+		if !ip.IsValid() {
+			_, _ = c.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0})
+			c.Close()
+			return
 		}
 	default:
 		c.Write([]byte{5, 8, 0, 1, 0, 0, 0, 0, 0, 0})
