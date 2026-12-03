@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true"
+    android:background="#F5F6F8">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp"
+        android:gravity="center_horizontal">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="lynet 虚拟局域网"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:textColor="#1F2937"
+            android:layout_marginTop="16dp"
+            android:layout_marginBottom="4dp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="手机 / 平板客户端 · 纯 P2P 直连"
+            android:textSize="13sp"
+            android:textColor="#6B7280"
+            android:layout_marginBottom="20dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:background="@drawable/card_bg">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="服务器地址"
+                android:textSize="14sp"
+                android:textColor="#374151" />
+            <EditText
+                android:id="@+id/edServer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="例如 47.108.48.69:7788"
+                android:inputType="textUri"
+                android:singleLine="true"
+                android:textSize="15sp"
+                android:padding="10dp"
+                android:background="@drawable/edit_bg"
+                android:layout_marginTop="4dp"
+                android:layout_marginBottom="14dp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="节点名称（可选）"
+                android:textSize="14sp"
+                android:textColor="#374151" />
+            <EditText
+                android:id="@+id/edName"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="留空自动使用设备型号"
+                android:singleLine="true"
+                android:textSize="15sp"
+                android:padding="10dp"
+                android:background="@drawable/edit_bg"
+                android:layout_marginTop="4dp"
+                android:layout_marginBottom="14dp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="网络密钥（可选，留空自动领取）"
+                android:textSize="14sp"
+                android:textColor="#374151" />
+            <EditText
+                android:id="@+id/edSecret"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="服务器关闭自动加入时才需要填写"
+                android:singleLine="true"
+                android:textSize="15sp"
+                android:padding="10dp"
+                android:background="@drawable/edit_bg"
+                android:layout_marginTop="4dp" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/btnConnect"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="连接网络"
+            android:textSize="16sp"
+            android:layout_marginTop="18dp"
+            android:backgroundTint="#2563EB"
+            android:padding="12dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:background="@drawable/card_bg"
+            android:layout_marginTop="18dp">
+
+            <TextView
+                android:id="@+id/tvStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="状态: 未连接"
+                android:textSize="15sp"
+                android:textColor="#111827" />
+            <TextView
+                android:id="@+id/tvIp"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="虚拟 IP: -"
+                android:textSize="13sp"
+                android:textColor="#4B5563"
+                android:layout_marginTop="6dp" />
+            <TextView
+                android:id="@+id/tvPeers"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="节点列表:\n  (暂无其他节点)"
+                android:textSize="13sp"
+                android:textColor="#4B5563"
+                android:lineSpacingExtra="4dp"
+                android:layout_marginTop="12dp" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="首次连接会弹出 VPN 授权请求，请允许。\n仅 10.88.0.0/16 网段流量走隧道，不影响正常上网。"
+            android:textSize="12sp"
+            android:textColor="#9CA3AF"
+            android:gravity="center"
+            android:layout_marginTop="18dp"
+            android:layout_marginBottom="20dp" />
+    </LinearLayout>
+</ScrollView>
