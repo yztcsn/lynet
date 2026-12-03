@@ -50,5 +50,8 @@ type SyncResp struct {
 	ServerUDP string     `json:"server_udp"`
 	Peers     []PeerInfo `json:"peers"`
 	Now       int64      `json:"now"`
-	Error     string     `json:"error"`
+	// RendezvousAt 是服务端建议的下一个全局会合打洞时刻（Unix 秒）。
+	// 所有节点对齐到同一批时隙同时发包，提高 NAT 同时打洞的命中率。
+	RendezvousAt int64 `json:"rendezvous_at"`
+	Error        string `json:"error"`
 }
