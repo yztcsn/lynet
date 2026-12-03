@@ -100,6 +100,7 @@ func TestScanPeerDisabledByConfig(t *testing.T) {
 func TestScanPeerCooldown(t *testing.T) {
 	n := newScanNode(t)
 	p := newScanPeer(t, n, [8]byte{2})
+	p.lastRecv.Store(time.Now().UnixNano())
 	cands := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:7789")} // TEST-NET，不会是私网
 	start := time.Now()
 	n.mu.Lock()
@@ -111,6 +112,31 @@ func TestScanPeerCooldown(t *testing.T) {
 	n.scanPeer(p, cands, p.sess, start.Add(scanRunFor+time.Second))
 	if got := n.txPkts.Load(); got != 0 {
 		t.Fatalf("冷却期内不应发包，实际发出 %d 包", got)
+	}
+}
+
+// 公网候选 + 对端有过收发时才真正扫描：一轮应发出 scanBatch 个包。
+func TestScanPeerSendsToPublicCandidate(t *testing.T) {
+	n := newScanNode(t)
+	p := newScanPeer(t, n, [8]byte{2})
+	p.lastRecv.Store(time.Now().UnixNano())
+	cands := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:7789")}
+	n.scanPeer(p, cands, p.sess, time.Now())
+	// 沙箱/无外网环境下 sendto 会失败（计到 sendDrop），这里只验证"确实
+	// 尝试发出了 scanBatch 个包"——逻辑正确性不依赖网络是否可达。
+	if got := n.txPkts.Load() + n.sendDrop.Load(); got != scanBatch {
+		t.Fatalf("一轮应发出 %d 包，实际 %d", scanBatch, got)
+	}
+}
+
+// 从未收到过对端任何包时不扫描，避免开局突发。
+func TestScanPeerRequiresPeerTraffic(t *testing.T) {
+	n := newScanNode(t)
+	p := newScanPeer(t, n, [8]byte{2})
+	cands := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:7789")}
+	n.scanPeer(p, cands, p.sess, time.Now())
+	if got := n.txPkts.Load(); got != 0 {
+		t.Fatalf("对端尚无任何包时不应扫描，实际发出 %d 包", got)
 	}
 }
 
