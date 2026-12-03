@@ -308,18 +308,24 @@ const KeepFastToken = "fast=1"
 const KeepRawToken = "raw=1"
 
 // EncodeKeep 生成保活载荷：若干 "ip:port" 字符串。
+// 端点个数只有一个字节，最多保留 255 个；过长或空端点直接丢弃，
+// 保证首字节计数与实际写入的条目数一致，DecodeKeep 不会读到尾部垃圾。
 func EncodeKeep(endpoints []string) []byte {
-	buf := make([]byte, 0, 16+len(endpoints)*32)
-	buf = append(buf, byte(len(endpoints)))
+	valid := make([]string, 0, len(endpoints))
 	for _, e := range endpoints {
-		if len(e) > 255 {
+		if e == "" || len(e) > 255 {
 			continue
 		}
+		valid = append(valid, e)
+		if len(valid) == 255 {
+			break
+		}
+	}
+	buf := make([]byte, 0, 1+len(valid)*32)
+	buf = append(buf, byte(len(valid)))
+	for _, e := range valid {
 		buf = append(buf, byte(len(e)))
 		buf = append(buf, e...)
-	}
-	if len(endpoints) > 0 && buf[0] == 0 {
-		return []byte{0}
 	}
 	return buf
 }
