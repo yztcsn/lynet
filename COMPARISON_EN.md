@@ -28,7 +28,7 @@
 - **No detour**: the server only handles registration, heartbeat and punch signaling; your traffic never enters it. Tailscale can fall back to a DERP relay and EasyTier can route through shared nodes — every extra hop adds latency and bandwidth cost. lynet's path is a direct UDP tunnel between two machines.
 - **Small header**: in `raw_mode` each packet is just **24 bytes** of header plus cleartext payload, while encrypted designs pay per-packet crypto cost that caps throughput and raises CPU usage.
 - **Stable in practice**: measured 100MB/s sustained downloads cost about **0.32 CPU-seconds / 100MB**, with zero UDP/TUN drops; the slowdown bug where probe packets hijacked the active path (causing ACKs to take a black hole and TCP window collapse) is fixed — no more "drop to tens of KB/s then slowly recover".
-- **Tunable**: 16MB UDP buffers, a lock-free hot path and thread affinity make it easier to saturate 10G/2.5G LAN links.
+- **Tunable**: 16MB UDP buffers and a lock-free hot path make it easier to saturate 10G/2.5G LAN links.
 
 ### Deployment: one command on the server, fill in an IP and double-click on the client
 
