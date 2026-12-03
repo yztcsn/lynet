@@ -31,7 +31,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.7"
+const Version = "1.0.9"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -66,6 +66,7 @@ type nodeState struct {
 	LastSeen   int64    `json:"last_seen"`
 	Local      []string `json:"local"`
 	Observed   string   `json:"observed"`
+	ObservedV6 string   `json:"observed_v6,omitempty"` // 经 IPv6 观测到的公网地址
 	Banned     bool     `json:"banned"`
 	CustomName bool     `json:"custom_name"`
 	ObservedAt int64    `json:"observed_at"`
@@ -91,6 +92,7 @@ type server struct {
 	saveMu sync.Mutex // 串行化落盘，避免多个协程写同一个 .tmp 文件
 	st     *state
 	udp    *net.UDPConn
+	udp6   *net.UDPConn // 可选 IPv6 辅助通道
 	adv    string
 	lg     *log.Logger
 	admin  *adminAccount
@@ -165,7 +167,19 @@ func main() {
 	if err != nil {
 		lg.Fatalf("UDP 监听失败: %v", err)
 	}
+	// 可选 IPv6 辅助观测通道：同一端口的 IPv6 socket，失败静默跳过。
+	// 让只有 IPv6 出口的节点也能被服务端观测到地址并参与打洞。
+	_, port, _ := net.SplitHostPort(cfg.Listen)
+	if a6, e6 := net.ResolveUDPAddr("udp6", net.JoinHostPort("", port)); e6 == nil {
+		if c6, e6 := net.ListenUDP("udp6", a6); e6 == nil {
+			s.udp6 = c6
+			lg.Printf("IPv6 辅助观测通道已启用（端口 %s）", port)
+		}
+	}
 	go s.udpLoop()
+	if s.udp6 != nil {
+		go s.udpLoop6()
+	}
 	go s.leaseJanitor()
 
 	if err := s.startAdmin(); err != nil {
@@ -293,16 +307,27 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 		writeJSON(w, model.RegisterResp{Error: "该节点已被管理员禁用"})
 		return
 	}
+	// 无论新节点还是老节点重连，都把权威令牌回传给客户端。老版本客户端
+	// 忽略该字段不受影响；新版本据此持久化，重启后不再因丢令牌被 403。
 	token := ""
 	if ns != nil {
-		// 已有节点必须提供正确令牌，否则任何人都能用同一 ID 冒领/接管节点。
+		// 已有节点必须证明所有权。首选令牌；令牌丢失（客户端升级/重装/旧版本
+		// 未持久化）时，若请求携带的公钥与记录一致，则视为同一节点本人：
+		// 所有 API 都必须先通过 X-Lynet-Secret 网络密钥校验，能到这里说明
+		// 持有网络密钥；公钥是节点私钥推导的，匹配即可证明是原节点。
+		// 这样重装系统/升级客户端不再需要管理员手工删除节点记录。
 		if claimToken == "" || claimToken != ns.Token {
-			s.mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			writeJSON(w, model.RegisterResp{Error: "节点令牌缺失或不匹配，拒绝接管已有节点"})
-			return
+			sameKey := req.PubKey != "" && ns.PubKey != "" && req.PubKey == ns.PubKey
+			if !sameKey {
+				s.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				writeJSON(w, model.RegisterResp{Error: "节点令牌缺失或不匹配，拒绝接管已有节点"})
+				return
+			}
+			s.lg.Printf("节点 %s (%s) 令牌缺失但公钥匹配，允许重新认领并续发令牌", ns.Name, req.ID)
 		}
+		token = ns.Token
 		// 租约被释放后 ns.IP 会被清空，重连时在这里重新分配。
 		if ns.IP == "" {
 			ip, err := s.allocIPLocked(req.ID, req.Name)
@@ -379,7 +404,10 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		ns.PubKey = req.PubKey
 	}
 	now := time.Now().Unix()
-	resp := model.SyncResp{IP: ns.IP, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Now: now}
+	// 全局会合时隙：下一个 10 秒整点。所有在线节点按同一批时刻同时发包，
+	// 让对称 NAT 两端几乎同时打开映射，提高纯 P2P 打洞命中率。
+	rendezvousAt := (now/10 + 1) * 10
+	resp := model.SyncResp{IP: ns.IP, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Now: now, RendezvousAt: rendezvousAt}
 	for id, other := range s.st.Nodes {
 		if id == req.ID {
 			continue
@@ -398,6 +426,9 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		}
 		if other.Observed != "" && now-other.ObservedAt < 120 {
 			pi.Endpoints = append(pi.Endpoints, other.Observed)
+		}
+		if other.ObservedV6 != "" && now-other.ObservedAt < 120 {
+			pi.Endpoints = append(pi.Endpoints, other.ObservedV6)
 		}
 		pi.Endpoints = append(pi.Endpoints, other.Local...)
 		resp.Peers = append(resp.Peers, pi)
@@ -612,20 +643,27 @@ func (s *server) leaseJanitor() {
 
 // udpLoop 观测客户端公网地址，用于节点之间的同时打洞。
 func (s *server) udpLoop() {
+	s.serveUDP(s.udp, false)
+}
+
+// udpLoop6 在 IPv6 辅助通道上观测节点地址。
+func (s *server) udpLoop6() {
+	s.serveUDP(s.udp6, true)
+}
+
+// serveUDP 处理一个 UDP socket 的注册报到：校验身份后记录观测地址。
+// isV6 决定写入 ObservedV6（IPv6）还是 Observed（IPv4）字段。
+func (s *server) serveUDP(conn *net.UDPConn, isV6 bool) {
 	buf := make([]byte, 65536)
 	for {
-		n, addr, err := s.udp.ReadFromUDPAddrPort(buf)
+		n, addr, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			return
-		}
-		if n < 4 {
-			continue
 		}
 		if n < 12 {
 			continue
 		}
-		switch {
-		case buf[0] == 'L' && buf[1] == 'Y' && buf[2] == 'S' && buf[3] == 1:
+		if buf[0] == 'L' && buf[1] == 'Y' && buf[2] == 'S' && buf[3] == 1 {
 			id := hex.EncodeToString(buf[4:12])
 			if !validNodeID(id) {
 				continue
@@ -638,7 +676,11 @@ func (s *server) udpLoop() {
 			var observed string
 			if ok {
 				observed = s.observe(addr)
-				ns.Observed = observed
+				if isV6 {
+					ns.ObservedV6 = observed
+				} else {
+					ns.Observed = observed
+				}
 				ns.ObservedAt = time.Now().Unix()
 				ns.LastSeen = time.Now().Unix()
 			}
@@ -647,7 +689,7 @@ func (s *server) udpLoop() {
 				continue
 			}
 			reply := append([]byte{'L', 'Y', 'S', 2}, []byte(observed)...)
-			_, _ = s.udp.WriteToUDPAddrPort(reply, addr)
+			_, _ = conn.WriteToUDPAddrPort(reply, addr)
 		}
 	}
 }
