@@ -112,6 +112,12 @@ func (s *server) signSession(user string) string {
 }
 
 func (s *server) checkSession(tok string) bool {
+	s.mu.Lock()
+	a := s.admin
+	s.mu.Unlock()
+	if a == nil {
+		return false
+	}
 	parts := strings.Split(tok, "|")
 	if len(parts) != 3 {
 		return false
@@ -120,13 +126,10 @@ func (s *server) checkSession(tok string) bool {
 	if _, err := fmt.Sscanf(parts[1], "%d", &exp); err != nil || time.Now().Unix() > exp {
 		return false
 	}
-	s.mu.Lock()
-	key, _ := hex.DecodeString(s.admin.Key)
-	user := s.admin.User
-	s.mu.Unlock()
-	if parts[0] != user {
+	if parts[0] != a.User {
 		return false
 	}
+	key, _ := hex.DecodeString(a.Key)
 	m := hmac.New(sha256.New, key)
 	m.Write([]byte(parts[0] + "|" + parts[1]))
 	want := hex.EncodeToString(m.Sum(nil))
@@ -357,7 +360,7 @@ func (s *server) adminLeases() map[string]any {
 	return map[string]any{"ok": true, "cidr": s.cfg.CIDR, "leases": list}
 }
 
-// adminReleaseLeases 批量释放永久租约；对已删除节点的孤儿租约同样有效。
+// adminReleaseLeases 批量释放租约，地址回到池子。
 func (s *server) adminReleaseLeases(ids []string) (int, error) {
 	if len(ids) == 0 {
 		return 0, fmt.Errorf("未选择任何租约")
@@ -369,7 +372,7 @@ func (s *server) adminReleaseLeases(ids []string) (int, error) {
 		if lease == nil {
 			continue
 		}
-		delete(s.st.Leases, id)
+		s.releaseLease(id)
 		released++
 		s.lg.Printf("管理端：批量释放租约 %s (%s) -> %s", lease.Name, id, lease.IP)
 	}
@@ -417,8 +420,14 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		if err != nil || !pfx.Contains(ip) {
 			return fmt.Errorf("IP 不在网段 %s 内", s.cfg.CIDR)
 		}
+		// 与 allocIPLocked 保持一致：只排除网段地址与广播地址。
+		// .1 是可用地址，不能当作保留地址拒绝。
 		base := pfx.Masked().Addr()
-		if ip == base || ip == base.Next() {
+		if !base.Is4() {
+			return fmt.Errorf("IP 不在网段 %s 内", s.cfg.CIDR)
+		}
+		last := u32ToAddr(addrToU32(base) + (uint32(1) << (32 - pfx.Bits())) - 1)
+		if ip == base || ip == last {
 			return fmt.Errorf("该 IP 为保留地址")
 		}
 		for oid, on := range s.st.Nodes {
@@ -426,10 +435,10 @@ func (s *server) applyActionLocked(action, id, value string) error {
 				return fmt.Errorf("IP 已被 %s 占用", on.Name)
 			}
 		}
-		// 永久租约也可能占用该 IP（节点离线/已删除但租约仍在）
+		// 其它节点的租约也可能占用该 IP（节点离线但租约未回收）
 		for oid, leased := range s.st.Leases {
 			if oid != id && leased != nil && leased.IP == ip.String() {
-				return fmt.Errorf("IP 已被节点 %s 的永久租约占用", oid)
+				return fmt.Errorf("IP 已被节点 %s 的租约占用", oid)
 			}
 		}
 		old := ns.IP
@@ -449,23 +458,23 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		if ns == nil {
 			return fmt.Errorf("节点不存在")
 		}
-		// 永久租约：删除节点不释放 IP，同 ID 客户端重连仍取回原地址。
-		// 需要彻底回收时请先用「释放IP」操作。
+		// 租约不再永久：删除节点的同时释放 IP，地址立刻回到池子。
 		delete(s.st.Nodes, id)
-		s.lg.Printf("管理端：删除节点 %s (%s)，IP %s 的租约保留", ns.Name, id, ns.IP)
+		s.releaseLease(id)
+		s.lg.Printf("管理端：删除节点 %s (%s)，已释放 IP %s", ns.Name, id, ns.IP)
 	case "releaseip":
-		// 显式释放永久租约；节点若在线，下一次心跳会随机获得新地址。
+		// 显式释放租约；节点若在线，下一次心跳会重新分配地址。
 		// 节点可能已被删除（孤儿租约），ns 为 nil 时不能取 ns.Name。
 		lease := s.st.Leases[id]
 		if lease == nil {
-			return fmt.Errorf("该节点没有永久租约")
+			return fmt.Errorf("该节点没有租约")
 		}
 		name := lease.Name
 		if name == "" && ns != nil {
 			name = ns.Name
 		}
 		s.releaseLease(id)
-		s.lg.Printf("管理端：释放节点 %s (%s) 的永久租约 %s", name, id, lease.IP)
+		s.lg.Printf("管理端：释放节点 %s (%s) 的 IP %s", name, id, lease.IP)
 	case "ban":
 		if ns == nil {
 			return fmt.Errorf("节点不存在")
@@ -486,14 +495,14 @@ func (s *server) startAdmin() error {
 	s.loadAdmin()
 	addr := s.cfg.AdminListen
 	if addr == "" {
-		addr = fmt.Sprintf("0.0.0.0:%d", 19999)
+		addr = fmt.Sprintf("127.0.0.1:%d", 19999)
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("Web 管理端口监听失败 %s: %w", addr, err)
 	}
 	srv := &http.Server{Handler: s.adminMux(), ReadHeaderTimeout: 10 * time.Second}
-	s.lg.Printf("Web 管理端已启动: http://%s", addr)
+	s.lg.Printf("Web 管理端已启动: http://%s（默认仅本机可访问，首次使用请在浏览器打开该地址初始化管理员账户；如需对外开放请显式配置 admin_listen）", addr)
 	go func() {
 		if err := srv.Serve(ln); err != nil {
 			s.lg.Printf("Web 管理端退出: %v", err)
@@ -510,34 +519,35 @@ const adminHTML = `<!DOCTYPE html>
 *{box-sizing:border-box}
 body{margin:0;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:#0f1420;color:#e6ebf5}
 a{color:#6ea8fe}
-.wrap{max-width:1280px;margin:40px auto;padding:0 20px}
-.card{background:#161d2d;border:1px solid #232d42;border-radius:12px;padding:28px}
-h1{font-size:20px;margin:0 0 6px}
-.sub{color:#8b98ad;font-size:13px;margin-bottom:22px}
-label{display:block;font-size:13px;color:#9aa8bd;margin:14px 0 6px}
-input{width:100%;padding:10px 12px;border-radius:8px;border:1px solid #2a3550;background:#0f1522;color:#e6ebf5;font-size:14px;outline:none}
+.wrap{max-width:1360px;margin:16px auto;padding:0 12px}
+.card{background:#161d2d;border:1px solid #232d42;border-radius:10px;padding:16px}
+h1{font-size:18px;margin:0 0 4px}
+.sub{color:#8b98ad;font-size:12px;margin-bottom:10px}
+label{display:block;font-size:12px;color:#9aa8bd;margin:8px 0 4px}
+input{width:100%;padding:7px 10px;border-radius:6px;border:1px solid #2a3550;background:#0f1522;color:#e6ebf5;font-size:13px;outline:none}
 input:focus{border-color:#3d6ff0}
-button{cursor:pointer;border:0;border-radius:8px;padding:10px 16px;font-size:14px;background:#3d6ff0;color:#fff}
+button{cursor:pointer;border:0;border-radius:6px;padding:7px 12px;font-size:13px;background:#3d6ff0;color:#fff}
 button:hover{background:#2f5cd8}
 button.ghost{background:#222c42;color:#c8d4e6}
 button.danger{background:#a63b3b}
-button.small{padding:6px 10px;font-size:12px}
-.msg{margin-top:14px;font-size:13px;color:#ff8a8a;min-height:18px}
-table{width:100%;min-width:1120px;border-collapse:collapse;font-size:13px}
+button.small{padding:3px 6px;font-size:11px;line-height:1.3;white-space:nowrap}
+.msg{margin-top:8px;font-size:12px;color:#ff8a8a;min-height:16px}
+table{width:100%;min-width:1120px;border-collapse:collapse;font-size:12px}
 .table-wrap{overflow-x:auto}
-th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #222c42;vertical-align:middle}
-th{color:#8b98ad;font-weight:500;font-size:12px}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+th,td{text-align:left;padding:5px 6px;border-bottom:1px solid #222c42;vertical-align:middle;white-space:nowrap}
+th{color:#8b98ad;font-weight:500;font-size:11px}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
 .on{background:#31c48d}.off{background:#5b6478}
-.tag{font-size:11px;padding:2px 6px;border-radius:4px;background:#25314a;color:#9fb0c9}
-.bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}
-.row{display:flex;gap:8px;flex-wrap:wrap}
-.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#9fb0c9}
+.tag{font-size:10px;padding:1px 5px;border-radius:4px;background:#25314a;color:#9fb0c9}
+.bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.row{display:flex;gap:6px;flex-wrap:nowrap}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#9fb0c9}
 .hide{display:none}
 input[type=checkbox]{width:auto;cursor:pointer}
-.section-title{font-size:14px;color:#c8d4e6;margin:26px 0 10px;font-weight:500}
+.section-title{font-size:13px;color:#c8d4e6;margin:14px 0 8px;font-weight:500}
 .count{color:#6ea8fe}
-.bar-actions{display:flex;gap:8px;align-items:center}
+.bar-actions{display:flex;gap:8px;align-items:center;flex-wrap:nowrap}
+.actions{display:flex;gap:4px;align-items:center;flex-wrap:nowrap;white-space:nowrap}
 </style></head>
 <body>
 <div class="wrap">
@@ -571,18 +581,18 @@ input[type=checkbox]{width:auto;cursor:pointer}
         <button class="ghost" onclick="doLogout()">退出</button>
       </div>
     </div>
-    <div class="card table-wrap" style="padding:8px 16px">
-      <div class="bar-actions" style="margin:8px 0">
+    <div class="card table-wrap" style="padding:6px 10px">
+      <div class="bar-actions" style="margin:4px 0">
         <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allNode" onchange="toggleAll(this.checked)"> 全选</label>
         <button class="danger small" onclick="releaseSelected()">批量释放选中 IP</button>
-        <span class="sub" style="margin:0">勾选后批量释放永久租约；节点删除后的孤儿租约同样在此列示并可选中释放。</span>
+        <span class="sub" style="margin:0">勾选后批量释放 IP；释放后地址回到池子，客户端下次心跳重新分配。</span>
       </div>
       <table>
-        <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:250px">操作</th></tr></thead>
+        <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:210px">操作</th></tr></thead>
         <tbody id="tb"></tbody>
       </table>
     </div>
-    <div class="sub" style="margin-top:14px">提示：IP 分配为随机且永久绑定节点（租约）。删除节点后该客户端重连仍取回原 IP；如需换 IP 请先「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
+    <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
   </div>
 </div>
 <script>
@@ -652,7 +662,7 @@ function load(){
         '<td class="mono">'+esc(n.observed||'-')+'</td>'+
         '<td>'+esc(n.createdAt||'-')+'</td>'+
         '<td>'+esc(n.lastSeen||'-')+(n.lastSeen?' <span class="sub">('+ageText+')</span>':'')+'</td>'+
-        '<td></td>';
+        '<td class="actions"></td>';
       var td=tr.lastElementChild;
       if(n.hasNode){
         td.appendChild(btn('重命名',function(){
@@ -666,7 +676,7 @@ function load(){
         td.appendChild(btn(n.banned?'启用':'禁用',function(){act('ban',n.id,n.banned?'0':'1')}));
       }
       td.appendChild(btn('释放IP',function(){
-        if(!confirm('确认释放 '+(n.hasNode?'节点 ':'租约 ')+n.name+' 的永久租约 '+n.ip+'？释放后 IP 回到随机地址池。'))return;
+        if(!confirm('确认释放 '+(n.hasNode?'节点 ':'租约 ')+n.name+' 的 IP '+n.ip+'？释放后地址回到池子。'))return;
         api('/api/admin/action',{action:'releaseips',ids:[n.id]}).then(function(r){
           if(r.error){alert(r.error);return}
           load()
@@ -674,7 +684,7 @@ function load(){
       },'danger'));
       if(n.hasNode){
         td.appendChild(btn('删除',function(){
-          if(!confirm('确认删除节点 '+n.name+'？（租约保留，可在表中释放）'))return;
+          if(!confirm('确认删除节点 '+n.name+'？删除后立即释放 IP '+n.ip+'。'))return;
           act('delete',n.id)
         },'danger'));
       }
@@ -694,7 +704,7 @@ function releaseSelected(){
 }
 function btn(text,fn,cls){
   var b=document.createElement('button');
-  b.className='small '+(cls||'ghost');b.textContent=text;b.style.marginRight='6px';
+  b.className='small '+(cls||'ghost');b.textContent=text;
   b.onclick=fn;return b
 }
 function act(action,id,value){
