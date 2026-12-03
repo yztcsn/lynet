@@ -1,0 +1,21 @@
+{
+  "nodes": {
+    "node-A": {
+      "id": "node-A",
+      "name": "Alpha",
+      "platform": "",
+      "pubkey": "",
+      "ip": "",
+      "token": "",
+      "udp_port": 0,
+      "last_seen": 1796318718,
+      "local": null,
+      "observed": "",
+      "banned": false,
+      "custom_name": false,
+      "observed_at": 0,
+      "created_at": 0
+    }
+  },
+  "leases": {}
+}
