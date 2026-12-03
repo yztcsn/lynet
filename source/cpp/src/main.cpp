@@ -58,6 +58,9 @@ struct Config {
     vector<string> forwards;
     vector<int> blockedPorts;
     vector<string> lanNetworks;
+    // 激进打洞：对长期打不通的公网候选做端口预测 + 随机端口扫描，
+    // 并用 peer-reflexive 回包确认新路径。默认开启。
+    bool aggressivePunch = true;
     string control = "127.0.0.1:11079";
     bool noTray = true;
 };
@@ -102,6 +105,7 @@ static Config loadConfig() {
         if (j.integer("listen")) c.listen = j.integer("listen");
         c.rawMode = j.has("raw_mode") ? j.boolean("raw_mode", true) : true;
         c.fastMode = j.has("fast_mode") ? j.boolean("fast_mode", true) : true;
+        c.aggressivePunch = j.has("aggressive_punch") ? j.boolean("aggressive_punch", true) : true;
         if (!j.str("mode").empty()) c.mode = j.str("mode");
         if (!j.str("socks").empty()) c.socks = j.str("socks");
         if (!j.str("control").empty()) c.control = j.str("control");
@@ -230,6 +234,9 @@ struct Peer {
     uint8_t mask[20] = {0};
     int activeScore = 0;
     uint64_t activeSeen = 0;
+    // 激进打洞的扫描窗口状态（受 g_peerMu 保护）
+    uint64_t scanStart = 0;
+    int scanRound = 0;
     uint64_t rttMs = 0;
     bool online = false;
 };
@@ -782,6 +789,24 @@ static bool sameAddr(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.S_un.S_addr == b.sin_addr.S_un.S_addr && a.sin_port == b.sin_port;
 }
 
+// replyTo 把回应包发回"这个包的来源地址"。
+//
+// 传统打洞里对端只从已知候选发探测，回 active 就够了。但端口预测扫描会从
+// 未知源端口打进来；如果 PONG 仍发往旧 active，扫描方永远收不到确认，
+// 扫了也白扫。来源就是当前 active 时走正常发包路径（保留黑洞发散逻辑），
+// 否则直接封装后发回该源地址。
+static void replyTo(Peer& p, const sockaddr_in& from, const vector<uint8_t>& inner) {
+    uint64_t key = aload(p.activeKey);
+    if (key && aloadb(p.hasActive) && key == packAddr(from)) {
+        sendToPeer(p, TYPE_DATA, inner);
+        return;
+    }
+    if (isVirtualAddr(from.sin_addr.S_un.S_addr)) return;
+    vector<uint8_t> pkt;
+    seal(p, TYPE_DATA, inner, pkt);
+    udpSendSafe(from, pkt.data(), (int)pkt.size());
+}
+
 static void handleInner(Peer& p, const uint8_t* inner, size_t n, const sockaddr_in& from) {
     if (!n) return;
     if (inner[0] == INNER_KEEP) {
@@ -809,7 +834,8 @@ static void handleInner(Peer& p, const uint8_t* inner, size_t n, const sockaddr_
         vector<uint8_t> reply(9);
         reply[0] = INNER_PONG;
         memcpy(&reply[1], inner + 1, 8);
-        sendToPeer(p, TYPE_DATA, reply);
+        // 回到**来源地址**：端口扫描/对称 NAT 打洞只有这样才能收到确认。
+        replyTo(p, from, reply);
     } else if (inner[0] == INNER_PONG && n >= 9) {
         uint64_t ts = 0;
         for (int i = 0; i < 8; i++) ts = (ts << 8) | inner[1 + i];
@@ -987,6 +1013,95 @@ static void udpLoop() {
     }
 }
 
+// ---------------------------------------------------------------- 激进打洞
+//
+// 对称型 NAT（含运营商 CGNAT）按「目标地址+端口」独立分配外部端口：双方从
+// 服务端拿到的都是"朝服务器方向"的映射，纯候选互打必然失败——包撞不上对方
+// 的映射，回包也会被自己的 NAT 当成新连接丢掉。
+//
+// 纯 P2P 下只能把对端端口扫出来，并且双方同时扫：
+//   1. 端口预测：家用/企业 NAT 常按 +1、+2 递增分配，围绕观测端口探测 ±8；
+//   2. 随机扫描：其余配额在 1024..65535 均匀取样，双方同时扫描构成生日悖论，
+//      端口撞上的概率随时间快速累积；
+//   3. peer-reflexive 回包：PONG 必须回到包的来源地址（见 replyTo），
+//      否则扫描方永远收不到确认。
+// 带宽约 96 包/秒/对端（每包 ~40 字节），打满 40 秒后冷却 25 秒。
+static const int SCAN_BATCH = 96;
+static const int SCAN_PREDICT = 16;
+static const uint64_t SCAN_IDLE_AFTER = 8000;
+static const uint64_t SCAN_RUN_FOR = 40000;
+static const uint64_t SCAN_COOLDOWN = 25000;
+
+// isPrivateV4 判断主机字节序地址是否属于私网/回环（这些候选不扫描）。
+static bool isPrivateV4(uint32_t ip) {
+    uint8_t b0 = uint8_t(ip >> 24), b1 = uint8_t((ip >> 16) & 255);
+    return b0 == 10 || b0 == 127 || (b0 == 172 && b1 >= 16 && b1 <= 31) || (b0 == 192 && b1 == 168);
+}
+
+// predictPorts 生成一轮探测端口：先围绕观测端口做小步长预测，再随机补齐。
+static vector<uint16_t> predictPorts(uint16_t base) {
+    vector<uint16_t> out;
+    out.reserve(SCAN_BATCH);
+    for (int d = 1; d <= SCAN_PREDICT / 2; d++) {
+        int up = int(base) + d, dn = int(base) - d;
+        if (up <= 65535) out.push_back((uint16_t)up);
+        if (dn >= 1024) out.push_back((uint16_t)dn);
+    }
+    static thread_local mt19937 rng((unsigned)GetTickCount64());
+    uniform_int_distribution<int> dist(1024, 65535);
+    while ((int)out.size() < SCAN_BATCH) out.push_back((uint16_t)dist(rng));
+    return out;
+}
+
+// scanPeer 对长期打不通的对端做端口预测扫描（只针对公网候选）。
+// snap 是 sendKeep 的锁外快照（用于封包），key 用于回写扫描窗口状态。
+static void scanPeer(const string& key, Peer& snap, const vector<sockaddr_in>& cands) {
+    if (!g_cfg.aggressivePunch) return;
+    vector<sockaddr_in> pub;
+    for (auto& c : cands) {
+        if (!isPrivateV4(ntohl(c.sin_addr.S_un.S_addr))) pub.push_back(c);
+    }
+    if (pub.empty()) return; // 只有私网候选：局域网可达场景，扫描没有意义
+
+    uint64_t now = GetTickCount64();
+    int round = -1;
+    {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        auto it = g_peers.find(key);
+        if (it == g_peers.end()) return;
+        Peer& p = it->second;
+        uint64_t seen = aload(p.activeSeen);
+        if (seen && now - seen < SCAN_IDLE_AFTER) return; // 双向链路正常，不扫
+        if (!p.scanStart || now - p.scanStart > SCAN_RUN_FOR + SCAN_COOLDOWN) {
+            p.scanStart = now;
+            p.scanRound = 0;
+        }
+        if (now - p.scanStart > SCAN_RUN_FOR) return; // 冷却中
+        round = p.scanRound++;
+    }
+    if (round == 0) {
+        printf("[peer %s] long time no direct link, start port-prediction scan (symmetric NAT)\n",
+               hexEncode(snap.id, 8).c_str());
+    }
+
+    vector<uint8_t> ping(9);
+    ping[0] = INNER_PING;
+    uint64_t ts = nowUnixNano();
+    for (int i = 7; i >= 0; i--) { ping[1 + i] = uint8_t(ts & 255); ts >>= 8; }
+    vector<uint8_t> pkt;
+    seal(snap, TYPE_DATA, ping, pkt);
+
+    // 同一个加密包可复用到多个目标端口：UDP 目标地址不参与认证，
+    // 对端按**来源地址**识别路径，这正是 peer-reflexive 的基础。
+    auto ports = predictPorts(ntohs(pub[0].sin_port));
+    for (size_t i = 0; i < ports.size(); i++) {
+        sockaddr_in dst = pub[0];
+        if (pub.size() > 1 && (i % 2)) dst = pub[1];
+        dst.sin_port = htons(ports[i]);
+        udpSendSafe(dst, pkt.data(), (int)pkt.size());
+    }
+}
+
 // sendKeep 返回是否所有在线节点都已直连。
 //
 // 原实现有两个会直接拖垮下载吞吐的问题：
@@ -1074,6 +1189,8 @@ static bool sendKeep() {
                     if (it->second.activeKey) noteProbeLocked(it->second, addrFromKey(it->second.activeKey), t);
                 }
             }
+            // 传统候选全打不通时，对公网地址做端口预测扫描（对称 NAT 兜底）。
+            scanPeer(s.key, s.p, s.p.cands);
         }
 
         if (s.healthy) {
@@ -1090,8 +1207,8 @@ static void punchLoop() {
     while (g_run) {
         bool allDirect = sendKeep();
         // 开局 8 轮 500ms 尽快收敛；之后全部直连降到 6 秒（与 Go 版一致），
-        // 否则维持 2 秒。低频发包减少上行突发，给 TCP ACK 留出队列余量。
-        int delay = (++fastTicks <= 8) ? 500 : (allDirect ? 6000 : 2000);
+        // 否则维持 1 秒——每轮同时做传统 punch 与一轮端口预测扫描。
+        int delay = (++fastTicks <= 8) ? 500 : (allDirect ? 6000 : 1000);
         Sleep(delay);
     }
 }
@@ -1111,7 +1228,7 @@ static bool doRegister() {
     ostringstream body;
     body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
          << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
-         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.1\"}";
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.2\"}";
     string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret);
     JsonParser jp(resp); Json j = jp.parse();
     g_token = j.str("token");
@@ -1459,7 +1576,7 @@ static bool startDetached() {
 static int cliMain(int argc, char** argv) {
     if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
     string cmd = argv[1];
-    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.1 (windows/amd64)\n"); return 0; }
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.2 (windows/amd64)\n"); return 0; }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
         return 0;
