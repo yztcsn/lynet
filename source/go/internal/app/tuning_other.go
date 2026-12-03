@@ -2,5 +2,4 @@
 
 package app
 
-func tuneWindows()       {}
-func boostCurrentThread() {}
+func tuneWindows() {}
