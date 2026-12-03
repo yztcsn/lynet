@@ -323,6 +323,17 @@ static string g_token, g_ip = "10.88.0.7", g_cidr = "10.88.0.0/16", g_serverUdp;
 static string g_lastSync, g_lastError;
 static recursive_mutex g_peerMu;
 static map<string, Peer> g_peers;
+
+// DirectedHint 是服务端下发的定向打洞任务：在 at（Unix 秒）时刻朝指定节点的
+// 实时公网地址发包，与对端同时打开 NAT 映射。g_hints 受 g_hintMu 保护。
+struct DirectedHint {
+    uint8_t id[8] = {0};
+    vector<sockaddr_in> eps;
+    int64_t at = 0;
+};
+static recursive_mutex g_hintMu;
+static vector<DirectedHint> g_hints;
+static int64_t g_lastDirectedAt = 0; // 上次执行定向打洞的 at，避免同一时隙重复
 // g_peers 只插入不删除，std::map 节点地址稳定，锁外持有 Peer* 是安全的。
 // Peer 必须保持可拷贝（sendKeep 的 PeerSnap 会整份复制），所以热字段不能用
 // std::atomic 成员，改用 GCC __atomic builtins 对 POD 字段做原子访问。
@@ -1346,9 +1357,63 @@ static bool sendKeep() {
     return allDirect;
 }
 
+// sendDirected 在服务端下发的会合时隙对指定节点定向发包：用服务端刚观测到的
+// 实时地址（而非可能过时/被过滤的本地候选），双方在同一时刻互打开 NAT 映射。
+// 只有 at 已经到达（±1 秒容差）且本时隙未执行过时才发。
+static void sendDirected() {
+    int64_t nowSec = (int64_t)(nowUnixNano() / 1000000000ULL);
+    vector<DirectedHint> snap;
+    {
+        lock_guard<recursive_mutex> lk(g_hintMu);
+        if (g_hints.empty()) return;
+        int64_t at = 0;
+        for (auto& h : g_hints) {
+            if (h.at > at) at = h.at;
+        }
+        if (at == 0 || nowSec < at - 1 || nowSec > at + 1 || g_lastDirectedAt == at) return;
+        g_lastDirectedAt = at;
+        snap = g_hints;
+    }
+    // 构造一次 keep/ping（与 sendKeep 同格式），对所有 hint 目标复用。
+    vector<string> items = localEndpoints();
+    items.push_back("fast=1");
+    if (g_cfg.rawMode) items.push_back("raw=1");
+    string keep = encodeKeep(items);
+    vector<uint8_t> keepInner(1 + keep.size());
+    keepInner[0] = INNER_KEEP;
+    memcpy(&keepInner[1], keep.data(), keep.size());
+    vector<uint8_t> ping(9);
+    ping[0] = INNER_PING;
+    uint64_t ts = nowUnixNano();
+    for (int i = 7; i >= 0; i--) { ping[1 + i] = uint8_t(ts & 255); ts >>= 8; }
+
+    for (auto& h : snap) {
+        string key = keyOf(h.id);
+        Peer pc;
+        {
+            lock_guard<recursive_mutex> lk(g_peerMu);
+            auto it = g_peers.find(key);
+            if (it == g_peers.end() || aloadb(it->second.hasActive)) continue;
+            pc = it->second; // 快照，锁外封包
+        }
+        vector<uint8_t> pkt, pp;
+        seal(pc, TYPE_PUNCH, keepInner, pkt);
+        seal(pc, TYPE_DATA, ping, pp);
+        for (int round = 0; round < 4; round++) {
+            for (auto& ep : h.eps) {
+                udpSendSafe(ep, pkt.data(), (int)pkt.size());
+                udpSendSafe(ep, pp.data(), (int)pp.size());
+            }
+            Sleep(100);
+        }
+        printf("[punch] 定向打洞 %s -> %zu 个服务端地址\n", hexEncode(h.id, 8).c_str(), h.eps.size());
+    }
+}
+
 static void punchLoop() {
     int fastTicks = 0;
     while (g_run) {
+        sendDirected();
         bool allDirect = sendKeep();
         // 开局 8 轮 500ms 尽快收敛；之后全部直连降到 6 秒（与 Go 版一致），
         // 否则维持 1 秒——每轮同时做传统 punch 与一轮端口预测扫描。
@@ -1372,7 +1437,7 @@ static bool doRegister() {
     ostringstream body;
     body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
          << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
-         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.10\"}";
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.11\"}";
     string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
     if (!g_token.empty() && resp.find("error") != string::npos) {
         g_token.clear();
@@ -1437,11 +1502,27 @@ static void syncLoop() {
         ep << "[";
         for (size_t i = 0; i < eps.size(); i++) { if (i) ep << ","; ep << "\"" << jsonEscape(eps[i]) << "\""; }
         ep << "]";
+        // 上报当前在线但未直连的节点，服务端据此撮合双方在同一会合时隙互打。
+        ostringstream unc;
+        unc << "[";
+        {
+            lock_guard<recursive_mutex> lk(g_peerMu);
+            bool firstUnc = true;
+            for (auto& kv : g_peers) {
+                Peer& p = kv.second;
+                if (aloadb(p.online) && !aloadb(p.hasActive)) {
+                    if (!firstUnc) unc << ",";
+                    firstUnc = false;
+                    unc << "\"" << hexEncode(p.id, 8) << "\"";
+                }
+            }
+        }
+        unc << "]";
         ostringstream body;
         body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"token\":\"" << g_token
              << "\",\"name\":\"" << jsonEscape(g_cfg.name) << "\",\"platform\":\"windows\",\"pubkey\":\""
              << base64Encode(g_id.pub,32) << "\",\"udp_port\":" << g_cfg.listen
-             << ",\"local_endpoints\":" << ep.str() << "}";
+             << ",\"local_endpoints\":" << ep.str() << ",\"unconnected\":" << unc.str() << "}";
         string resp = httpPost(g_cfg.server, "/api/sync", body.str(), g_cfg.secret, g_token);
         JsonParser jp(resp); Json j = jp.parse();
         if (!j.str("error").empty()) {
@@ -1452,6 +1533,28 @@ static void syncLoop() {
             g_serverUdp = j.str("server_udp");
             g_lastSync = isoNow();
             g_lastError.clear();
+            // 解析服务端下发的定向打洞任务（互相想连的节点对）。
+            {
+                lock_guard<recursive_mutex> lk(g_hintMu);
+                g_hints.clear();
+                if (j.has("punch_hints")) {
+                    for (auto& jh : j.get("punch_hints").arr) {
+                        DirectedHint h;
+                        string tid = jh.str("target_id");
+                        if (tid.size() != 16 || !hexDecode(tid, h.id, 8)) continue;
+                        h.at = (int64_t)jh.get("at").num;
+                        for (auto& je : jh.get("endpoints").arr) {
+                            sockaddr_in a;
+                            if (je.type == Json::Str && parseAddrPort(je.s, a)
+                                && !isVirtualAddr(a.sin_addr.S_un.S_addr)
+                                && !isOverlayAddr(a.sin_addr.S_un.S_addr)) {
+                                h.eps.push_back(a);
+                            }
+                        }
+                        if (!h.eps.empty()) g_hints.push_back(h);
+                    }
+                }
+            }
             set<string> seen;
             lock_guard<recursive_mutex> lk(g_peerMu);
             for (auto& jp2 : j.get("peers").arr) {
@@ -1753,7 +1856,7 @@ static bool startDetached() {
 static int cliMain(int argc, char** argv) {
     if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
     string cmd = argv[1];
-    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.10 (windows/amd64)\n"); return 0; }
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.11 (windows/amd64)\n"); return 0; }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
         return 0;
