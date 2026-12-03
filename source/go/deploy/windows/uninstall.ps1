@@ -19,8 +19,10 @@ schtasks /Delete /TN "lynet" /F 2>$null | Out-Null
 Write-Host "[lynet] removing autostart entry..." -ForegroundColor Green
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "lynet" 2>$null
 
-Write-Host "[lynet] removing firewall rule..." -ForegroundColor Green
+Write-Host "[lynet] removing firewall rules..." -ForegroundColor Green
 Remove-NetFirewallRule -DisplayName "lynet" 2>$null
+# 清理所有 lynet* 残留规则（lynet-udp / lynet-icmp / lynet-tun / 历史命名等）。
+Remove-NetFirewallRule -DisplayName "lynet*" -ErrorAction SilentlyContinue 2>$null
 
 $oldPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
 if ($oldPath -like "*$InstallDir*") {
