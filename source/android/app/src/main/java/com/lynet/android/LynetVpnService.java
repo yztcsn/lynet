@@ -174,7 +174,7 @@ public class LynetVpnService extends VpnService {
             localPort = udp.getLocalPort();
 
             checkCancelled();
-            final Api api = new Api(server, effectiveSecret);
+            final Api api = new Api(server, effectiveSecret, prefs);
             final String finalName = name;
             Api.RegisterReq rr = new Api.RegisterReq();
             rr.id = myIdHex; rr.name = name; rr.platform = "android/" + Build.VERSION.RELEASE;
@@ -517,12 +517,26 @@ public class LynetVpnService extends VpnService {
     private void addCandidate(Peer p, InetSocketAddress ap) {
         if (ap == null || ap.getAddress() == null) return;
         String ip = ap.getAddress().getHostAddress();
-        if (isVirtualIp(ip)) return;
+        if (isVirtualIp(ip) || isOverlayIp(ip)) return;
         synchronized (p.candidates) {
             p.candidates.remove(ap);
             p.candidates.add(ap);
             while (p.candidates.size() > 16) p.candidates.remove(0);
         }
+    }
+
+    // Third-party overlay/container networks (ZeroTier/Docker/WSL) are only
+    // reachable inside their own tunnel. Using them as punch candidates creates
+    // a tunnel-inside-tunnel loop: fake "direct" links, exploding packet counts.
+    private boolean isOverlayIp(String ip) {
+        int v = ipToInt(ip);
+        if (v < 0) return false;
+        // 172.16.0.0/12
+        if ((v & 0xFFF00000) == (0xAC100000 & 0xFFF00000)) return true;
+        // 10.147.0.0/16 and 10.242.0.0/16 (ZeroTier defaults)
+        if ((v & 0xFFFF0000) == (0x0A930000 & 0xFFFF0000)) return true;
+        if ((v & 0xFFFF0000) == (0x0AF20000 & 0xFFFF0000)) return true;
+        return false;
     }
 
     /** 与 addAddress/addRoute 使用同一份服务端下发前缀判断虚拟地址。 */
