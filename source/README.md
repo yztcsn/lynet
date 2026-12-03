@@ -12,6 +12,7 @@ This directory contains the complete lynet source code. **The author's public se
 | --- | --- |
 | `go/` | Go 版服务端与客户端完整源码（cmd、internal、deploy、build.ps1、go.mod） |
 | `cpp/` | C++ 版 Windows 客户端源码（src、安装/卸载脚本、build.bat） |
+| `android/` | Android 客户端完整源码（VpnService、协议、加密、UI、Gradle 工程） |
 
 - **Go 服务端**：`go/cmd/lynet-server/`；**Go 客户端**：`go/cmd/lynet/` 与 `go/internal/`。
 - **C++ 客户端**：`cpp/src/main.cpp` 等。
