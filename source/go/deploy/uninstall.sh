@@ -45,9 +45,29 @@ else
 fi
 rm -f /etc/modules-load.d/lynet.conf
 
+# 清理安装脚本写入的内核调优配置（避免卸载后仍在生效）。
+rm -f /etc/sysctl.d/99-lynet.conf
+
+# 清理各防火墙工具为 lynet 放行的规则（服务端 7788/tcp+udp、管理端 19999/tcp、
+# 客户端本地 UDP 7789/udp）。
 if command -v ufw >/dev/null 2>&1; then
-  ufw delete allow 7788/tcp >/dev/null 2>&1 || true
-  ufw delete allow 7788/udp >/dev/null 2>&1 || true
+  for rule in 7788/tcp 7788/udp 19999/tcp 7789/udp; do
+    ufw delete allow "$rule" >/dev/null 2>&1 || true
+  done
+fi
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  for rule in 7788/tcp 7788/udp 19999/tcp 7789/udp; do
+    firewall-cmd --permanent --remove-port="$rule" >/dev/null 2>&1 || true
+  done
+  firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+if command -v iptables >/dev/null 2>&1; then
+  for spec in "tcp 7788" "udp 7788" "tcp 19999" "udp 7789"; do
+    set -- $spec
+    while iptables -C INPUT -p "$1" --dport "$2" -j ACCEPT >/dev/null 2>&1; do
+      iptables -D INPUT -p "$1" --dport "$2" -j ACCEPT >/dev/null 2>&1 || break
+    done
+  done
 fi
 
 info "lynet 已卸载完成"
