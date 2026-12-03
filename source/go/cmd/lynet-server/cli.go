@@ -24,7 +24,7 @@ const cliUsage = `lynet-server - lynet 协调服务器管理
   lynet-server version         显示版本
   lynet-server run [-config p]  前台运行（由 systemd 调用）
 
-Web 管理界面: http://<服务器IP>:19999
+Web 管理界面: http://127.0.0.1:19999（默认仅本机可访问，需对外开放请配置 admin_listen）
 `
 
 // handleCLI 处理管理子命令；若不是子命令则返回 false，继续按服务端运行。
@@ -75,7 +75,7 @@ func systemctl(action string) error {
 }
 
 func serverCfg() Config {
-	cfg := Config{Listen: "0.0.0.0:7788", CIDR: "10.88.0.0/16", StatePath: "/var/lib/lynet/state.json", AdminListen: "0.0.0.0:19999"}
+	cfg := Config{Listen: "0.0.0.0:7788", CIDR: "10.88.0.0/16", StatePath: "/var/lib/lynet/state.json", AdminListen: "127.0.0.1:19999"}
 	if b, err := os.ReadFile("/etc/lynet/server.json"); err == nil {
 		_ = json.Unmarshal(b, &cfg)
 	}
