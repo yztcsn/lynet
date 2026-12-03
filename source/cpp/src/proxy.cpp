@@ -79,7 +79,9 @@ static void handleSocks(SOCKET c) {
     uint8_t pb[2];
     if (!recvExact(c, pb, 2)) { closesocket(c); return; }
     port = (uint16_t((uint16_t(pb[0]) << 8) | pb[1]));
-    auto st = muxForIp(ip)->open(ip, port);
+    auto mux = muxForIp(ip);
+    if (!mux) { sendReply(c, 4); closesocket(c); return; }
+    auto st = mux->open(ip, port);
     if (!st) { sendReply(c, 4); closesocket(c); return; }
     sendReply(c, 0);
     pumpWithStream(c, st);
@@ -123,7 +125,10 @@ static void serveForward(const std::string& spec) {
         SOCKET c = accept(s, NULL, NULL);
         if (c == INVALID_SOCKET) break;
         std::thread([c, tip, tport]() {
-            auto st = muxForIp(tip)->open(tip, tport);
+            auto mux = muxForIp(tip);
+            if (!mux) { closesocket(c); return; }
+            auto st = mux->open(tip, tport);
+            if (!st) { closesocket(c); return; }
             pumpWithStream(c, st);
         }).detach();
     }
@@ -134,14 +139,26 @@ SOCKET dialLocal(const std::string& ip, uint16_t port) {
     sockaddr_in a = {};
     a.sin_family = AF_INET; a.sin_port = htons(port);
     a.sin_addr.S_un.S_addr = inet_addr(ip.c_str());
-    if (connect(s, (sockaddr*)&a, sizeof(a)) < 0) { closesocket(s); return INVALID_SOCKET; }
+    u_long mode = 1;
+    ioctlsocket(s, FIONBIO, &mode);
+    int rc = connect(s, (sockaddr*)&a, sizeof(a));
+    if (rc < 0 && WSAGetLastError() != WSAEWOULDBLOCK) { closesocket(s); return INVALID_SOCKET; }
+    fd_set w{}, e{};
+    FD_ZERO(&w); FD_ZERO(&e); FD_SET(s, &w); FD_SET(s, &e);
+    timeval tv = {10, 0};
+    if (select(0, NULL, &w, &e, &tv) <= 0 || FD_ISSET(s, &e)) { closesocket(s); return INVALID_SOCKET; }
+    mode = 0; ioctlsocket(s, FIONBIO, &mode);
     return s;
 }
 
 SOCKET dialTunnel(const std::string& ip, uint16_t port) {
     if (ip == g_myIp || ip == "127.0.0.1") return dialLocal("127.0.0.1", port);
-    auto st = muxForIp(ip)->open(ip, port);
-    return st ? INVALID_SOCKET : INVALID_SOCKET;
+    auto mux = muxForIp(ip);
+    if (!mux) return INVALID_SOCKET;
+    auto st = mux->open(ip, port);
+    if (!st) return INVALID_SOCKET;
+    st->closeWrite();
+    return INVALID_SOCKET;
 }
 
 void startProxy() {
