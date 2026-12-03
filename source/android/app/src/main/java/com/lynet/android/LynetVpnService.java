@@ -69,6 +69,10 @@ public class LynetVpnService extends VpnService {
     private volatile int serverPort = 7788, localPort;
     private volatile String lastError;
     private final Map<String, Peer> peers = Collections.synchronizedMap(new LinkedHashMap<>());
+    // Server-suggested directed punch tasks (mutually unreachable peers), plus the
+    // last slot executed, so each rendezvous slot fires only once.
+    private volatile List<Api.PunchHint> punchHints = new ArrayList<>();
+    private volatile long lastDirectedAt = 0;
     private final AtomicReference<String> status = new AtomicReference<>("未连接");
     private final AtomicBoolean serverConnected = new AtomicBoolean(false);
     private volatile NetPrefix virtualNet = parseCidr(DEFAULT_CIDR);
@@ -605,9 +609,18 @@ public class LynetVpnService extends VpnService {
         Api.SyncReq req = new Api.SyncReq();
         req.id = myIdHex; req.token = token; req.name = name; req.pubkey = myPubB64; req.udpPort = localPort;
         req.localEndpoints.addAll(localEndpoints());
+        // Report online-but-not-direct peers so the server can pair both sides
+        // into the same rendezvous slot.
+        synchronized (peers) {
+            for (Peer p : peers.values()) {
+                boolean connected = p.active != null && (System.currentTimeMillis() - p.activeSeen) < 12000;
+                if (p.online && !connected) req.unconnected.add(p.id);
+            }
+        }
         Api.SyncResp resp = api.sync(req);
         applyNet(resp.ip, resp.cidr);
         if (resp.serverUdp != null && !resp.serverUdp.isEmpty()) serverUdpStr = resp.serverUdp;
+        punchHints = resp.punchHints;
         serverConnected.set(true);
         synchronized (peers) {
             for (Api.PeerInfo pi : resp.peers) {
@@ -676,8 +689,60 @@ public class LynetVpnService extends VpnService {
             try { Thread.sleep(fast < 8 ? 500 : 6000); }
             catch (InterruptedException e) { return; }
             if (!running.get()) break;
+            sendDirected();
             punchAll();
             if (fast < 8) fast++;
+        }
+    }
+
+    // Send directed punch packets at the server-suggested rendezvous slot, using
+    // the freshly observed public endpoints (not stale/filtered local candidates).
+    // Both peers receive hints pointing at each other and fire in the same slot.
+    private void sendDirected() {
+        List<Api.PunchHint> hints = punchHints;
+        if (hints == null || hints.isEmpty()) return;
+        long nowSec = System.currentTimeMillis() / 1000L;
+        long at = 0;
+        for (Api.PunchHint h : hints) if (h.at > at) at = h.at;
+        if (at == 0 || nowSec < at - 1 || nowSec > at + 1 || lastDirectedAt == at) return;
+        lastDirectedAt = at;
+
+        List<String> eps = keepEndpoints();
+        byte[] keep = Proto.encodeKeep(eps);
+        byte[] keepInner = new byte[keep.length + 1];
+        keepInner[0] = Proto.INNER_KEEP;
+        System.arraycopy(keep, 0, keepInner, 1, keep.length);
+        byte[] ping = new byte[9];
+        ping[0] = Proto.INNER_PING;
+        byte[] ts = Proto.putU64(System.currentTimeMillis() * 1_000_000L);
+        System.arraycopy(ts, 0, ping, 1, 8);
+
+        for (Api.PunchHint h : hints) {
+            if (h.at != at) continue;
+            Peer p;
+            synchronized (peers) { p = peers.get(h.targetId); }
+            if (p == null || p.session == null) continue;
+            boolean connected = p.active != null && (System.currentTimeMillis() - p.activeSeen) < 12000;
+            if (connected) continue;
+            List<InetSocketAddress> targets = new ArrayList<>();
+            for (String e : h.endpoints) {
+                InetSocketAddress ap = parseAddrPort(e);
+                if (ap == null || isVirtualIp(ap.getAddress().getHostAddress())
+                        || isOverlayIp(ap.getAddress().getHostAddress())) continue;
+                targets.add(ap);
+            }
+            if (targets.isEmpty()) continue;
+            try {
+                byte[] pkt = sealFor(p, Proto.TYPE_PUNCH, keepInner);
+                byte[] px = sealFor(p, Proto.TYPE_DATA, ping);
+                for (int round = 0; round < 4; round++) {
+                    for (InetSocketAddress ap : targets) {
+                        udpSend(pkt, ap);
+                        udpSend(px, ap);
+                    }
+                    try { Thread.sleep(100); } catch (InterruptedException e) { return; }
+                }
+            } catch (Exception ignored) {}
         }
     }
 
