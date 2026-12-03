@@ -32,7 +32,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.7"
+const Version = "1.0.9"
 
 // Peer 是一个对端节点。
 type Peer struct {
@@ -64,8 +64,14 @@ type Peer struct {
 	lastPort atomic.Uint32
 	// burstAt 会合打洞突发限速，受 n.mu 保护。
 	burstAt time.Time
-	rtt     time.Duration
-	online  bool
+	// firstSeenNano 是该对端首次出现在同步列表中的时间（UnixNano，原子读写）。
+	// 对称 NAT / CGNAT 下双方从服务端拿到的都只是"朝服务器方向"的映射，
+	// 互打全部落空、lastRecv 恒为 0。若扫描以 lastRecv 为硬前提，就会形成
+	// 双方互相等待对方先发包、扫描永不启动的死锁。用"上线后经过宽限期"
+	// 作为兜底触发条件，单方面主动扫描即可撞开对端映射。
+	firstSeenNano atomic.Int64
+	rtt           time.Duration
+	online        bool
 
 	sess *proto.Session
 	mux  *stream.Mux
@@ -97,6 +103,7 @@ type Node struct {
 	pub  []byte
 
 	udp       *net.UDPConn
+	udp6      *net.UDPConn // 可选 IPv6 辅助通道；无 IPv6 时为 nil
 	serverUDP atomic.Value // netip.AddrPort
 	token     atomic.Value // string
 	localPort atomic.Int32
@@ -110,9 +117,11 @@ type Node struct {
 	tunDev tun.Device
 	log    *log.Logger
 
-	serverOK atomic.Bool
-	lastSync atomic.Int64
-	lastErr  atomic.Value // string
+	serverOK     atomic.Bool
+	lastSync     atomic.Int64
+	rendezvousAt atomic.Int64 // 服务端下发的下一个全局会合时刻（Unix 秒）
+	lastRendez   atomic.Int64 // 本节点上次执行会合脉冲的时刻，避免同一时隙重复触发
+	lastErr      atomic.Value // string
 
 	// 统计：用于定位丢包/性能瓶颈
 	rxPkts      atomic.Uint64
@@ -125,6 +134,13 @@ type Node struct {
 	// tunnelPrefix 缓存虚拟网段，用于快速识别"隧道内部地址"。
 	// 这类地址绝不能作为 UDP 打洞候选或活跃路径，否则会形成自激环路。
 	tunnelPrefix atomic.Value // netip.Prefix
+
+	// excludeNets 是不可作为 UDP 打洞候选的网段（overlay/容器网络）。
+	// 来自对端 KEEP 或服务端下发的地址若落在这些网段内，一律拒绝，
+	// 否则会把 ZeroTier/Docker 地址当成公网对端，形成隧道套隧道的流量环路。
+	excludeNets []netip.Prefix
+	// tokenMu 保护 token 持久化，避免并发注册时重复写盘。
+	tokenMu sync.Mutex
 
 	// 数据面复用缓冲：发送缓冲通过池复用，解密缓冲由各收包协程独立持有
 	txPool     sync.Pool
@@ -169,12 +185,21 @@ func New(c *cfg.Config, id *cfg.Identity, priv *ecdh.PrivateKey, lg *log.Logger)
 			lg.Printf("忽略非法 lan_networks 项 %q: %v", s, err)
 		}
 	}
+	for _, s := range c.ExcludeNetworks {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
+			n.excludeNets = append(n.excludeNets, pfx.Masked())
+		} else {
+			lg.Printf("忽略非法 exclude_networks 项 %q: %v", s, err)
+		}
+	}
 	raw, err := hex.DecodeString(id.ID)
 	if err != nil || len(raw) != 8 {
 		return nil, fmt.Errorf("节点 ID 非法: %q", id.ID)
 	}
 	copy(n.ID[:], raw)
-	n.token.Store("")
+	// 启动时加载上次持久化的 token：服务端对已注册节点强制所有权校验，
+	// token 丢失会导致 403 永久无法入网。配置里的 token 由注册成功后写回。
+	n.token.Store(c.Token)
 	n.lastErr.Store("")
 	// 服务端下发网段前先按默认网段建立防护，避免首个打洞窗口期
 	// 把虚拟 IP 当成候选（applyNet 收到真实网段后会覆盖）。
@@ -194,6 +219,15 @@ func New(c *cfg.Config, id *cfg.Identity, priv *ecdh.PrivateKey, lg *log.Logger)
 	_ = conn.SetWriteBuffer(16 << 20)
 	n.udp = conn
 	n.localPort.Store(int32(conn.LocalAddr().(*net.UDPAddr).Port))
+	// 可选 IPv6 辅助通道：绑定同一端口的 IPv6 地址族。Go 在双栈系统上对
+	// udp6 socket 默认设置 IPV6_V6ONLY，因此不会与上面的 udp4 抢端口。
+	// 没有 IPv6 / 端口冲突时静默跳过，IPv4 主路径完全不受影响。
+	if a6, err := net.ResolveUDPAddr("udp6", fmt.Sprintf("[::]:%d", n.localPort.Load())); err == nil {
+		if c6, err := net.ListenUDP("udp6", a6); err == nil {
+			n.udp6 = c6
+			lg.Printf("IPv6 辅助通道已启用（端口 %d）", n.localPort.Load())
+		}
+	}
 	// 锁定出站接口到主物理网卡，避免源 IP 落到虚拟网卡后引发自激环路。
 	if pfx, ok := n.tunnelPrefix.Load().(netip.Prefix); ok {
 		bindOutboundInterface(conn, pfx, c.Iface)
@@ -215,12 +249,18 @@ func (n *Node) Start() error {
 		n.wg.Add(1)
 		go n.readLoop()
 	}
+	if n.udp6 != nil {
+		n.wg.Add(1)
+		go n.readLoop6()
+	}
 	n.wg.Add(1)
 	go n.syncLoop()
 	n.wg.Add(1)
 	go n.udpRegLoop()
 	n.wg.Add(1)
 	go n.punchLoop()
+	n.wg.Add(1)
+	go n.rendezvousLoop()
 	n.wg.Add(1)
 	go n.statusLoop()
 	n.wg.Add(1)
@@ -249,6 +289,9 @@ func (n *Node) Stop() {
 			n.tunDev = nil
 		}
 		n.udp.Close()
+		if n.udp6 != nil {
+			_ = n.udp6.Close()
+		}
 	})
 	done := make(chan struct{})
 	go func() {
@@ -417,6 +460,22 @@ func (n *Node) httpDo(path string, body any, out any) error {
 	return nil
 }
 
+// saveToken 把服务端下发的节点令牌持久化到配置文件。
+// 只在 token 真正变化时写盘，避免每次心跳/注册都产生磁盘 IO。
+func (n *Node) saveToken(tok string) {
+	n.tokenMu.Lock()
+	defer n.tokenMu.Unlock()
+	if n.Cfg.Token == tok {
+		return
+	}
+	n.Cfg.Token = tok
+	if err := n.Cfg.Save(); err != nil {
+		n.log.Printf("警告：节点令牌持久化失败（重启后可能需要重新入网）: %v", err)
+		return
+	}
+	n.log.Printf("节点令牌已持久化，重启后可自动重新入网")
+}
+
 func (n *Node) register() error {
 	req := model.RegisterReq{
 		ID:       n.Identity.ID,
@@ -443,7 +502,11 @@ func (n *Node) register() error {
 	if resp.Error != "" {
 		return fmt.Errorf("%s", resp.Error)
 	}
+	// 服务端在已注册节点带正确 token 重连时也会回传 token（见 handleRegister），
+	// 因此这里拿到的 resp.Token 总是权威值。写入内存并持久化到配置文件，
+	// 保证进程重启后仍能证明节点所有权，不再需要人工删服务端记录。
 	n.token.Store(resp.Token)
+	n.saveToken(resp.Token)
 	n.applyNet(resp.IP, resp.CIDR)
 	if resp.ServerUDP != "" {
 		if ap, err := resolveUDP(resp.ServerUDP); err == nil {
@@ -489,6 +552,9 @@ func (n *Node) sync() error {
 			n.serverUDP.Store(ap)
 		}
 	}
+	if resp.RendezvousAt > 0 {
+		n.rendezvousAt.Store(resp.RendezvousAt)
+	}
 	n.applySync(resp.Peers)
 	return nil
 }
@@ -517,6 +583,7 @@ func (n *Node) applySync(list []model.PeerInfo) {
 		p := n.peers[id]
 		if p == nil {
 			p = &Peer{ID: id}
+			p.firstSeenNano.Store(time.Now().UnixNano())
 			n.peers[id] = p
 			n.log.Printf("发现节点 %s (%s) 虚拟 IP %s", pi.Name, pi.ID, pi.IP)
 		}
@@ -580,6 +647,13 @@ func (n *Node) addCandidateLocked(p *Peer, ap netip.AddrPort) bool {
 	if n.isVirtualIP(ap.Addr()) {
 		return false
 	}
+	// 拒绝第三方 overlay/容器网段（ZeroTier/Docker/WSL 等）。
+	// 对端旧版本发来的 KEEP 会把这些地址当"本机地址"广播，若收下会被
+	// 当成高优先级私网候选，包被系统路由进对端隧道，形成隧道套隧道：
+	// 表面"直连成功"，实际双重封装、延迟暴涨、"私网降级"永不触发。
+	if n.isExcludedIP(ap.Addr()) {
+		return false
+	}
 	// 已有候选地址必须在热路径直接返回，不能做网卡枚举等系统调用。
 	for _, c := range p.candidates {
 		if c == ap {
@@ -631,14 +705,28 @@ func (n *Node) localEndpoints() []string {
 			if !ok {
 				continue
 			}
-			ip, ok := netip.AddrFromSlice(ipn.IP.To4())
-			if !ok || !ip.Is4() {
-				continue
-			}
-			if v, ok := n.cidr.Load().(string); ok && v != "" {
-				if _, pnet, err := net.ParseCIDR(v); err == nil && pnet.Contains(ip.AsSlice()) {
+			// IPv4 地址：保持原有逻辑。
+			if ip4 := ipn.IP.To4(); ip4 != nil {
+				ip, ok := netip.AddrFromSlice(ip4)
+				if !ok || !ip.Is4() {
 					continue
 				}
+				if v, ok := n.cidr.Load().(string); ok && v != "" {
+					if _, pnet, err := net.ParseCIDR(v); err == nil && pnet.Contains(ip.AsSlice()) {
+						continue
+					}
+				}
+				out = append(out, netip.AddrPortFrom(ip, uint16(port)).String())
+				continue
+			}
+			// IPv6：只上报全局单播地址。link-local/ULA 在节点之间不可路由，
+			// 上报只会制造黑洞候选。没有启用 IPv6 辅助通道时也不上报。
+			if n.udp6 == nil {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(ipn.IP)
+			if !ok || !ip.Is6() || ip.Is4In6() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+				continue
 			}
 			out = append(out, netip.AddrPortFrom(ip, uint16(port)).String())
 		}
@@ -850,20 +938,46 @@ func (n *Node) isVirtualIP(ip netip.Addr) bool {
 	return ok && pfx.Contains(ip)
 }
 
+// isExcludedIP 判断地址是否落在用户配置的排除网段（第三方 overlay/容器网络）。
+// 与 isVirtualIP 的区别：后者只管 lynet 自己的虚拟网段，前者管 ZeroTier、
+// Docker、WSL 等"借道"的网络——它们的地址在对方隧道内可达，但从公网不可达，
+// 一旦作为打洞候选就会形成隧道套隧道的流量环路。
+func (n *Node) isExcludedIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	if ip.Is4In6() {
+		ip = ip.Unmap()
+	}
+	for _, pfx := range n.excludeNets {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // udpWrite 是所有节点间 UDP 发包的唯一出口。
 // 硬性禁止把任何节点间封包发往虚拟网段地址：这类包会被系统路由回
 // 本机 Wintun 网卡，被 TUN 读循环再次封装发送，形成自激环路，
 // 在极短时间内把上行带宽打满（实测 600~700Mbps，且无任何业务流量）。
 // 通信对端永远在物理网络上，虚拟 IP 只能出现在被封装的 IP 载荷里。
 func (n *Node) udpWrite(pkt []byte, dst netip.AddrPort) error {
-	if n.isVirtualIP(dst.Addr()) {
+	if n.isVirtualIP(dst.Addr()) || n.isExcludedIP(dst.Addr()) {
 		n.virtualDrop.Add(1)
-		if n.virtualDrop.Load() == 1 {
-			n.log.Printf("已拦截发往虚拟网段的隧道封包（%s），避免自激环路；若持续出现说明对端或服务端下发了错误的候选地址", dst)
+		if n.virtualDrop.Load() <= 3 {
+			n.log.Printf("已拦截发往虚拟/overlay 网段的隧道封包（%s），避免自激环路；若持续出现说明本机或对端装了 ZeroTier/Docker 等 overlay 网络", dst)
 		}
 		return nil
 	}
-	_, err := n.udp.WriteToUDPAddrPort(pkt, dst)
+	// IPv6 目标走辅助 socket；IPv4 目标（含 v4-mapped）走主 socket。
+	conn := n.udp
+	if dst.Addr().Is6() && !dst.Addr().Is4In6() && n.udp6 != nil {
+		conn = n.udp6
+	} else if dst.Addr().Is4In6() {
+		dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+	}
+	_, err := conn.WriteToUDPAddrPort(pkt, dst)
 	if err != nil {
 		n.sendDrop.Add(1)
 	} else {
@@ -927,6 +1041,86 @@ func (n *Node) udpRegLoop() {
 	}
 }
 
+// rendezvousLoop 在服务端下发的全局会合时隙对所有节点做一次强突发打洞。
+// 所有在线节点对齐到同一批时刻同时发包，相当于 ZeroTier 的 rendezvous：
+// 对称 NAT / CGNAT 下双方几乎同时打开出站映射，命中窗口大幅提高。
+// 服务端时钟作为共同基准（resp.Now/RendezvousAt 均为 Unix 秒），客户端
+// 本地时钟只需秒级精度即可对齐。
+func (n *Node) rendezvousLoop() {
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-t.C:
+			at := n.rendezvousAt.Load()
+			if at <= 0 {
+				continue
+			}
+			now := time.Now().Unix()
+			// 到达（或刚刚错过）会合时隙，且这个时隙还没执行过。
+			if now < at || n.lastRendez.Load() == at {
+				continue
+			}
+			n.lastRendez.Store(at)
+			n.punchRendezvous()
+		}
+	}
+}
+
+// punchRendezvous 对所有尚未直连的节点做一次定向突发：连续多轮向全部候选
+// 发包，与对端在同一时隙的动作叠加，撞开 NAT 过滤规则。
+func (n *Node) punchRendezvous() {
+	n.mu.RLock()
+	peers := make([]*Peer, 0, len(n.peers))
+	for _, p := range n.peers {
+		if !p.hasActive {
+			peers = append(peers, p)
+		}
+	}
+	n.mu.RUnlock()
+	if len(peers) == 0 {
+		return
+	}
+	caps := []string{proto.KeepFastToken}
+	if n.Cfg.RawMode {
+		caps = append(caps, proto.KeepRawToken)
+	}
+	keep := proto.EncodeKeep(append(n.localEndpoints(), caps...))
+	for _, p := range peers {
+		sess, err := n.session(p)
+		if err != nil {
+			continue
+		}
+		pkt, err := n.sealFor(p, sess, proto.TypePunch, append([]byte{proto.InnerKeep}, keep...), nil)
+		if err != nil {
+			continue
+		}
+		ping := make([]byte, 9)
+		ping[0] = proto.InnerPing
+		binaryPutU64(ping[1:], uint64(time.Now().UnixNano()))
+		px, err := n.sealFor(p, sess, proto.TypeData, ping, nil)
+		if err != nil {
+			continue
+		}
+		n.mu.RLock()
+		cands := append([]netip.AddrPort(nil), p.candidates...)
+		n.mu.RUnlock()
+		for i := 0; i < 4; i++ {
+			for _, c := range cands {
+				_ = n.udpWrite(pkt, c)
+				_ = n.udpWrite(px, c)
+			}
+			select {
+			case <-n.stop:
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+}
+
 func (n *Node) sendServerReg() {
 	tok, _ := n.token.Load().(string)
 	if tok == "" {
@@ -941,14 +1135,28 @@ func (n *Node) sendServerReg() {
 		return
 	}
 	_, _ = n.udp.WriteToUDPAddrPort(buf, sa)
+	// IPv6 地址通过 SyncReq.LocalEndpoints 上报（见 localEndpoints），
+	// 由服务端下发给对端作为直连候选；服务端报到仍走 IPv4，避免地址族错配。
 }
 
 func (n *Node) readLoop() {
+	n.readLoopOn(n.udp)
+}
+
+// readLoop6 处理 IPv6 辅助通道收包。与 IPv4 主路径相互独立。
+func (n *Node) readLoop6() {
+	if n.udp6 != nil {
+		n.readLoopOn(n.udp6)
+	}
+}
+
+// readLoopOn 从给定 UDP socket 读包并处理，v4/v6 两个通道共用。
+func (n *Node) readLoopOn(conn *net.UDPConn) {
 	// Use the default scheduler; thread pinning/priority tuning is disabled.
 	r := &nodeReader{Node: n, decBuf: make([]byte, 0, 2048)}
 	buf := make([]byte, 262144)
 	for {
-		rn, addr, err := n.udp.ReadFromUDPAddrPort(buf)
+		rn, addr, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			select {
 			case <-n.stop:
@@ -1148,7 +1356,7 @@ func (n *Node) punchBurst(p *Peer) {
 func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 	// 源地址落在虚拟网段内，说明这是隧道自身报文被路由回来的产物，
 	// 不可能是真实对端的物理地址。丢弃可防止它污染活跃路径与候选列表。
-	if n.isVirtualIP(addr.Addr()) {
+	if n.isVirtualIP(addr.Addr()) || n.isExcludedIP(addr.Addr()) {
 		return
 	}
 	// 报文长度守卫必须早于任何头部读取：4 字节的 LY 01 包曾让掩码头循环
@@ -1655,6 +1863,7 @@ const (
 	scanBatch     = 96               // 每轮探测端口数
 	scanPredict   = 32               // 以观测端口为中心做 ±N 精确预测
 	scanIdleAfter = 8 * time.Second  // 双向静默超过这个时间才启用扫描
+	scanFirstGrace = 6 * time.Second // 首次发现后的宽限期；覆盖开局高频打洞，避免瞬时突发
 	scanRunFor    = 40 * time.Second // 单次连续扫描时长
 	scanCooldown  = 25 * time.Second // 扫描窗口结束后的冷却时长
 )
@@ -1691,10 +1900,20 @@ func (n *Node) scanPeer(p *Peer, cands []netip.AddrPort, sess *proto.Session, no
 	if seen := p.activeSeen.Load(); seen != 0 && now.Sub(time.Unix(0, seen)) < scanIdleAfter {
 		return
 	}
-	// 还没收到过对端任何包（对端刚上线或尚未开始打洞）时先不扫：
-	// 开局 8 轮 500ms 的高频互打需要上行队列余量，此时叠加 96 包/轮
-	// 会制造无谓的瞬时突发。等对端发来第一个 punch，lastRecv 就有了。
-	if p.lastRecv.Load() == 0 {
+	// 首次发现后的宽限期内不扫：开局 8 轮 500ms 的高频互打需要上行队列余量，
+	// 此时叠加 96 包/轮会制造无谓的瞬时突发。
+	//
+	// 但不能用「必须收到过对端任何包」（lastRecv!=0）作为永久门槛：对称 NAT /
+	// CGNAT 下双方从服务端拿到的都只是"朝服务器方向"的映射，互打全部落空，
+	// lastRecv 恒为 0，双方都在等对方先发包 → 扫描永不启动 → 死锁。这正是
+	// "异地多站点私网撞车、升级后反而连不上"的根因。宽限期过后即便零回包也
+	// 主动扫描，单方扫中对端映射后由 peer-reflexive 回包完成握手，打破僵局。
+	first := p.firstSeenNano.Load()
+	if first == 0 {
+		first = now.UnixNano()
+		p.firstSeenNano.Store(first)
+	}
+	if now.Sub(time.Unix(0, first)) < scanFirstGrace {
 		return
 	}
 	pub := make([]netip.AddrPort, 0, 2)
