@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <winsock2.h>
@@ -52,11 +53,14 @@ public:
     std::shared_ptr<Stream> open(const std::string& ip, uint16_t port);
     void handle(const uint8_t* f, size_t n);
     void background();
+    void remove(uint32_t id);
+    ~Mux();
 private:
     SendFn send_;
     DialFn dial_;
     std::mutex m_;
     std::map<uint32_t, std::shared_ptr<Stream>> streams_;
     uint32_t nextId_ = 1;
+    std::atomic<bool> stop_{false};
     void sendFrame(uint8_t sub, uint32_t id, const uint8_t* payload, size_t n);
 };
