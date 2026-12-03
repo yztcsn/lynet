@@ -32,7 +32,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.2"
+const Version = "1.0.6"
 
 // Peer 是一个对端节点。
 type Peer struct {
@@ -58,8 +58,14 @@ type Peer struct {
 	// 激进打洞的扫描窗口状态，受 n.mu 保护。
 	scanStart time.Time
 	scanRound int
-	rtt       time.Duration
-	online    bool
+	// lastPort 是对端最近一次打进来的源端口。对称 NAT 每换一个目标就重新
+	// 分配端口（通常 +1 递增），这是预测它"分配给我们"的端口的最佳基线，
+	// 比服务端记录的朝服务器方向映射更新。
+	lastPort atomic.Uint32
+	// burstAt 会合打洞突发限速，受 n.mu 保护。
+	burstAt time.Time
+	rtt     time.Duration
+	online  bool
 
 	sess *proto.Session
 	mux  *stream.Mux
@@ -77,6 +83,9 @@ type Peer struct {
 	mpNext uint32
 	mpBuf  map[uint32][]byte
 }
+
+// sharedHTTPClient 复用 TCP 连接，避免每 10 秒同步都新建 Client。
+var sharedHTTPClient = &http.Client{Timeout: 12 * time.Second}
 
 // Node 是客户端节点。
 type Node struct {
@@ -218,6 +227,7 @@ func (n *Node) Start() error {
 	go n.localNetsLoop()
 
 	if n.Cfg.Mode == "tun" {
+		n.wg.Add(1)
 		go n.tunLauncher()
 	}
 	return nil
@@ -236,6 +246,7 @@ func (n *Node) Stop() {
 		n.mu.Unlock()
 		if n.tunDev != nil {
 			n.tunDev.Close()
+			n.tunDev = nil
 		}
 		n.udp.Close()
 	})
@@ -381,8 +392,12 @@ func (n *Node) httpDo(path string, body any, out any) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Lynet-Secret", n.Cfg.Secret)
-	cl := &http.Client{Timeout: 12 * time.Second}
-	resp, err := cl.Do(req)
+	// 重新注册已存在 ID 时服务端要求证明节点所有权；token 只在首次注册时
+	// 由服务端下发，之后每次请求都带上。
+	if tok, _ := n.token.Load().(string); tok != "" {
+		req.Header.Set("X-Lynet-Token", tok)
+	}
+	resp, err := sharedHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -413,7 +428,17 @@ func (n *Node) register() error {
 	}
 	var resp model.RegisterResp
 	if err := n.httpDo("/api/register", &req, &resp); err != nil {
-		return err
+		// 服务端状态被重置后本地 token 会失效；403 时清空 token 重试一次，
+		// 让节点按新身份重新入网。若服务端仍拒绝则如实报错。
+		if tok, _ := n.token.Load().(string); tok != "" && strings.Contains(err.Error(), "服务端返回 403") {
+			n.token.Store("")
+			resp = model.RegisterResp{}
+			if retryErr := n.httpDo("/api/register", &req, &resp); retryErr != nil {
+				return retryErr
+			}
+		} else {
+			return err
+		}
 	}
 	if resp.Error != "" {
 		return fmt.Errorf("%s", resp.Error)
@@ -471,7 +496,7 @@ func (n *Node) sync() error {
 func (n *Node) applySync(list []model.PeerInfo) {
 	seen := make(map[[8]byte]bool, len(list))
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	var burst []*Peer
 	for _, pi := range list {
 		raw, err := hex.DecodeString(pi.ID)
 		if err != nil || len(raw) != 8 {
@@ -501,6 +526,8 @@ func (n *Node) applySync(list []model.PeerInfo) {
 			}
 			p.sess = nil
 			p.mux = nil
+			p.fastOK = false
+			p.rawOK = false
 			p.mpMu.Lock()
 			p.mpInit = false
 			p.mpBuf = nil
@@ -519,7 +546,9 @@ func (n *Node) applySync(list []model.PeerInfo) {
 		}
 		for _, e := range pi.Endpoints {
 			if ap, err := netip.ParseAddrPort(e); err == nil {
-				n.addCandidateLocked(p, ap)
+				if n.addCandidateLocked(p, ap) {
+					burst = append(burst, p)
+				}
 			}
 		}
 	}
@@ -531,29 +560,34 @@ func (n *Node) applySync(list []model.PeerInfo) {
 			delete(n.peers, id)
 		}
 	}
+	n.mu.Unlock()
+	// 新候选（尤其是服务端刚下发的会合地址）立刻触发一次双向突发打洞。
+	for _, p := range burst {
+		go n.punchBurst(p)
+	}
 }
 
-func (n *Node) addCandidateLocked(p *Peer, ap netip.AddrPort) {
+func (n *Node) addCandidateLocked(p *Peer, ap netip.AddrPort) bool {
 	if !ap.IsValid() || ap.Port() == 0 {
-		return
+		return false
 	}
 	if ap.Addr().IsUnspecified() || ap.Addr().IsLoopback() {
-		return
+		return false
 	}
 	// 关键防护：虚拟网段地址是隧道内部地址，不是可达的 UDP 对端。
 	// 若把它加入候选，punch/保活/数据封包都会发往虚拟 IP，而这些包
 	// 又被本机 Wintun 网卡当成待发包读出并二次封装，形成流量环路。
 	if n.isVirtualIP(ap.Addr()) {
-		return
+		return false
 	}
 	// 已有候选地址必须在热路径直接返回，不能做网卡枚举等系统调用。
 	for _, c := range p.candidates {
 		if c == ap {
-			return
+			return false
 		}
 	}
 	if ap.Port() == uint16(n.localPort.Load()) && n.isLocalIP(ap.Addr()) {
-		return
+		return false
 	}
 	if len(p.candidates) > 16 {
 		// 丢弃最旧的候选时同步清掉它的探测状态，避免 map 无限增长。
@@ -563,6 +597,7 @@ func (n *Node) addCandidateLocked(p *Peer, ap netip.AddrPort) {
 		p.candidates = p.candidates[1:]
 	}
 	p.candidates = append(p.candidates, ap)
+	return true
 }
 
 // localEndpoints 返回本机各网卡地址:UDP 端口。
@@ -1024,6 +1059,8 @@ func (n *Node) sendInner(p *Peer, typ byte, inner []byte) error {
 	// local 地址可能跨网段不可达）。此时必须向所有候选发散，否则数据全发进
 	// 黑洞，对端收不到、也就永远没有回包来纠正。
 	stale := has && time.Since(time.Unix(0, p.activeSeen.Load())) > 3*time.Second
+	// 候选列表由 applySync 持写锁 append/切片；这里必须快照后再解锁使用。
+	cands := append([]netip.AddrPort(nil), p.candidates...)
 	n.mu.RUnlock()
 	if sess == nil {
 		var err error
@@ -1057,20 +1094,74 @@ func (n *Node) sendInner(p *Peer, typ byte, inner []byte) error {
 	if err != nil {
 		return err
 	}
-	for _, c := range p.candidates {
+	for _, c := range cands {
 		_ = n.udpWrite(pkt, c)
 	}
 	if len(inner) <= 512 {
 		return nil
 	}
-	// 纯 P2P：绝不经过服务端中转。打洞失败就是不通，不会偷偷改用中继。
 	return fmt.Errorf("lynet: 与 %s 尚未建立直连", p.Name)
+}
+
+// punchBurst 在学到新的会合地址后立刻做一次短突发打洞。
+// 对端也在同一时刻被服务端提示，双向同时发包才能撞开 NAT 的过滤规则。
+func (n *Node) punchBurst(p *Peer) {
+	n.mu.RLock()
+	sess := p.sess
+	cands := append([]netip.AddrPort(nil), p.candidates...)
+	active, has := p.active, p.hasActive
+	n.mu.RUnlock()
+	if sess == nil {
+		var err error
+		if sess, err = n.session(p); err != nil {
+			return
+		}
+	}
+	keep := proto.EncodeKeep(n.localEndpoints())
+	pkt, err := n.sealFor(p, sess, proto.TypePunch, append([]byte{proto.InnerKeep}, keep...), nil)
+	if err != nil {
+		return
+	}
+	ping := make([]byte, 9)
+	ping[0] = proto.InnerPing
+	binaryPutU64(ping[1:], uint64(time.Now().UnixNano()))
+	px, err := n.sealFor(p, sess, proto.TypeData, ping, nil)
+	if err != nil {
+		return
+	}
+	for i := 0; i < 3; i++ {
+		for _, c := range cands {
+			_ = n.udpWrite(pkt, c)
+			_ = n.udpWrite(px, c)
+		}
+		if has && active.IsValid() {
+			_ = n.udpWrite(pkt, active)
+		}
+		select {
+		case <-n.stop:
+			return
+		case <-time.After(120 * time.Millisecond):
+		}
+	}
 }
 
 func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 	// 源地址落在虚拟网段内，说明这是隧道自身报文被路由回来的产物，
 	// 不可能是真实对端的物理地址。丢弃可防止它污染活跃路径与候选列表。
 	if n.isVirtualIP(addr.Addr()) {
+		return
+	}
+	// 报文长度守卫必须早于任何头部读取：4 字节的 LY 01 包曾让掩码头循环
+	// 越界 panic，任何能到达 UDP 端口的人都能远程打死进程。
+	if len(pkt) < proto.RawHeaderLen+1 {
+		return
+	}
+	if pkt[0] != proto.Magic0 || pkt[1] != proto.Magic1 || pkt[2] != proto.Version {
+		// 高速报文的头部被会话掩码隐藏，至少要容纳完整认证头。
+		if len(pkt) < proto.FastHeaderLen+1 {
+			return
+		}
+	} else if pkt[3] != proto.TypeRaw && len(pkt) < proto.HeaderLen+16 {
 		return
 	}
 	sid, ok := proto.SenderID(pkt)
@@ -1123,74 +1214,85 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 	}
 	now := time.Now()
 	nowNano := now.UnixNano()
-	isKeep := len(inner) > 0 && inner[0] == proto.InnerKeep
-	isPong := len(inner) > 0 && inner[0] == proto.InnerPong
-	isPing := len(inner) > 0 && inner[0] == proto.InnerPing
-	// PUNCH/KEEP/PING 都是对端单方面发出的探测包，只证明"它→我"单向可达，
-	// 不能证明"我→它"通。旧逻辑把 PING 当普通数据包：对端每 2 秒向全部候选
-	// 发 PING，收到后按静态分数把 active 切到私网/历史地址；该地址单向可达时
-	// ACK 全发进黑洞、TCP 掉到几十 KB/s，几秒后才切回，形成"降速→慢慢恢复"
-	// 循环。现在只有 PONG（我主动探测的回包，双向铁证）和真实数据包能接管
-	// active，探测包只加入候选列表。
-	isCtl := typ == proto.TypePunch || isKeep || isPing
-	// 快路径：绝大多数数据来自当前活跃地址，不需要拿 n.mu，也不打分。
-	act, _ := p.activeFast.Load().(netip.AddrPort)
-	if !isCtl && act.IsValid() && act == addr {
-		p.activeSeen.Store(nowNano)
-		p.lastRecv.Store(nowNano)
-	} else {
-		n.mu.Lock()
-		// 对方从新的源端口回连（打洞 / peer-reflexive 地址），把它加入候选。
-		if isCtl {
-			n.addCandidateLocked(p, addr)
-		}
-		// PONG 与真实数据都能证明"我发出去、它回了"，用于清除无回包降级。
-		// 必须放在打分之前：刚恢复的地址要立刻拿回原本的优先级。
-		if !isCtl || isPong {
-			n.noteAliveLocked(p, addr, now)
-		}
-		prev := p.active
-		prevHad := p.hasActive
-		switchTo := false
-		switch {
-		case !p.hasActive:
-			// 只有真实数据或 PONG 才建立 active，避免单向探测包锁定路径。
-			switchTo = !isCtl || isPong
-		case addr == p.active:
-			// 只有证明双向可达的 PONG / 数据包才刷新活跃计时
-			if !isCtl {
-				p.activeSeen.Store(nowNano)
-				// 活跃路径真的在回包，顺手清除可能残留的降级标记
-				// （例如它是被 3 秒兜底规则选中的地址）。
+	// 只记录公网来源端口：私网来源端口是对端本地监听端口，用它当对称
+	// NAT 的预测基线会指向错误区间（7773~7805 而不是 NAT 映射端口）。
+	if port := addr.Port(); port != 0 && !addr.Addr().IsPrivate() {
+		p.lastPort.Store(uint32(port))
+	}
+	{
+		isKeep := len(inner) > 0 && inner[0] == proto.InnerKeep
+		isPong := len(inner) > 0 && inner[0] == proto.InnerPong
+		isPing := len(inner) > 0 && inner[0] == proto.InnerPing
+		// PUNCH/KEEP/PING 都是对端单方面发出的探测包，只证明"它→我"单向可达，
+		// 不能证明"我→它"通。旧逻辑把 PING 当普通数据包：对端每 2 秒向全部候选
+		// 发 PING，收到后按静态分数把 active 切到私网/历史地址；该地址单向可达时
+		// ACK 全发进黑洞、TCP 掉到几十 KB/s，几秒后才切回，形成"降速→慢慢恢复"
+		// 循环。现在只有 PONG（我主动探测的回包，双向铁证）和真实数据包能接管
+		// active，探测包只加入候选列表。
+		isCtl := typ == proto.TypePunch || isKeep || isPing
+		// 快路径：绝大多数数据来自当前活跃地址，不需要拿 n.mu，也不打分。
+		act, _ := p.activeFast.Load().(netip.AddrPort)
+		if !isCtl && act.IsValid() && act == addr {
+			p.activeSeen.Store(nowNano)
+			p.lastRecv.Store(nowNano)
+		} else {
+			n.mu.Lock()
+			// 对方从新的源端口回连（打洞 / peer-reflexive 地址），把它加入候选。
+			if isCtl {
+				n.addCandidateLocked(p, addr)
+			}
+			// PONG 与真实数据都能证明"我发出去、它回了"，用于清除无回包降级。
+			// 必须放在打分之前：刚恢复的地址要立刻拿回原本的优先级。
+			if !isCtl || isPong {
 				n.noteAliveLocked(p, addr, now)
 			}
-		case isPong:
-			// PONG 是我主动 ping 的回包，双向必然可达，最高优先级锁定
-			switchTo = true
-		case isCtl:
-			// 探测包不接管 active，只入候选表
-		case now.Sub(time.Unix(0, p.activeSeen.Load())) > 3*time.Second:
-			// 当前 active 超过 3 秒没有真正回包说明是黑洞，无条件切到
-			// 实际回包的地址，哪怕它分数更低。
-			switchTo = true
-		default:
-			// 当前路径健康时，更优地址才允许接管，避免来回抖动。
-			// 打分只在冷路径且确实需要比较时做，不再每包遍历网段缓存。
-			switchTo = n.scoreForLocked(p, addr, now) > p.activeScore
+			prev := p.active
+			prevHad := p.hasActive
+			switchTo := false
+			switch {
+			case !p.hasActive:
+				// 只有真实数据或 PONG 才建立 active，避免单向探测包锁定路径。
+				switchTo = !isCtl || isPong
+			case addr == p.active:
+				// PONG / Keep 也必须刷新活跃计时：否则空闲 3 秒后 sendInner
+				// 会把健康路径当黑洞，持续向全部候选发散。
+				if !isCtl || isPong || isKeep {
+					p.activeSeen.Store(nowNano)
+				}
+				// 只有证明双向可达的 PONG / 真实数据才清除降级标记。
+				if !isCtl || isPong {
+					n.noteAliveLocked(p, addr, now)
+				}
+			case isPong:
+				// PONG 证明双向可达，但不能让随机扫描命中的一次性映射
+				// 无条件顶替健康且分数更高的路径。
+				stale := now.Sub(time.Unix(0, p.activeSeen.Load())) > 3*time.Second
+				switchTo = stale || n.scoreForLocked(p, addr, now) > p.activeScore
+			case isCtl:
+				// 探测包不接管 active，只入候选表
+			case now.Sub(time.Unix(0, p.activeSeen.Load())) > 3*time.Second:
+				// 当前 active 超过 3 秒没有真正回包说明是黑洞，无条件切到
+				// 实际回包的地址，哪怕它分数更低。
+				switchTo = true
+			default:
+				// 当前路径健康时，更优地址才允许接管，避免来回抖动。
+				// 打分只在冷路径且确实需要比较时做，不再每包遍历网段缓存。
+				switchTo = n.scoreForLocked(p, addr, now) > p.activeScore
+			}
+			if switchTo {
+				p.active = addr
+				p.activeScore = n.scoreForLocked(p, addr, now)
+				p.hasActive = true
+				p.activeSeen.Store(nowNano)
+				p.activeFast.Store(addr)
+			}
+			if (!prevHad || prev != p.active) && now.Sub(time.Unix(0, p.lastSwLog.Load())) > 30*time.Second {
+				p.lastSwLog.Store(nowNano)
+				n.log.Printf("与 %s (%s) 建立 UDP 直连: %s", p.Name, p.IDString(), p.active)
+			}
+			p.lastRecv.Store(nowNano)
+			n.mu.Unlock()
 		}
-		if switchTo {
-			p.active = addr
-			p.activeScore = n.scoreForLocked(p, addr, now)
-			p.hasActive = true
-			p.activeSeen.Store(nowNano)
-			p.activeFast.Store(addr)
-		}
-		if (!prevHad || prev != p.active) && now.Sub(time.Unix(0, p.lastSwLog.Load())) > 30*time.Second {
-			p.lastSwLog.Store(nowNano)
-			n.log.Printf("与 %s (%s) 建立 UDP 直连: %s", p.Name, p.IDString(), p.active)
-		}
-		p.lastRecv.Store(nowNano)
-		n.mu.Unlock()
 	}
 	if len(inner) == 0 {
 		return
@@ -1303,6 +1405,14 @@ func (n *Node) tunLauncher() {
 		n.log.Printf("打开 TUN 失败: %v（将以代理模式继续运行）", err)
 		n.setErr("tun: " + err.Error())
 		return
+	}
+	// tun.Open 内部有重试和系统命令调用，关停可能落在这一窗口。
+	// 此时必须立刻关闭刚打开的设备，否则 dev.Read 会成为永不退出的 goroutine。
+	select {
+	case <-n.stop:
+		dev.Close()
+		return
+	default:
 	}
 	n.mu.Lock()
 	n.tunDev = dev
@@ -1423,7 +1533,6 @@ func (n *Node) punchLoop() {
 			n.mu.RLock()
 			for _, p := range n.peers {
 				if !p.hasActive {
-					// 有节点没直连时 1 秒一轮：既发传统 punch，也做一轮端口预测扫描。
 					interval = 1 * time.Second
 					break
 				}
@@ -1544,7 +1653,7 @@ func (n *Node) punchAll() {
 // 打满 40 秒后冷却 25 秒，不会长时间持续扫描。
 const (
 	scanBatch     = 96               // 每轮探测端口数
-	scanPredict   = 16               // 以观测端口为中心做 ±N 精确预测
+	scanPredict   = 32               // 以观测端口为中心做 ±N 精确预测
 	scanIdleAfter = 8 * time.Second  // 双向静默超过这个时间才启用扫描
 	scanRunFor    = 40 * time.Second // 单次连续扫描时长
 	scanCooldown  = 25 * time.Second // 扫描窗口结束后的冷却时长
@@ -1600,7 +1709,8 @@ func (n *Node) scanPeer(p *Peer, cands []netip.AddrPort, sess *proto.Session, no
 	}
 
 	n.mu.Lock()
-	if p.scanStart.IsZero() || now.Sub(p.scanStart) > scanRunFor+scanCooldown {
+	cycle := scanRunFor + scanCooldown
+	if p.scanStart.IsZero() || now.Sub(p.scanStart) > cycle {
 		p.scanStart = now
 		p.scanRound = 0
 	}
@@ -1623,13 +1733,17 @@ func (n *Node) scanPeer(p *Peer, cands []netip.AddrPort, sess *proto.Session, no
 	if err != nil {
 		return
 	}
+	// 基线端口优先用对端最近一次打进来的真实源端口：它代表对端 NAT 刚刚
+	// 分配出来的端口，围绕它做递增预测比围绕服务端记录的旧映射准得多。
+	base := pub[0].Port()
+	if v := p.lastPort.Load(); v >= 1024 && v <= 65535 {
+		base = uint16(v)
+	}
 	// 同一个加密包可以复用到多个目标端口：外层 UDP 目标不参与认证，
 	// 对端解密后按**来源地址**识别路径，这正是 peer-reflexive 的基础。
-	for i, port := range predictPorts(pub[0].Port()) {
-		dst := pub[0].Addr()
-		if len(pub) > 1 && i%2 == 1 {
-			dst = pub[1].Addr()
-		}
+	for i, port := range predictPorts(base) {
+		// 有多个公网候选时按包轮换目标 IP，保证每条出口都能被扫到。
+		dst := pub[i%len(pub)].Addr()
 		_ = n.udpWrite(pkt, netip.AddrPortFrom(dst, port))
 	}
 }
@@ -1713,12 +1827,16 @@ func (n *Node) Snapshot() Status {
 	}
 	n.mu.RLock()
 	for _, p := range n.peers {
+		sinceActive := time.Duration(1 << 62)
+		if v := p.activeSeen.Load(); v > 0 {
+			sinceActive = time.Since(time.Unix(0, v))
+		}
 		ps := PeerStatus{
 			ID:       p.IDString(),
 			Name:     p.Name,
 			IP:       p.IP.String(),
 			Platform: p.Platform,
-			Direct:   p.hasActive && time.Since(time.Unix(0, p.lastRecv.Load())) < 15*time.Second,
+			Direct:   p.hasActive && sinceActive < 15*time.Second,
 			RTTms:    p.rtt.Milliseconds(),
 			Online:   p.online,
 		}
@@ -1821,6 +1939,11 @@ func (n *Node) blockedIPv4(ip []byte) bool {
 	}
 	ihl := int(ip[0]&0x0f) * 4
 	if ihl < 20 || len(ip) < ihl {
+		return false
+	}
+	// 非首片没有 TCP/UDP 头，按端口解析会误判或漏判；直接放行。
+	frag := uint16(ip[6])<<8 | uint16(ip[7])
+	if frag&0x3fff != 0 {
 		return false
 	}
 	return n.blockedTUNPort(ip[9], ip, ihl, len(ip))
