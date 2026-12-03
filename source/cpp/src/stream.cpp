@@ -177,7 +177,14 @@ bool Stream::expired(uint64_t now) const {
     return now - lastActivity_ > 3600000;
 }
 
-Mux::Mux(SendFn send, DialFn dial) : send_(std::move(send)), dial_(std::move(dial)) {}
+Mux::Mux(SendFn send, DialFn dial) : send_(std::move(send)), dial_(std::move(dial)) {
+    std::thread([this]() { background(); }).detach();
+}
+Mux::~Mux() { stop_.store(true); }
+void Mux::remove(uint32_t id) {
+    std::lock_guard<std::mutex> lk(m_);
+    streams_.erase(id);
+}
 
 void Mux::sendFrame(uint8_t sub, uint32_t id, const uint8_t* payload, size_t n) {
     std::vector<uint8_t> f;
@@ -229,9 +236,12 @@ void Mux::handle(const uint8_t* f, size_t n) {
         s->onOpenOK();
         uint16_t zero = 0;
         sendFrame(2, id, (const uint8_t*)&zero, 2);
-        std::thread([s, local]() { s->pump(local); }).detach();
-        std::lock_guard<std::mutex> lk(m_);
-        streams_.erase(id);
+        std::thread([s, local, this, id]() {
+            s->pump(local);
+            shutdown(local, SD_BOTH);
+            closesocket(local);
+            remove(id);
+        }).detach();
         return;
     }
     std::shared_ptr<Stream> s;
@@ -254,8 +264,9 @@ void Mux::handle(const uint8_t* f, size_t n) {
 }
 
 void Mux::background() {
-    while (true) {
+    while (!stop_.load()) {
         Sleep(100);
+        if (stop_.load()) break;
         uint64_t now = nowMs();
         std::vector<std::shared_ptr<Stream>> all;
         {
