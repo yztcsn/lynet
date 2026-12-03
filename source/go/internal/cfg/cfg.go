@@ -2,6 +2,7 @@
 package cfg
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
@@ -195,8 +196,15 @@ func LoadOrCreateIdentity(dataDir string) (*Identity, *ecdh.PrivateKey, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// 身份文件完整性：公钥必须是由该私钥推导出的那个，否则节点间无法建立会话。
+	pub := priv.PublicKey().Bytes()
 	if id.PubKey == "" {
-		id.PubKey = base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes())
+		id.PubKey = base64.StdEncoding.EncodeToString(pub)
+	} else {
+		stored, err := base64.StdEncoding.DecodeString(id.PubKey)
+		if err != nil || !bytes.Equal(stored, pub) {
+			return nil, nil, fmt.Errorf("身份文件损坏：公钥与私钥不匹配")
+		}
 	}
 	return &id, priv, nil
 }
