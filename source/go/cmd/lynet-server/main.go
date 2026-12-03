@@ -31,7 +31,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.10"
+const Version = "1.0.11"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -96,6 +96,11 @@ type server struct {
 	adv    string
 	lg     *log.Logger
 	admin  *adminAccount
+
+	// wantPunch 记录"谁想在会合时隙和谁打洞"：from ID -> to ID -> 最近请求时刻（Unix 秒）。
+	// 纯内存、不持久化：打洞是即时需求，服务重启后客户端下一轮心跳会重新上报。
+	// 受 s.mu 保护。TTL 略大于两个同步周期，过期请求自动清理。
+	wantPunch map[string]map[string]int64
 }
 
 func main() {
@@ -145,7 +150,7 @@ func main() {
 		lg.Fatalf("cidr 非法: 必须是 IPv4 且掩码位数在 8-30 之间（当前 %s）", cfg.CIDR)
 	}
 
-	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}}}
+	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}}, wantPunch: map[string]map[string]int64{}}
 	s.load()
 	s.adv = cfg.Advertise
 	if s.adv == "" {
@@ -412,6 +417,35 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	// 让对称 NAT 两端几乎同时打开映射，提高纯 P2P 打洞命中率。
 	rendezvousAt := (now/10 + 1) * 10
 	resp := model.SyncResp{IP: ns.IP, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Now: now, RendezvousAt: rendezvousAt}
+	// 记录本节点上报的"未直连对端"，并清理过期请求（TTL 40 秒，约两个同步周期）。
+	if s.wantPunch == nil {
+		s.wantPunch = map[string]map[string]int64{}
+	}
+	for from, m := range s.wantPunch {
+		for to, ts := range m {
+			if now-ts > 40 {
+				delete(m, to)
+			}
+		}
+		if len(m) == 0 {
+			delete(s.wantPunch, from)
+		}
+	}
+	for _, to := range req.Unconnected {
+		if to == req.ID {
+			continue
+		}
+		if other := s.st.Nodes[to]; other == nil || other.Banned {
+			continue
+		}
+		if s.wantPunch[req.ID] == nil {
+			s.wantPunch[req.ID] = map[string]int64{}
+		}
+		s.wantPunch[req.ID][to] = now
+	}
+	// 为每个"互相想连"的节点对生成定向打洞任务：A 想连 B 时，A 和 B 都会
+	// 收到指向对方的 hint（同一 At 时刻 + 服务端最新观测地址），双方同时发包。
+	resp.PunchHints = s.punchHintsLocked(req.ID, rendezvousAt)
 	for id, other := range s.st.Nodes {
 		if id == req.ID {
 			continue
@@ -440,6 +474,63 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	s.mu.Unlock()
 	sort.Slice(resp.Peers, func(i, j int) bool { return resp.Peers[i].ID < resp.Peers[j].ID })
 	writeJSON(w, resp)
+}
+
+// punchHintsLocked 为 self 计算定向打洞任务。调用方须持有 s.mu。
+// 覆盖两个方向：self 上报未直连的对端（self→other），以及别人上报未直连
+// self（other→self）。两种情况都要让双方在同一 at 时刻互打，所以给双方的
+// hint 指向彼此，并附带服务端最新观测到的公网地址（比本地缓存更准）。
+func (s *server) punchHintsLocked(self string, at int64) []model.PunchHint {
+	wanted := map[string]bool{} // self 想连的（self→other）
+	for to := range s.wantPunch[self] {
+		if other := s.st.Nodes[to]; other != nil && !other.Banned && nodeOnline(other, time.Now().Unix()) {
+			wanted[to] = true
+		}
+	}
+	incoming := map[string]bool{} // 想连 self 的（other→self）
+	for from, m := range s.wantPunch {
+		if from == self || m[self] == 0 {
+			continue
+		}
+		if other := s.st.Nodes[from]; other != nil && !other.Banned && nodeOnline(other, time.Now().Unix()) {
+			incoming[from] = true
+		}
+	}
+	targets := make([]string, 0, len(wanted)+len(incoming))
+	seen := map[string]bool{}
+	for id := range wanted {
+		if !seen[id] {
+			seen[id] = true
+			targets = append(targets, id)
+		}
+	}
+	for id := range incoming {
+		if !seen[id] {
+			seen[id] = true
+			targets = append(targets, id)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	out := make([]model.PunchHint, 0, len(targets))
+	for _, id := range targets {
+		other := s.st.Nodes[id]
+		h := model.PunchHint{TargetID: id, At: at}
+		// 服务端最近观测到的公网地址优先（IPv4 与 IPv6 都给，客户端自行选择可用族）。
+		if other.Observed != "" && now-other.ObservedAt < 120 {
+			h.Endpoints = append(h.Endpoints, other.Observed)
+		}
+		if other.ObservedV6 != "" && now-other.ObservedAt < 120 {
+			h.Endpoints = append(h.Endpoints, other.ObservedV6)
+		}
+		if len(h.Endpoints) == 0 {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 // handleDeregister 节点主动退出网络：删除节点并释放租约，地址立刻回到池子。
