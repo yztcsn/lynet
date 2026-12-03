@@ -56,6 +56,12 @@ func primaryPhysicalInterface(tunnelPrefix netip.Prefix, tunnelIface string) uin
 		if tunnelIface != "" && ifc.Name == tunnelIface {
 			continue
 		}
+		// ZeroTier/Docker/Hyper-V 等 overlay 网卡也可能排在物理网卡之前；
+		// 绑定到它们会让服务端观测到错误的公网地址，甚至形成两个 overlay
+		// 互相承载的流量环路。
+		if isVirtualIface(ifc.Name) {
+			continue
+		}
 		for _, a := range ifcsAddrs(ifc) {
 			ip, ok := netip.AddrFromSlice(a.To4())
 			if !ok || !ip.IsValid() || ip.IsLoopback() {
