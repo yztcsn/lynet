@@ -35,11 +35,11 @@ lynet 是一个**纯 P2P 的异地虚拟局域网**工具。它用 TUN 虚拟网
 
 1. 下载本仓库 `client/windows-go-headless/`（无界面版）、`client/windows-cpp/`（C++ 版）或 `client/linux/`（Linux）整个目录；
 2. 右键 `install.bat` → **以管理员身份运行**；
-3. 脚本内置服务器地址 `47.108.48.69:7788`，会自动向服务端领取网络密钥、生成节点配置、创建名为 `lynet` 的虚拟网卡并分配 `10.88.x.y`，然后注册开机自启。
+3. 脚本内置服务器地址 `YOUR_SERVER_IP:7788`，会自动向服务端领取网络密钥、生成节点配置、创建名为 `lynet` 的虚拟网卡并分配 `10.88.x.y`，然后注册开机自启。
 
 > 想换服务器？只需改 `install.bat` 顶部这一行：
 > ```bat
-> set "SERVER=47.108.48.69:7788"
+> set "SERVER=YOUR_SERVER_IP:7788"
 > ```
 
 ### 2. 验证
@@ -102,7 +102,7 @@ lynet restart    # 重启客户端
 
 ```bash
 cd client/linux
-sudo bash install.sh client -s 47.108.48.69:7788   # 默认作者心跳服务器，密钥自动领取
+sudo bash install.sh client -s YOUR_SERVER_IP:7788   # 默认作者心跳服务器，密钥自动领取
 # 自建服务端且关闭 open_join 时：
 sudo bash install.sh client -s <你的服务器IP> -k <密钥>
 ```
