@@ -32,7 +32,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.10"
+const Version = "1.0.11"
 
 // Peer 是一个对端节点。
 type Peer struct {
@@ -121,6 +121,7 @@ type Node struct {
 	lastSync     atomic.Int64
 	rendezvousAt atomic.Int64 // 服务端下发的下一个全局会合时刻（Unix 秒）
 	lastRendez   atomic.Int64 // 本节点上次执行会合脉冲的时刻，避免同一时隙重复触发
+	punchHints   atomic.Value // []model.PunchHint，服务端下发的定向打洞任务
 	lastErr      atomic.Value // string
 
 	// 统计：用于定位丢包/性能瓶颈
@@ -536,6 +537,7 @@ func (n *Node) sync() error {
 		PubKey:         base64.StdEncoding.EncodeToString(n.pub),
 		UDPPort:        int(n.localPort.Load()),
 		LocalEndpoints: n.localEndpoints(),
+		Unconnected:    n.unconnectedIDs(),
 	}
 	var resp model.SyncResp
 	if err := n.httpDo("/api/sync", &req, &resp); err != nil {
@@ -555,8 +557,27 @@ func (n *Node) sync() error {
 	if resp.RendezvousAt > 0 {
 		n.rendezvousAt.Store(resp.RendezvousAt)
 	}
+	// 服务端为未直连节点对计算的定向打洞任务：存下来交给 rendezvousLoop
+	// 在对齐时刻执行（比 applySync 的普通候选突发更精准）。
+	if resp.PunchHints != nil {
+		n.punchHints.Store(resp.PunchHints)
+	}
 	n.applySync(resp.Peers)
 	return nil
+}
+
+// unconnectedIDs 返回当前在线但尚未直连的对端 ID（hex）。
+// 服务端据此把双方拉进同一个会合时隙做定向互打。
+func (n *Node) unconnectedIDs() []string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	out := make([]string, 0, len(n.peers))
+	for id, p := range n.peers {
+		if p.online && !p.hasActive {
+			out = append(out, hex.EncodeToString(id[:]))
+		}
+	}
+	return out
 }
 
 func (n *Node) applySync(list []model.PeerInfo) {
@@ -1065,6 +1086,7 @@ func (n *Node) rendezvousLoop() {
 			}
 			n.lastRendez.Store(at)
 			n.punchRendezvous()
+			n.punchDirected(at)
 		}
 	}
 }
@@ -1118,6 +1140,85 @@ func (n *Node) punchRendezvous() {
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
+	}
+}
+
+// punchDirected 在会合时隙对服务端指定的"互相想连"节点做定向突发打洞。
+// 与 punchRendezvous 的区别：这里用服务端刚观测到的实时公网地址（hint.Endpoints），
+// 而不是本地可能过时/被 overlay 过滤掉的候选，且只针对确实连不上的对端。
+// 双方在同一 at 时刻收到指向彼此的 hint，同时发包即可撞开对称 NAT 的过滤规则。
+func (n *Node) punchDirected(at int64) {
+	raw := n.punchHints.Load()
+	if raw == nil {
+		return
+	}
+	hints, _ := raw.([]model.PunchHint)
+	if len(hints) == 0 {
+		return
+	}
+	caps := []string{proto.KeepFastToken}
+	if n.Cfg.RawMode {
+		caps = append(caps, proto.KeepRawToken)
+	}
+	keep := proto.EncodeKeep(append(n.localEndpoints(), caps...))
+	for _, h := range hints {
+		if h.At != at || len(h.Endpoints) == 0 {
+			continue
+		}
+		idBytes, err := hex.DecodeString(h.TargetID)
+		if err != nil || len(idBytes) != 8 {
+			continue
+		}
+		var id [8]byte
+		copy(id[:], idBytes)
+		n.mu.RLock()
+		p := n.peers[id]
+		n.mu.RUnlock()
+		if p == nil || p.hasActive {
+			continue // 已直连则无需定向打洞
+		}
+		sess, err := n.session(p)
+		if err != nil {
+			continue
+		}
+		pkt, err := n.sealFor(p, sess, proto.TypePunch, append([]byte{proto.InnerKeep}, keep...), nil)
+		if err != nil {
+			continue
+		}
+		ping := make([]byte, 9)
+		ping[0] = proto.InnerPing
+		binaryPutU64(ping[1:], uint64(time.Now().UnixNano()))
+		px, err := n.sealFor(p, sess, proto.TypeData, ping, nil)
+		if err != nil {
+			continue
+		}
+		// 服务端下发的地址也要过一遍 exclusion，防止把 overlay 地址当公网端点。
+		var eps []netip.AddrPort
+		for _, e := range h.Endpoints {
+			ap, err := netip.ParseAddrPort(e)
+			if err != nil || !ap.IsValid() || ap.Port() == 0 {
+				continue
+			}
+			if n.isExcludedIP(ap.Addr()) || n.isVirtualIP(ap.Addr()) {
+				continue
+			}
+			eps = append(eps, ap)
+		}
+		if len(eps) == 0 {
+			continue
+		}
+		for i := 0; i < 4; i++ {
+			for _, ep := range eps {
+				_ = n.udpWrite(pkt, ep)
+				_ = n.udpWrite(px, ep)
+			}
+			select {
+			case <-n.stop:
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		n.log.Printf("定向打洞 %s：向服务端下发地址 %v 突发 4 轮", p.Name, eps)
 	}
 }
 
