@@ -31,6 +31,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <set>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
@@ -115,7 +116,6 @@ static Config loadConfig() {
         if (j.has("lan_networks")) for (auto& v : j.get("lan_networks").arr) if (v.type == Json::Str) c.lanNetworks.push_back(v.s);
         if (!j.has("blocked_ports")) c.blockedPorts.push_back(9993);
     }
-    if (c.blockedPorts.empty()) c.blockedPorts.push_back(9993);
     return c;
 }
 
@@ -178,7 +178,17 @@ static Identity loadIdentity() {
     return id;
 }
 
-static string httpPost(const string& server, const string& path, const string& body, const string& secret) {
+static uint64_t nowMs() { return GetTickCount64(); }
+static string isoNowFrom(uint64_t ms) {
+    time_t t = (time_t)(ms / 1000);
+    struct tm tm = {}; localtime_s(&tm, &t);
+    char b[64]; strftime(b, sizeof(b), "%Y-%m-%dT%H:%M:%S", &tm);
+    return string(b);
+}
+static string isoNow() { return isoNowFrom(nowMs()); }
+
+static string httpPost(const string& server, const string& path, const string& body, const string& secret,
+                       const string& token = "") {
     string host = server, portStr = "7788";
     size_t colon = server.find(':');
     if (colon != string::npos) { host = server.substr(0, colon); portStr = server.substr(colon + 1); }
@@ -196,6 +206,10 @@ static string httpPost(const string& server, const string& path, const string& b
     if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return ""; }
     wstring hdr = L"Content-Type: application/json\r\nX-Lynet-Secret: ";
     hdr += wstring(secret.begin(), secret.end());
+    if (!token.empty()) {
+        hdr += L"\r\nX-Lynet-Token: ";
+        hdr += wstring(token.begin(), token.end());
+    }
     WinHttpAddRequestHeaders(req, hdr.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     WinHttpSendRequest(req, NULL, 0, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0);
     WinHttpReceiveResponse(req, NULL);
@@ -237,6 +251,9 @@ struct Peer {
     // 激进打洞的扫描窗口状态（受 g_peerMu 保护）
     uint64_t scanStart = 0;
     int scanRound = 0;
+    // 对端最近一次打进来的源端口：对称 NAT 每换目标就重新分配端口（通常 +1
+    // 递增），这是预测它"分配给我们"的端口的最佳基线。
+    uint32_t lastPort = 0;
     uint64_t rttMs = 0;
     bool online = false;
 };
@@ -245,6 +262,7 @@ static Config g_cfg;
 static Identity g_id;
 static SOCKET g_udp = INVALID_SOCKET;
 static string g_token, g_ip = "10.88.0.7", g_cidr = "10.88.0.0/16", g_serverUdp;
+static string g_lastSync, g_lastError;
 static recursive_mutex g_peerMu;
 static map<string, Peer> g_peers;
 // g_peers 只插入不删除，std::map 节点地址稳定，锁外持有 Peer* 是安全的。
@@ -285,7 +303,10 @@ static string keyOf(const uint8_t id[8]) { return string((const char*)id, 8); }
 
 static void deriveKey(Peer& p) {
     uint8_t shared[32];
-    x25519ScalarMult(shared, g_id.priv, p.pub);
+    if (!x25519ScalarMult(shared, g_id.priv, p.pub)) {
+        memset(p.key, 0, 32); memset(p.fastKey, 0, 32); memset(p.mask, 0, 20);
+        memset(shared, 0, 32);
+    }
     uint8_t salt[16];
     if (memcmp(g_id.id, p.id, 8) < 0) { memcpy(salt, g_id.id, 8); memcpy(salt + 8, p.id, 8); }
     else { memcpy(salt, p.id, 8); memcpy(salt + 8, g_id.id, 8); }
@@ -616,6 +637,8 @@ static void seal(Peer& p, int typ, const vector<uint8_t>& inner, vector<uint8_t>
     memcpy(&out[32 + inner.size()], tag, 16);
 }
 
+
+
 // udpSendSafe 是所有节点间封包的唯一出口：硬拦截发往虚拟网段的封包。
 // 这类包会被系统路由回本机 Wintun 网卡，又被 TUN 读循环二次封装，
 // 形成自激环路并瞬间打满上行带宽（实测 600~700Mbps）。
@@ -645,8 +668,10 @@ static void sendToPeer(Peer& p, int typ, const vector<uint8_t>& inner) {
     }
     // 冷路径：未直连或 active 超过 3 秒无回包（黑洞）才向所有候选发散，
     // 此时才需要锁保护 cands 的遍历。
-    lock_guard<recursive_mutex> lk(g_peerMu);
-    for (auto& a : p.cands) udpSendSafe(a, pkt.data(), (int)pkt.size());
+    {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        for (auto& a : p.cands) udpSendSafe(a, pkt.data(), (int)pkt.size());
+    }
 }
 
 static string encodeKeep(const vector<string>& items) {
@@ -848,6 +873,17 @@ static void handleInner(Peer& p, const uint8_t* inner, size_t n, const sockaddr_
     }
 }
 
+// parseEndpoint 解析 "a.b.c.d:port"。
+static bool parseEndpoint(const string& s, sockaddr_in& out) {
+    size_t c = s.rfind(':');
+    if (c == string::npos || c == 0) return false;
+    out = {};
+    out.sin_family = AF_INET;
+    out.sin_port = htons((unsigned short)atoi(s.substr(c + 1).c_str()));
+    out.sin_addr.S_un.S_addr = inet_addr(s.substr(0, c).c_str());
+    return out.sin_addr.S_un.S_addr != INADDR_NONE;
+}
+
 static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) {
     if (n < 24) return;
     // 源地址落在虚拟网段内，说明是隧道自身报文被路由回来的产物，
@@ -895,6 +931,8 @@ static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) 
     }
 
     uint64_t now = GetTickCount64();
+    // 记录对端最近的真实源端口，供端口预测扫描当基线。
+    if (from.sin_port) astore32(pp->lastPort, (uint32_t)ntohs(from.sin_port));
     bool isKeep = !inner.empty() && inner[0] == INNER_KEEP;
     bool isPong = !inner.empty() && inner[0] == INNER_PONG;
     bool isPing = !inner.empty() && inner[0] == INNER_PING;
@@ -1020,14 +1058,14 @@ static void udpLoop() {
 // 的映射，回包也会被自己的 NAT 当成新连接丢掉。
 //
 // 纯 P2P 下只能把对端端口扫出来，并且双方同时扫：
-//   1. 端口预测：家用/企业 NAT 常按 +1、+2 递增分配，围绕观测端口探测 ±8；
+//   1. 端口预测：家用/企业 NAT 常按 +1、+2 递增分配，围绕观测端口探测 ±16；
 //   2. 随机扫描：其余配额在 1024..65535 均匀取样，双方同时扫描构成生日悖论，
 //      端口撞上的概率随时间快速累积；
 //   3. peer-reflexive 回包：PONG 必须回到包的来源地址（见 replyTo），
 //      否则扫描方永远收不到确认。
 // 带宽约 96 包/秒/对端（每包 ~40 字节），打满 40 秒后冷却 25 秒。
 static const int SCAN_BATCH = 96;
-static const int SCAN_PREDICT = 16;
+static const int SCAN_PREDICT = 32;
 static const uint64_t SCAN_IDLE_AFTER = 8000;
 static const uint64_t SCAN_RUN_FOR = 40000;
 static const uint64_t SCAN_COOLDOWN = 25000;
@@ -1074,7 +1112,8 @@ static void scanPeer(const string& key, Peer& snap, const vector<sockaddr_in>& c
         if (seen && now - seen < SCAN_IDLE_AFTER) return; // 双向链路正常，不扫
         // 还没收到过对端任何包时先不扫：开局高频互打需要上行队列余量。
         if (aload(p.lastRecv) == 0) return;
-        if (!p.scanStart || now - p.scanStart > SCAN_RUN_FOR + SCAN_COOLDOWN) {
+        uint64_t cycle = SCAN_RUN_FOR + SCAN_COOLDOWN;
+        if (!p.scanStart || now - p.scanStart > cycle) {
             p.scanStart = now;
             p.scanRound = 0;
         }
@@ -1093,12 +1132,16 @@ static void scanPeer(const string& key, Peer& snap, const vector<sockaddr_in>& c
     vector<uint8_t> pkt;
     seal(snap, TYPE_DATA, ping, pkt);
 
+    // 基线端口优先用对端最近一次打进来的真实源端口：它代表对端 NAT 刚分配
+    // 出来的端口，围绕它做递增预测比围绕服务端记录的旧映射准得多。
+    uint16_t base = ntohs(pub[0].sin_port);
+    if (snap.lastPort >= 1024 && snap.lastPort <= 65535) base = (uint16_t)snap.lastPort;
     // 同一个加密包可复用到多个目标端口：UDP 目标地址不参与认证，
     // 对端按**来源地址**识别路径，这正是 peer-reflexive 的基础。
-    auto ports = predictPorts(ntohs(pub[0].sin_port));
+    auto ports = predictPorts(base);
     for (size_t i = 0; i < ports.size(); i++) {
-        sockaddr_in dst = pub[0];
-        if (pub.size() > 1 && (i % 2)) dst = pub[1];
+        // 多个公网候选时按包轮换目标 IP，保证每条出口都能被扫到。
+        sockaddr_in dst = pub[i % pub.size()];
         dst.sin_port = htons(ports[i]);
         udpSendSafe(dst, pkt.data(), (int)pkt.size());
     }
@@ -1230,8 +1273,12 @@ static bool doRegister() {
     ostringstream body;
     body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
          << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
-         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.2\"}";
-    string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret);
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.6\"}";
+    string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
+    if (!g_token.empty() && resp.find("error") != string::npos) {
+        g_token.clear();
+        resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
+    }
     JsonParser jp(resp); Json j = jp.parse();
     g_token = j.str("token");
     if (!j.str("ip").empty()) g_ip = j.str("ip");
@@ -1291,7 +1338,7 @@ static void syncLoop() {
              << "\",\"name\":\"" << jsonEscape(g_cfg.name) << "\",\"platform\":\"windows\",\"pubkey\":\""
              << base64Encode(g_id.pub,32) << "\",\"udp_port\":" << g_cfg.listen
              << ",\"local_endpoints\":" << ep.str() << "}";
-        string resp = httpPost(g_cfg.server, "/api/sync", body.str(), g_cfg.secret);
+        string resp = httpPost(g_cfg.server, "/api/sync", body.str(), g_cfg.secret, g_token);
         JsonParser jp(resp); Json j = jp.parse();
         if (!j.str("error").empty()) {
             printf("[sync] %s, re-register\n", j.str("error").c_str());
@@ -1299,15 +1346,28 @@ static void syncLoop() {
         } else {
             applyNet(j.str("ip"), j.str("cidr"));
             g_serverUdp = j.str("server_udp");
+            g_lastSync = isoNow();
+            g_lastError.clear();
+            set<string> seen;
             lock_guard<recursive_mutex> lk(g_peerMu);
             for (auto& jp2 : j.get("peers").arr) {
                 string sid = jp2.str("id");
                 uint8_t id[8];
                 if (sid.size() != 16 || !hexDecode(sid, id, 8)) continue;
                 if (memcmp(id, g_id.id, 8) == 0) continue;
-                Peer& p = g_peers[keyOf(id)];
+                string key = keyOf(id);
+                seen.insert(key);
+                Peer& p = g_peers[key];
                 memcpy(p.id, id, 8);
-                base64Decode(jp2.str("pubkey"), p.pub, 32);
+                uint8_t newPub[32] = {0};
+                string pubStr = jp2.str("pubkey");
+                if (pubStr.size() != 44 || !base64Decode(pubStr, newPub, 32)) continue;
+                if (memcmp(newPub, p.pub, 32) != 0) {
+                    memset(p.key, 0, 32); memset(p.fastKey, 0, 32); memset(p.mask, 0, 20);
+                    p.rawOK = false; p.fastOK = false;
+                    p.activeKey = 0; p.hasActive = false;
+                    memcpy(p.pub, newPub, 32);
+                }
                 p.ip = ipToUint(jp2.str("ip"));
                 p.name = jp2.str("name");
                 p.platform = jp2.str("platform");
@@ -1326,6 +1386,9 @@ static void syncLoop() {
                         if (!exists && p.cands.size() < 16) p.cands.push_back(a);
                     }
                 }
+            }
+            for (auto it = g_peers.begin(); it != g_peers.end();) {
+                if (!seen.count(it->first)) it = g_peers.erase(it); else ++it;
             }
         }
         // 每次 sync 都立刻向服务端 UDP 端口报到，否则对端要等下一次 10 秒
@@ -1510,30 +1573,36 @@ static string jsonEscCtl(const string& s) {
 
 string statusJson() {
     ostringstream o;
-    o << "{\"updated\":\"" << jsonEscCtl("") << "\",\"node_id\":\"" << hexEncode(g_id.id,8)
+    o << "{\"updated\":\"" << jsonEscCtl(g_lastSync) << "\",\"node_id\":\"" << hexEncode(g_id.id,8)
       << "\",\"name\":\"" << jsonEscCtl(g_cfg.name) << "\",\"virtual_ip\":\"" << g_ip
       << "\",\"cidr\":\"" << g_cidr << "\",\"mode\":\"" << g_cfg.mode
       << "\",\"server\":\"" << jsonEscCtl(g_cfg.server) << "\",\"server_connected\":"
-      << (g_token.empty() ? "false" : "true") << ",\"last_sync\":\"\",\"last_error\":\"\",\"peers\":[";
+      << (g_token.empty() ? "false" : "true") << ",\"last_sync\":\"" << jsonEscCtl(g_lastSync)
+      << "\",\"last_error\":\"" << jsonEscCtl(g_lastError) << "\",\"peers\":[";
     lock_guard<recursive_mutex> lk(g_peerMu);
     bool first = true;
     for (auto& kv : g_peers) {
         Peer& p = kv.second;
         if (!first) o << ",";
         first = false;
-        char ipbuf[32];
+        char ipbuf[64];
         struct in_addr ia; ia.S_un.S_addr = p.ip;
+        inet_ntop(AF_INET, &ia, ipbuf, sizeof(ipbuf));
+        uint64_t seen = aload(p.lastRecv);
+        bool fresh = aloadb(p.hasActive) && seen && (nowMs() - seen) < 15000;
         o << "{\"id\":\"" << hexEncode(p.id,8) << "\",\"name\":\"" << jsonEscCtl(p.name)
-          << "\",\"ip\":\"" << inet_ntoa(ia) << "\",\"platform\":\"" << jsonEscCtl(p.platform) << "\",\"direct\":"
-          << (aloadb(p.hasActive) ? "true" : "false") << ",\"endpoint\":\""
+          << "\",\"ip\":\"" << ipbuf << "\",\"platform\":\"" << jsonEscCtl(p.platform) << "\",\"direct\":"
+          << (fresh ? "true" : "false")
+          << ",\"endpoint\":\""
           << (aload(p.activeKey) ? jsonEscCtl(endpointString(addrFromKey(aload(p.activeKey)))) : "") << "\",\"rtt_ms\":" << aload(p.rttMs)
-          << ",\"last_recv\":\"\",\"online\":" << (aloadb(p.online) ? "true" : "false") << "}";
+          << ",\"last_recv\":\"" << (seen ? jsonEscCtl(isoNowFrom(seen)) : "") << "\",\"online\":" << (aloadb(p.online) ? "true" : "false") << "}";
     }
     o << "],\"tun_ready\":" << (g_tunReady.load() ? "true" : "false")
       << ",\"loop_drop\":" << g_loopDrop.load() << ",\"virtual_drop\":" << g_virtualDrop.load()
       << ",\"rx_pkts\":" << g_rxPkts.load() << ",\"tx_pkts\":" << g_txPkts.load()
       << ",\"udp_drop\":" << g_udpDrop.load() << ",\"tun_drop\":" << g_tunDrop.load()
-      << ",\"local_nets\":" << g_localNets.size() << "}";
+      << ",\"local_nets\":" << g_localNets.size()
+      << "}";
     return o.str();
 }
 
@@ -1578,7 +1647,7 @@ static bool startDetached() {
 static int cliMain(int argc, char** argv) {
     if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
     string cmd = argv[1];
-    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.2 (windows/amd64)\n"); return 0; }
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.6 (windows/amd64)\n"); return 0; }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
         return 0;
@@ -1625,7 +1694,18 @@ static int cliMain(int argc, char** argv) {
     if (cmd == "start") { printf(startDetached() ? "已启动\n" : "启动失败\n"); return 0; }
     if (cmd == "restart") {
         httpPostCtl("/ctl/stop");
-        Sleep(500);
+        // 旧进程的 syncLoop/punchLoop 有 6~10 秒不可中断 Sleep，500ms 后
+        // 新进程必然 bind 失败；轮询最多 13 秒等端口释放。
+        for (int i = 0; i < 65; i++) {
+            SOCKET t = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            sockaddr_in ta = {};
+            ta.sin_family = AF_INET; ta.sin_port = htons((unsigned short)g_cfg.listen);
+            ta.sin_addr.S_un.S_addr = inet_addr("127.0.0.1");
+            int r = bind(t, (sockaddr*)&ta, sizeof(ta));
+            closesocket(t);
+            if (r == 0) break;
+            Sleep(200);
+        }
         printf(startDetached() ? "已重启\n" : "启动失败\n");
         return 0;
     }
