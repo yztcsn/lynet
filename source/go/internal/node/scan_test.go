@@ -44,6 +44,8 @@ func newScanPeer(t *testing.T, n *Node, id [8]byte) *Peer {
 		t.Fatal(err)
 	}
 	p := &Peer{ID: id, Name: "peer", Pub: priv.PublicKey().Bytes()}
+	// 测试里的对端视为"早已上线"，默认越过首次发现宽限期，方便直接测扫描逻辑。
+	p.firstSeenNano.Store(time.Now().Add(-time.Hour).UnixNano())
 	if _, err := n.session(p); err != nil {
 		t.Fatal(err)
 	}
@@ -129,14 +131,31 @@ func TestScanPeerSendsToPublicCandidate(t *testing.T) {
 	}
 }
 
-// 从未收到过对端任何包时不扫描，避免开局突发。
-func TestScanPeerRequiresPeerTraffic(t *testing.T) {
+// 首次发现后的宽限期内不扫描，避免开局高频打洞阶段的瞬时突发。
+func TestScanPeerInFirstGrace(t *testing.T) {
 	n := newScanNode(t)
 	p := newScanPeer(t, n, [8]byte{2})
+	// 刚被发现：firstSeen 就是当前时刻。
+	p.firstSeenNano.Store(time.Now().UnixNano())
 	cands := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:7789")}
 	n.scanPeer(p, cands, p.sess, time.Now())
 	if got := n.txPkts.Load(); got != 0 {
-		t.Fatalf("对端尚无任何包时不应扫描，实际发出 %d 包", got)
+		t.Fatalf("首次发现宽限期内不应扫描，实际发出 %d 包", got)
+	}
+}
+
+// 关键回归：对称 NAT 下双方 lastRecv 恒为 0、互相等待对方先发包。
+// 若扫描以 lastRecv!=0 为硬门槛就会永远不启动（HASEE 异地连不上的根因）。
+// 超过首次发现宽限期后，即便从未收到过对端任何包，也必须主动扫描。
+func TestScanPeerWithoutAnyRecvAfterGrace(t *testing.T) {
+	n := newScanNode(t)
+	p := newScanPeer(t, n, [8]byte{2})
+	// 确保从未收到过对端包。
+	p.lastRecv.Store(0)
+	cands := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:7789")}
+	n.scanPeer(p, cands, p.sess, time.Now())
+	if got := n.txPkts.Load() + n.sendDrop.Load(); got != scanBatch {
+		t.Fatalf("零回包但已过宽限期，应主动扫描 %d 包，实际 %d", scanBatch, got)
 	}
 }
 
