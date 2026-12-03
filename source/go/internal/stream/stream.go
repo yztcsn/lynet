@@ -3,6 +3,7 @@
 package stream
 
 import (
+	crand "crypto/rand"
 	"errors"
 	"io"
 	"net"
@@ -60,14 +61,32 @@ type Mux struct {
 
 // New 创建复用器。send 用于把帧发往对端，dial 用于在本地发起 TCP 连接。
 func New(send func([]byte) error, dial func(netip.AddrPort) (net.Conn, error)) *Mux {
+	// 本端发起的流用奇数 ID；随机起点使两端同时建流时几乎不会撞号。
+	var seed [4]byte
+	_, _ = crand.Read(seed[:])
 	m := &Mux{
 		streams: make(map[uint32]*Stream),
+		nextID:  proto.U32(seed[:]) | 1,
 		send:    send,
 		dial:    dial,
 		stop:    make(chan struct{}),
 	}
 	go m.bg()
 	return m
+}
+
+// allocIDLocked 分配一个当前未被占用的奇数流 ID。调用方需持有 m.mu。
+func (m *Mux) allocIDLocked() uint32 {
+	for {
+		id := m.nextID
+		m.nextID += 2 // 保持奇数；uint32 溢出后回到 1
+		if m.nextID == 0 {
+			m.nextID = 1
+		}
+		if _, busy := m.streams[id]; !busy {
+			return id
+		}
+	}
 }
 
 // Close 关闭复用器及全部流。
@@ -84,8 +103,7 @@ func (m *Mux) Close() {
 // Open 向对端地址发起一个流（对端会去连接该地址）。
 func (m *Mux) Open(addr netip.AddrPort) (*Stream, error) {
 	m.mu.Lock()
-	m.nextID++
-	id := m.nextID
+	id := m.allocIDLocked()
 	s := newStream(id, addr, m)
 	m.streams[id] = s
 	m.mu.Unlock()
@@ -175,6 +193,15 @@ func (m *Mux) Handle(f []byte) {
 }
 
 func (m *Mux) handleOpen(id uint32, addr netip.AddrPort) {
+	// ID 已被本端发起的流占用时不能覆盖，否则双向同时建流会互相顶掉。
+	// 回 RST 让对端结束，由它重试时使用新的 ID。
+	m.mu.Lock()
+	_, busy := m.streams[id]
+	m.mu.Unlock()
+	if busy {
+		m.sendRst(id)
+		return
+	}
 	conn, err := m.dial(addr)
 	if err != nil {
 		m.sendRst(id)
@@ -182,6 +209,12 @@ func (m *Mux) handleOpen(id uint32, addr netip.AddrPort) {
 	}
 	s := newStream(id, addr, m)
 	m.mu.Lock()
+	if _, busy := m.streams[id]; busy {
+		m.mu.Unlock()
+		conn.Close()
+		m.sendRst(id)
+		return
+	}
 	m.streams[id] = s
 	m.mu.Unlock()
 	s.signalOpen(nil)
@@ -247,8 +280,8 @@ type Stream struct {
 	addr netip.AddrPort
 	m    *Mux
 
-	mu    sync.Mutex
-	cond  *sync.Cond
+	mu     sync.Mutex
+	cond   *sync.Cond
 	openCh chan error
 
 	opened bool
@@ -270,14 +303,14 @@ type Stream struct {
 
 func newStream(id uint32, addr netip.AddrPort, m *Mux) *Stream {
 	s := &Stream{
-		id:     id,
-		addr:   addr,
-		m:      m,
-		openCh: make(chan error, 1),
+		id:      id,
+		addr:    addr,
+		m:       m,
+		openCh:  make(chan error, 1),
 		peerWnd: WindowSegs,
-		rto:    RTO,
-		ooo:    make(map[uint32][]byte),
-		act:    time.Now(),
+		rto:     RTO,
+		ooo:     make(map[uint32][]byte),
+		act:     time.Now(),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -331,12 +364,13 @@ func (s *Stream) Pump(c net.Conn) {
 // Read 实现 io.Reader。
 func (s *Stream) Read(p []byte) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for len(s.rbuf) == 0 {
 		if s.err != nil {
+			s.mu.Unlock()
 			return 0, s.err
 		}
 		if s.rcvClosed {
+			s.mu.Unlock()
 			return 0, io.EOF
 		}
 		s.cond.Wait()
@@ -344,9 +378,14 @@ func (s *Stream) Read(p []byte) (int, error) {
 	n := copy(p, s.rbuf)
 	s.rbuf = s.rbuf[n:]
 	s.act = time.Now()
+	var ack []byte
 	if len(s.rbuf) == 0 {
 		s.rbuf = nil
-		s.sendAckLocked()
+		ack = s.ackFrameLocked()
+	}
+	s.mu.Unlock()
+	if ack != nil {
+		_ = s.m.send(ack)
 	}
 	return n, nil
 }
@@ -448,11 +487,9 @@ func (s *Stream) sendRst() {
 
 func (s *Stream) onData(seq uint32, data []byte) {
 	s.mu.Lock()
-	advanced := false
 	if seq == s.rcvNext {
 		s.rbuf = append(s.rbuf, data...)
 		s.rcvNext += uint32(len(data))
-		advanced = true
 		for {
 			d, ok := s.ooo[s.rcvNext]
 			if !ok {
@@ -473,12 +510,13 @@ func (s *Stream) onData(seq uint32, data []byte) {
 	}
 	s.act = time.Now()
 	s.cond.Broadcast()
-	s.sendAckLocked()
+	ack := s.ackFrameLocked()
 	s.mu.Unlock()
-	_ = advanced
+	_ = s.m.send(ack)
 }
 
-func (s *Stream) sendAckLocked() {
+// ackFrameLocked 构造 ACK 帧；调用方需持有 s.mu，发送必须在解锁后进行。
+func (s *Stream) ackFrameLocked() []byte {
 	wnd := WindowSegs
 	if len(s.rbuf) > 512*1024 {
 		wnd = 4
@@ -488,7 +526,7 @@ func (s *Stream) sendAckLocked() {
 	proto.PutU32(f[1:], s.id)
 	proto.PutU32(f[5:], s.rcvNext)
 	proto.PutU16(f[9:], uint16(wnd))
-	s.m.send(f)
+	return f
 }
 
 func (s *Stream) onAck(ack uint32, wnd uint16) {
