@@ -23,6 +23,7 @@ var (
 	pDispatchMessageW    = user32.NewProc("DispatchMessageW")
 	pPostQuitMessage     = user32.NewProc("PostQuitMessage")
 	pCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
+	pDestroyMenu         = user32.NewProc("DestroyMenu")
 	pAppendMenuW         = user32.NewProc("AppendMenuW")
 	pTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
 	pSetForegroundWindow = user32.NewProc("SetForegroundWindow")
@@ -35,24 +36,24 @@ var (
 )
 
 const (
-	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
-	wmApp         = 0x8000
-	wmLButtonUp   = 0x0202
-	wmRButtonUp   = 0x0205
-	wmTrayMsg     = wmApp + 1
-	csDblClks     = 0x0008
-	niFMessage    = 0x0001
-	niFIcon       = 0x0002
-	niFTip        = 0x0004
-	nimAdd        = 0
-	nimModify     = 1
-	nimDelete     = 2
-	mfString      = 0x0000
-	tpmReturnCmd  = 0x0100
+	wmDestroy      = 0x0002
+	wmCommand      = 0x0111
+	wmApp          = 0x8000
+	wmLButtonUp    = 0x0202
+	wmRButtonUp    = 0x0205
+	wmTrayMsg      = wmApp + 1
+	csDblClks      = 0x0008
+	niFMessage     = 0x0001
+	niFIcon        = 0x0002
+	niFTip         = 0x0004
+	nimAdd         = 0
+	nimModify      = 1
+	nimDelete      = 2
+	mfString       = 0x0000
+	tpmReturnCmd   = 0x0100
 	idiApplication = 32512
-	mbOK          = 0x0
-	mbIconInfo    = 0x40
+	mbOK           = 0x0
+	mbIconInfo     = 0x40
 )
 
 type wndClassEx struct {
@@ -214,6 +215,7 @@ func wndProc(hwnd, uMsg, wParam, lParam uintptr) uintptr {
 
 func showMenu(hwnd uintptr) {
 	hMenu, _, _ := pCreatePopupMenu.Call()
+	defer pDestroyMenu.Call(hMenu)
 	i1 := utf16("查看运行状态")
 	i2 := utf16("退出 lynet")
 	pAppendMenuW.Call(hMenu, mfString, 1001, uintptr(unsafe.Pointer(&i1[0])))
