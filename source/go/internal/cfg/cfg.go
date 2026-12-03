@@ -42,10 +42,19 @@ type Config struct {
 	AggressivePunch bool `json:"aggressive_punch"`
 	// BlockedPorts 禁止经 TUN 转发的 TCP/UDP 端口。
 	// 典型用途：底层走 ZeroTier 时把 ZT 的 9993 拉黑，防止两个overlay互相嵌套形成流量环路。
-	BlockedPorts []int  `json:"blocked_ports"`
-	Control      string `json:"control"` // 本地控制接口地址
-	DataDir      string `json:"data_dir"`
-	NoTray       bool   `json:"no_tray"` // 无托盘（无界面运行）
+	BlockedPorts []int `json:"blocked_ports"`
+	// ExcludeNetworks 额外视为「不可作为 UDP 打洞候选」的网段。
+	// 默认包含常见 overlay/容器网段（172.16/12、10.147/16 等），防止对方的
+	// ZeroTier/Docker 地址被当成公网对端，形成隧道套隧道的流量环路。
+	// 显式写 "exclude_networks": [] 可关闭默认过滤（不推荐）。
+	ExcludeNetworks []string `json:"exclude_networks"`
+	// Token 是服务端下发的节点所有权令牌。持久化保存，避免进程重启后
+	// token 丢失被服务端当成冒领节点拒绝（403），导致节点永久无法入网。
+	// 由客户端在注册成功后自动写回，用户不要手动修改。
+	Token   string `json:"token"`
+	Control string `json:"control"` // 本地控制接口地址
+	DataDir string `json:"data_dir"`
+	NoTray  bool   `json:"no_tray"` // 无托盘（无界面运行）
 
 	path string
 }
@@ -125,6 +134,15 @@ func Load(path string) (*Config, error) {
 		// 默认开启激进打洞；显式写 "aggressive_punch": false 可关闭。
 		if _, exists := raw["aggressive_punch"]; !exists {
 			c.AggressivePunch = true
+		}
+		// 默认过滤常见 overlay/容器网段，防止隧道套隧道。
+		// 显式写 "exclude_networks": [] 可关闭该保护。
+		if _, exists := raw["exclude_networks"]; !exists {
+			c.ExcludeNetworks = []string{
+				"172.16.0.0/12", // Docker / Hyper-V / WSL / 部分 ZeroTier
+				"10.147.0.0/16", // ZeroTier 默认网段
+				"10.242.0.0/16", // 新版 ZeroTier 常见网段
+			}
 		}
 	}
 	if c.Socks == "" {
