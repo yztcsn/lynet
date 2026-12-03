@@ -96,7 +96,11 @@ try {
 # 4. firewall
 Remove-NetFirewallRule -DisplayName "lynet" -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName "lynet" -Direction Inbound -Program $Exe -Action Allow -Profile Any | Out-Null
-Step "Firewall rule added"
+Remove-NetFirewallRule -DisplayName "lynet-udp" -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "lynet-udp" -Direction Inbound -Protocol UDP -LocalPort $UdpPort -Action Allow -Profile Any | Out-Null
+Remove-NetFirewallRule -DisplayName "lynet-icmp" -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "lynet-icmp" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any | Out-Null
+Step "Firewall rules added (program / UDP $UdpPort / ICMP)"
 
 # 5. PATH
 $oldPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -109,7 +113,21 @@ $env:Path = "$env:Path;$InstallDir"
 # 6. start
 if (-not $NoStart) {
     Start-Process -FilePath "wscript.exe" -ArgumentList "`"$Vbs`"" -WindowStyle Hidden
-    Start-Sleep -Seconds 5
+    # Wait for Wintun adapter. FriendlyName is "<Iface> Tunnel"; exact -Name lynet misses it.
+    $realIface = "$Iface Tunnel"
+    for ($i = 0; $i -lt 40; $i++) {
+        $ad = Get-NetAdapter -Name "$Iface*" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ad) { $realIface = $ad.Name; if ($ad.Status -eq 'Up') { break } }
+        Start-Sleep -Seconds 1
+    }
+    try {
+        Set-NetConnectionProfile -InterfaceAlias $realIface -NetworkCategory Private -ErrorAction SilentlyContinue
+        Remove-NetFirewallRule -DisplayName "lynet-tun" -ErrorAction SilentlyContinue
+        New-NetFirewallRule -DisplayName "lynet-tun" -Direction Inbound -InterfaceAlias $realIface -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        Step "Adapter $realIface set to Private with inbound allowed"
+    } catch {
+        Write-Host "[lynet] WARN: adapter firewall/category setup failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
     Step "Client started (tray icon should appear)"
 }
 
