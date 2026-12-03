@@ -25,6 +25,10 @@ final class Prefs {
 
     String get(String key, String def) { return sp.getString(key, def); }
 
+    /** Persistent node ownership token issued by the server. */
+    String token() { return sp.getString("token", ""); }
+    void token(String v) { sp.edit().putString("token", v).apply(); }
+
     /** Load or create the 16-hex-char node ID + X25519 keypair. */
     Identity identity() {
         String id = sp.getString("node_id", "");
