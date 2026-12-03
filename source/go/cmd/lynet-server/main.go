@@ -31,7 +31,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.9"
+const Version = "1.0.10"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -355,7 +355,11 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 		token = ns.Token
 		s.lg.Printf("新节点注册 %s (%s) -> %s", req.Name, req.ID, ip)
 	}
-	ns.Name = req.Name
+	// 管理端重命名过的节点（CustomName）不被客户端上报的名字覆盖，
+	// 否则在线客户端重连/重启后名字会被改回去。
+	if req.Name != "" && !ns.CustomName {
+		ns.Name = req.Name
+	}
 	ns.Platform = req.Platform
 	ns.PubKey = req.PubKey
 	ns.UDPPort = req.UDPPort
