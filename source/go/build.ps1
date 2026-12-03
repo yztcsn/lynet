@@ -31,7 +31,7 @@ Copy-Item "third_party\wintun\bin\amd64\wintun.dll" $win -Force
 Copy-Item "$win\lynet.exe", "$win\wintun.dll" $winh -Force
 Copy-Item "deploy\windows-headless\*" $winh -Force
 $readme = @(
-  "lynet 1.0.1 - 自建异地虚拟局域网",
+  "lynet 1.0.2 - 自建异地虚拟局域网",
   "",
   "服务端（Linux 公网服务器，root 执行）:",
   "  bash install.sh server              # 自动生成网络密钥",
