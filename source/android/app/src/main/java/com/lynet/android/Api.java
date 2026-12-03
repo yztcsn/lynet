@@ -19,12 +19,21 @@ final class Api {
     private static final String CLIENT_VERSION = BuildConfig.VERSION_NAME;
     private final String base;
     private final String secret;
+    private final Prefs prefs;
     // Re-registration of an existing ID must prove node ownership with its token.
-    private String token = "";
+    // Persisted in SharedPreferences so a restart never loses node ownership (403).
+    private String token;
 
-    Api(String server, String secret) {
+    Api(String server, String secret, Prefs prefs) {
         this.base = "http://" + normalizeServer(server);
         this.secret = secret;
+        this.prefs = prefs;
+        this.token = prefs != null ? prefs.get("token", "") : "";
+    }
+
+    private void saveToken(String value) {
+        token = value;
+        if (prefs != null) prefs.token(value);
     }
 
     private static String normalizeServer(String s) {
@@ -58,12 +67,12 @@ final class Api {
         } catch (Exception e) {
             // Server state may have been reset; clear the stale token and retry once.
             if (token.isEmpty()) throw e;
-            token = "";
+            saveToken("");
             body = http(base + "/api/register", "POST", j.toString(), secret, token, 12000);
             r = new JSONObject(body);
         }
         if (r.has("error") && !r.optString("error").isEmpty()) throw new Exception(r.getString("error"));
-        token = r.optString("token");
+        saveToken(r.optString("token"));
         return new RegisterResp(token, r.optString("ip"), r.optString("cidr"), r.optString("server_udp"));
     }
 
