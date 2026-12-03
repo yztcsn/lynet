@@ -1,7 +1,7 @@
 ﻿# lynet Windows headless client installer (run install.bat as Administrator)
 # 全程无界面、无托盘、无需交互：以 SYSTEM 计划任务开机自启，节点名自动取计算机名。
 param(
-    [string]$Server = "47.108.48.69:7788",
+    [string]$Server = "YOUR_SERVER_IP:7788",
     [string]$Secret = "",
     [int]$UdpPort = 7789,
     [switch]$NoStart,
