@@ -32,7 +32,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.9"
+const Version = "1.0.10"
 
 // Peer 是一个对端节点。
 type Peer struct {
