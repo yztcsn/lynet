@@ -34,14 +34,17 @@ struct Json {
 
 class JsonParser {
     const char* p;
-    void ws() { while (*p && isspace((unsigned char)*p)) p++; }
+    const char* end;
+    int depth = 0;
+    void ws() { while (p < end && isspace((unsigned char)*p)) p++; }
     std::string parseString() {
         std::string out;
-        if (*p != '"') return out;
+        if (p >= end || *p != '"') return out;
         p++;
-        while (*p && *p != '"') {
+        while (p < end && *p != '"') {
             if (*p == '\\') {
                 p++;
+                if (p >= end) { out.clear(); return out; }
                 switch (*p) {
                     case 'n': out += '\n'; break;
                     case 'r': out += '\r'; break;
@@ -64,15 +67,21 @@ class JsonParser {
                 p++;
             } else { out += *p; p++; }
         }
-        if (*p == '"') p++;
+        if (p < end && *p == '"') p++;
         return out;
     }
 public:
-    explicit JsonParser(const std::string& s) : p(s.c_str()) {}
+    explicit JsonParser(const std::string& s) : p(s.c_str()), end(s.c_str() + s.size()) {}
     Json parse() { ws(); return value(); }
-    bool done() { ws(); return *p == 0; }
+    bool done() { ws(); return p >= end; }
 private:
     Json value() {
+        if (++depth > 64) { --depth; return Json(); }
+        Json v = valueInner();
+        --depth;
+        return v;
+    }
+    Json valueInner() {
         ws();
         Json v;
         if (*p == '"') { v.type = Json::Str; v.s = parseString(); return v; }
