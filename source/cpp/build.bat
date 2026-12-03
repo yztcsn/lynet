@@ -1,9 +1,14 @@
 @echo off
 setlocal
 rem Auto-detect MinGW64 (old E: path is no longer valid on many machines)
-set "MINGW=E:\installed\mingw64\bin"
+set "MINGW=%MINGW_HOME%"
+if not defined MINGW set "MINGW=E:\installed\mingw64\bin"
 if not exist "%MINGW%\g++.exe" set "MINGW=D:\codeEnv\mingw64\bin"
-if not exist "%MINGW%\g++.exe" set "MINGW="
+if not exist "%MINGW%\g++.exe" for %%P in (g++.exe) do set "MINGW=%%~dpP"
+if not exist "%MINGW%\g++.exe" (
+    echo ERROR: g++.exe not found. Set MINGW_HOME to your MinGW64 bin directory. >&2
+    exit /b 1
+)
 set "PATH=%MINGW%;%PATH%"
 set "SRC=%~dp0src"
 set "OUT=%~dp0dist"
@@ -37,5 +42,6 @@ if defined MINGW (
     copy /Y "%MINGW%\libwinpthread-1.dll" "%OUT%\" >nul
 )
 copy /Y "%~dp0README.md" "%OUT%\README.md" >nul
+del /Q "%SRC%\libsodium.dll" "%SRC%\vcruntime140.dll" "%SRC%\sodium_embed.o" "%SRC%\vcruntime_embed.o" >nul 2>&1
 echo Build OK: %OUT%
 endlocal
