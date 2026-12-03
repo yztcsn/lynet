@@ -35,6 +35,10 @@ type Config struct {
 	// LanNetworks 额外视为「同局域网」的网段。适用于本机没有直接网卡、但可通过网关
 	// 低延迟到达的另一个内网（例如 192.168.1.0/24），打洞时会优先选这些地址。
 	LanNetworks []string `json:"lan_networks"`
+	// AggressivePunch 开启激进打洞：对长期打不通的公网候选做端口预测 + 随机端口
+	// 扫描，并用 peer-reflexive 回包确认新路径。这是对称型 NAT 唯一可行的纯 P2P
+	// 手段。默认开启；关闭后只做传统的候选地址互打，流量最小。
+	AggressivePunch bool `json:"aggressive_punch"`
 	// BlockedPorts 禁止经 TUN 转发的 TCP/UDP 端口。
 	// 典型用途：底层走 ZeroTier 时把 ZT 的 9993 拉黑，防止两个overlay互相嵌套形成流量环路。
 	BlockedPorts []int  `json:"blocked_ports"`
@@ -116,6 +120,10 @@ func Load(path string) (*Config, error) {
 		// 显式写 "blocked_ports": [] 可关闭该保护。
 		if _, exists := raw["blocked_ports"]; !exists {
 			c.BlockedPorts = []int{9993}
+		}
+		// 默认开启激进打洞；显式写 "aggressive_punch": false 可关闭。
+		if _, exists := raw["aggressive_punch"]; !exists {
+			c.AggressivePunch = true
 		}
 	}
 	if c.Socks == "" {
