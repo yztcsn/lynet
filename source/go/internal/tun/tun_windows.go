@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -41,6 +42,7 @@ const (
 )
 
 type winDevice struct {
+	mu      sync.RWMutex // 保护 session 句柄，Close 必须等在途 Read/Write 完成
 	adapter uintptr
 	session uintptr
 	event   uintptr
@@ -94,6 +96,13 @@ func (d *winDevice) Name() string { return d.name }
 
 func (d *winDevice) Read(p []byte) (int, error) {
 	for {
+		// 每轮只在真正调用 Wintun 期间持读锁：Close 拿写锁后把 session 置 0，
+		// 下一轮立刻退出，既不会 use-after-free，也不会把 Close 卡在等待事件上。
+		d.mu.RLock()
+		if d.session == 0 {
+			d.mu.RUnlock()
+			return 0, errors.New("wintun 会话已结束")
+		}
 		var size uint32
 		// 必须用 LazyProc.Call 返回的 Errno：再调一次 GetLastError() 会拿到
 		// 运行时其它 syscall 覆盖过的值，空队列被误判成错误后 tunLauncher
@@ -103,8 +112,10 @@ func (d *winDevice) Read(p []byte) (int, error) {
 			src := unsafe.Slice((*byte)(unsafe.Pointer(pkt)), int(size))
 			n := copy(p, src)
 			procReleaseReceive.Call(d.session, pkt)
+			d.mu.RUnlock()
 			return n, nil
 		}
+		d.mu.RUnlock()
 		if lastErr == syscall.Errno(errorHandleEOF) {
 			return 0, errors.New("wintun 会话已结束")
 		}
@@ -120,18 +131,27 @@ func (d *winDevice) Read(p []byte) (int, error) {
 }
 
 func (d *winDevice) Write(p []byte) error {
+	d.mu.RLock()
+	if d.session == 0 {
+		d.mu.RUnlock()
+		return errors.New("wintun 会话已结束")
+	}
 	size := uint32(len(p))
 	pkt, _, _ := procAllocateSend.Call(d.session, uintptr(size))
 	if pkt == 0 {
+		d.mu.RUnlock()
 		return fmt.Errorf("wintun 分配发送缓冲区失败: %v", syscall.GetLastError())
 	}
 	dst := unsafe.Slice((*byte)(unsafe.Pointer(pkt)), len(p))
 	copy(dst, p)
 	procSendPacket.Call(d.session, pkt)
+	d.mu.RUnlock()
 	return nil
 }
 
 func (d *winDevice) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.session != 0 {
 		procEndSession.Call(d.session)
 		d.session = 0
