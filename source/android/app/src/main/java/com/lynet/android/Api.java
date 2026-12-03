@@ -87,6 +87,9 @@ final class Api {
         JSONArray arr = new JSONArray();
         for (String e : req.localEndpoints) arr.put(e);
         j.put("local_endpoints", arr);
+        JSONArray unc = new JSONArray();
+        for (String id : req.unconnected) unc.put(id);
+        j.put("unconnected", unc);
         String body = http(base + "/api/sync", "POST", j.toString(), secret, token, 12000);
         JSONObject r = new JSONObject(body);
         if (r.has("error") && !r.optString("error").isEmpty()) throw new Exception(r.getString("error"));
@@ -107,6 +110,19 @@ final class Api {
                 JSONArray eps = p.optJSONArray("endpoints");
                 if (eps != null) for (int k = 0; k < eps.length(); k++) pi.endpoints.add(eps.getString(k));
                 out.peers.add(pi);
+            }
+        }
+        // Server-suggested directed punch tasks for mutually-unreachable peers.
+        JSONArray hints = r.optJSONArray("punch_hints");
+        if (hints != null) {
+            for (int i = 0; i < hints.length(); i++) {
+                JSONObject h = hints.getJSONObject(i);
+                PunchHint ph = new PunchHint();
+                ph.targetId = h.optString("target_id");
+                ph.at = h.optLong("at");
+                JSONArray heps = h.optJSONArray("endpoints");
+                if (heps != null) for (int k = 0; k < heps.length(); k++) ph.endpoints.add(heps.getString(k));
+                out.punchHints.add(ph);
             }
         }
         return out;
@@ -164,15 +180,23 @@ final class Api {
         }
     }
     static final class SyncReq {
-        String id, token, name, pubkey; int udpPort; List<String> localEndpoints = new ArrayList<>();
+        String id, token, name, pubkey; int udpPort;
+        List<String> localEndpoints = new ArrayList<>();
+        List<String> unconnected = new ArrayList<>();
     }
     static final class SyncResp {
         String ip, cidr, serverUdp;
         final List<PeerInfo> peers = new ArrayList<>();
+        final List<PunchHint> punchHints = new ArrayList<>();
     }
     static final class PeerInfo {
         String id, name, ip, pubkey;
         boolean online;
+        final List<String> endpoints = new ArrayList<>();
+    }
+    static final class PunchHint {
+        String targetId;
+        long at;
         final List<String> endpoints = new ArrayList<>();
     }
 }
