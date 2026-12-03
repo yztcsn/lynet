@@ -51,8 +51,19 @@ func (c *Client) Alive() bool {
 	return err == nil
 }
 
-// Serve 启动控制接口，返回监听器。
-func Serve(addr string, n *node.Node, stop func()) (net.Listener, error) {
+// Server 是本地控制接口，Close 在进程退出时释放监听器。
+type Server struct {
+	ln  net.Listener
+	srv *http.Server
+}
+
+func (s *Server) Close() {
+	_ = s.srv.Close()
+	_ = s.ln.Close()
+}
+
+// Serve 启动控制接口。
+func Serve(addr string, n *node.Node, stop func()) (*Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ctl/ping", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -76,5 +87,5 @@ func Serve(addr string, n *node.Node, stop func()) (net.Listener, error) {
 	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
-	return ln, nil
+	return &Server{ln: ln, srv: srv}, nil
 }
