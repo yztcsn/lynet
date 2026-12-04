@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,10 @@ public class LynetVpnService extends VpnService {
     private static final int NOTIFICATION_ID = 1001;
     private static final String CHANNEL_ID = "lynet-vpn";
     private static final String DEFAULT_CIDR = "10.88.0.0/16";
+    private static final long PRFLX_TTL_MS = 120000L;
+    private static final int MAX_PRFLX_PER_PEER = 8;
+    private static final long CONFIRMED_RX_TIMEOUT_MS = 12000L;
+    private static final long RELAY_ROUTE_TTL_MS = 300000L;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     // START/STOP 走同一条串行队列，避免 connect 与 shutdown 交错执行。
@@ -72,6 +77,8 @@ public class LynetVpnService extends VpnService {
     // Server-suggested directed punch tasks (mutually unreachable peers), plus the
     // last slot executed, so each rendezvous slot fires only once.
     private volatile List<Api.PunchHint> punchHints = new ArrayList<>();
+    // Administrator-configured relay routes: target node ID -> relay node ID.
+    private volatile Map<String, String> relayRoutes = new HashMap<>();
     private volatile long lastDirectedAt = 0;
     // Server clock minus local clock (Unix seconds), measured from each sync's
     // "now". Rendezvous slots are absolute server timestamps; a skewed local
@@ -356,7 +363,36 @@ public class LynetVpnService extends VpnService {
         sendInner(p, Proto.TYPE_DATA, inner);
     }
 
+    /** Apply administrator-configured relays to real data frames only. */
     private void sendInner(Peer p, byte type, byte[] inner) {
+        if (type == Proto.TYPE_DATA && inner.length > 0
+                && (inner[0] == Proto.INNER_IP || inner[0] == Proto.INNER_STREAM)) {
+            String via = relayFor(p);
+            if (via != null) {
+                Peer rp;
+                synchronized (peers) { rp = peers.get(via); }
+                if (rp != null && rp != p) {
+                    sendInnerDirect(rp, Proto.TYPE_DATA, Proto.encodeRelayRequest(p.idBytes, myId, inner));
+                    return;
+                }
+            }
+        }
+        sendInnerDirect(p, type, inner);
+    }
+
+    /** Return the relay for p, or null when a confirmed direct path should win. */
+    private String relayFor(Peer p) {
+        long now = System.currentTimeMillis();
+        if (p.active != null && p.confirmedRx > 0
+                && (now - p.confirmedRx) < CONFIRMED_RX_TIMEOUT_MS) return null;
+        String via = relayRoutes.get(p.id);
+        if (via != null && !via.equals(p.id) && !via.equals(myIdHex)) return via;
+        if (p.relayVia != null && !p.relayVia.equals(p.id) && !p.relayVia.equals(myIdHex)
+                && (now - p.relayViaAt) < RELAY_ROUTE_TTL_MS) return p.relayVia;
+        return null;
+    }
+
+    private void sendInnerDirect(Peer p, byte type, byte[] inner) {
         Proto.Session s = p.session;
         if (s == null) return;
         try {
@@ -461,6 +497,7 @@ public class LynetVpnService extends VpnService {
         byte[] inner;
         try { inner = p.session.open(pkt); }
         catch (Exception e) { return; }
+        notePrflx(p, addr);
 
         boolean isKeep = inner.length > 0 && inner[0] == Proto.INNER_KEEP;
         boolean isPong = inner.length > 0 && inner[0] == Proto.INNER_PONG;
@@ -469,6 +506,7 @@ public class LynetVpnService extends VpnService {
 
         // Update candidate/path. Only real data or PONG may switch active.
         synchronized (p) {
+            if (!isCtl || isPong) p.confirmedRx = System.currentTimeMillis();
             if (isCtl) addCandidate(p, addr);
             if (p.active == null && (!isCtl || isPong)) {
                 p.active = addr;
@@ -486,6 +524,45 @@ public class LynetVpnService extends VpnService {
         }
 
         if (inner.length == 0) return;
+        if (inner[0] == Proto.INNER_RELAY) {
+            handleRelay(p, inner, addr);
+            return;
+        }
+        handleInnerPayload(p, inner, addr);
+    }
+
+    /** Forward relay requests and learn reverse routes from forwarded frames. */
+    private void handleRelay(Peer p, byte[] inner, InetSocketAddress addr) {
+        Proto.RelayEnvelope env = Proto.decodeRelay(inner);
+        if (env == null || env.payload.length == 0 || env.payload[0] == Proto.INNER_RELAY) return;
+        if (env.mode == Proto.RELAY_REQUEST) {
+            // The origin must match the session-authenticated outer sender.
+            if (!Arrays.equals(env.origin, p.idBytes)) return;
+            if (Arrays.equals(env.target, myId)) {
+                handleInnerPayload(p, env.payload, addr);
+                return;
+            }
+            Peer tp;
+            synchronized (peers) { tp = peers.get(Proto.hex(env.target)); }
+            if (tp == null || tp == p) return;
+            sendInnerDirect(tp, Proto.TYPE_DATA, Proto.encodeRelayForward(env.origin, env.payload));
+            return;
+        }
+        if (env.mode == Proto.RELAY_FORWARD) {
+            if (Arrays.equals(env.origin, myId) || Arrays.equals(env.origin, p.idBytes)) return;
+            Peer op;
+            synchronized (peers) {
+                op = peers.get(Proto.hex(env.origin));
+                if (op != null) {
+                    op.relayVia = p.id;
+                    op.relayViaAt = System.currentTimeMillis();
+                }
+            }
+            handleInnerPayload(op != null ? op : p, env.payload, addr);
+        }
+    }
+
+    private void handleInnerPayload(Peer p, byte[] inner, InetSocketAddress addr) {
         switch (inner[0]) {
             case Proto.INNER_IP:
                 try {
@@ -530,6 +607,45 @@ public class LynetVpnService extends VpnService {
             p.candidates.remove(ap);
             p.candidates.add(ap);
             while (p.candidates.size() > 16) p.candidates.remove(0);
+        }
+    }
+
+    // notePrflx records the source endpoint of an authenticated inbound packet.
+    // The server returns it as a fresh punch candidate for this peer.
+    private void notePrflx(Peer p, InetSocketAddress addr) {
+        if (addr == null || addr.getAddress() == null || addr.getPort() == 0) return;
+        String ip = addr.getAddress().getHostAddress();
+        if (isVirtualIp(ip) || isOverlayIp(ip)) return;
+        String endpoint = ip + ":" + addr.getPort();
+        long now = System.currentTimeMillis();
+        synchronized (p.prflx) {
+            p.prflx.entrySet().removeIf(e -> now - e.getValue() > PRFLX_TTL_MS);
+            p.prflx.put(endpoint, now);
+            while (p.prflx.size() > MAX_PRFLX_PER_PEER) {
+                String oldest = null;
+                long oldestAt = Long.MAX_VALUE;
+                for (Map.Entry<String, Long> e : p.prflx.entrySet()) {
+                    if (e.getValue() < oldestAt) {
+                        oldestAt = e.getValue();
+                        oldest = e.getKey();
+                    }
+                }
+                if (oldest == null) break;
+                p.prflx.remove(oldest);
+            }
+        }
+    }
+
+    private void fillPrflxReports(Api.SyncReq req) {
+        long now = System.currentTimeMillis();
+        synchronized (peers) {
+            for (Peer p : peers.values()) {
+                synchronized (p.prflx) {
+                    for (Map.Entry<String, Long> e : p.prflx.entrySet()) {
+                        if (now - e.getValue() <= PRFLX_TTL_MS) req.prflx.add(p.id + "=" + e.getKey());
+                    }
+                }
+            }
         }
     }
 
@@ -616,16 +732,20 @@ public class LynetVpnService extends VpnService {
         // Report online-but-not-direct peers so the server can pair both sides
         // into the same rendezvous slot.
         synchronized (peers) {
+            long now = System.currentTimeMillis();
             for (Peer p : peers.values()) {
-                boolean connected = p.active != null && (System.currentTimeMillis() - p.activeSeen) < 12000;
-                if (p.online && !connected) req.unconnected.add(p.id);
+                boolean confirmedDirect = p.active != null && p.confirmedRx > 0
+                        && (now - p.confirmedRx) < CONFIRMED_RX_TIMEOUT_MS;
+                if (p.online && !confirmedDirect) req.unconnected.add(p.id);
             }
         }
+        fillPrflxReports(req);
         Api.SyncResp resp = api.sync(req);
         applyNet(resp.ip, resp.cidr);
         if (resp.serverUdp != null && !resp.serverUdp.isEmpty()) serverUdpStr = resp.serverUdp;
         if (resp.now > 0) clockOffset = resp.now - (System.currentTimeMillis() / 1000L);
         punchHints = resp.punchHints;
+        relayRoutes = resp.relays;
         serverConnected.set(true);
         synchronized (peers) {
             for (Api.PeerInfo pi : resp.peers) {
@@ -847,7 +967,11 @@ public class LynetVpnService extends VpnService {
         volatile boolean fastOk, rawOk;
         volatile InetSocketAddress active;
         volatile long activeSeen, lastRecv;
+        volatile long confirmedRx;
         volatile long rttMs;
         final List<InetSocketAddress> candidates = new ArrayList<>();
+        final Map<String, Long> prflx = new LinkedHashMap<>();
+        volatile String relayVia;
+        volatile long relayViaAt;
     }
 }
