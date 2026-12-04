@@ -97,6 +97,8 @@ final class Api {
         out.ip = r.optString("ip");
         out.cidr = r.optString("cidr");
         out.serverUdp = r.optString("server_udp");
+        out.now = r.optLong("now", 0L);
+        out.rendezvousAt = r.optLong("rendezvous_at", 0L);
         JSONArray peers = r.optJSONArray("peers");
         if (peers != null) {
             for (int i = 0; i < peers.length(); i++) {
@@ -186,6 +188,7 @@ final class Api {
     }
     static final class SyncResp {
         String ip, cidr, serverUdp;
+        long now, rendezvousAt;
         final List<PeerInfo> peers = new ArrayList<>();
         final List<PunchHint> punchHints = new ArrayList<>();
     }
