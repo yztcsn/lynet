@@ -11,13 +11,22 @@ type RegisterReq struct {
 	Version  string `json:"version"`
 }
 
+// MigrationInfo tells a client to move its heartbeat server. Seq increases on
+// every admin change so clients can ignore stale instructions from an old server.
+type MigrationInfo struct {
+	Server string `json:"server"`
+	Seq    int64  `json:"seq"`
+	At     int64  `json:"at,omitempty"`
+}
+
 // RegisterResp 注册应答。
 type RegisterResp struct {
-	Token     string `json:"token"`
-	IP        string `json:"ip"`
-	CIDR      string `json:"cidr"`
-	ServerUDP string `json:"server_udp"`
-	Error     string `json:"error"`
+	Token     string         `json:"token"`
+	IP        string         `json:"ip"`
+	CIDR      string         `json:"cidr"`
+	ServerUDP string         `json:"server_udp"`
+	Migration *MigrationInfo `json:"migration,omitempty"`
+	Error     string         `json:"error"`
 }
 
 // SyncReq 心跳/同步请求。
@@ -28,6 +37,7 @@ type SyncReq struct {
 	Platform       string   `json:"platform"`
 	PubKey         string   `json:"pubkey"`
 	UDPPort        int      `json:"udp_port"`
+	Version        string   `json:"version,omitempty"`
 	LocalEndpoints []string `json:"local_endpoints"`
 	// Unconnected 是本机当前未直连的在线节点 ID 列表（hex）。
 	// 服务端据此向双方下发定向打洞任务（PunchHint），在统一时隙用实时地址互打。
@@ -74,5 +84,7 @@ type SyncResp struct {
 	// Relays maps target node ID (hex) to the node ID (hex) chosen by the
 	// administrator as its relay. Clients use it only when direct is unavailable.
 	Relays map[string]string `json:"relays,omitempty"`
-	Error  string            `json:"error"`
+	// Migration is the administrator-configured heartbeat server switch.
+	Migration *MigrationInfo `json:"migration,omitempty"`
+	Error     string         `json:"error"`
 }
