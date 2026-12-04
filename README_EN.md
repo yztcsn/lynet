@@ -1,6 +1,6 @@
 # lynet Virtual LAN — Site-to-Site Networking
 
-> Self-hosted server supported (or use the author's heartbeat server out of the box). No relay. No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack.
+> Self-hosted server supported (or use the author's heartbeat server out of the box). No relay by default (a peer relay can be selected manually in the admin page). No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack.
 >
 > 中文: [README.md](README.md) · Русский: [README_RU.md](README_RU.md)
 
@@ -8,25 +8,25 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 What's new in v1.0.14: Directed bidirectional hole-punching
+> ## 🆕 What's new in v1.0.19: manually select a peer relay in the admin page
 >
-> This release fixes a stubborn problem: some peers are **both online and both sending punch packets, yet never connect**. The root cause is timing — one side sends before the other's NAT mapping is open, and by the time the other sends, the first packets are already dropped. v1.0.14 solves it at the architecture level:
+> The default is still pure P2P. When two machines cannot establish a direct connection, the administrator can now **manually assign another node as a relay** for one of them in the Web admin page. If A↔B and B↔C work but A↔C does not, set C's relay to B and A→C traffic flows through B. Relaying happens only between nodes; the server still never forwards data.
 >
-> - **Server-mediated pairing**: every heartbeat reports "online but not yet direct" peers. The server computes `punch_hints` for each such pair and, in a shared rendezvous slot (10-second aligned), hands each side the other's **freshly observed public address**.
-> - **Simultaneous directed burst**: both endpoints receive hints pointing at each other in the same slot and fire Keep+Ping bursts at those addresses, opening their NAT mappings at the same instant — turning a lucky guess into a manufactured hit window.
-> - **More accurate than local candidates**: hints use the server's latest observed address, bypassing stale or ZeroTier/Docker overlay-polluted candidates; addresses still pass overlay/virtual-network filtering, so no tunnel-in-tunnel loops.
-> - **All three platforms**: Go / C++ / Android clients supported; mixed old/new versions are safe and can be upgraded in batches (old clients simply don't receive hints, their existing punch logic is unaffected).
-> - **Carried over** from earlier releases: persistent token + public-key reclaim (no more 403 after upgrades/reinstalls), IPv6 auxiliary direct channel, global rendezvous slots, and Web admin rename fix + one-click offline host cleanup.
+> - **Relay selector**: the node table has a new "Relay" column; pick a relay node per target or keep "Direct". It is used only while the target has no confirmed bidirectional direct path, and direct is resumed automatically once available.
+> - **Automatic reverse route**: the target learns the return route from forwarded packets, so replies use the same relay; learned routes expire after 5 minutes of inactivity. Relays must run v1.0.18+; older clients do not understand relay packets.
+> - **v1.0.19 fix**: admin auto-refresh no longer resets dropdowns/buttons you are operating, and keeps the scroll position.
+> - **Carried over** from earlier releases: ICE-style peer-reflexive endpoint reporting, ±64 port prediction, directed bidirectional hole-punching, persistent token + public-key reclaim, IPv6 auxiliary direct channel, global rendezvous slots, Web admin rename fix and one-click offline host cleanup.
 >
-> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.14.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.14).
+> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.19.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.19).
 
 lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
 
-The public server is only a **signaling / heartbeat server**: node registration, virtual IP allocation, address exchange and NAT hole-punching. It contains **no data-forwarding code path** — even a fully compromised server cannot see or relay your traffic. If hole-punching fails, the peers simply stay disconnected; there is no automatic fallback to a relay.
+The public server is only a **signaling / heartbeat server**: node registration, virtual IP allocation, address exchange, NAT hole-punching and relay configuration delivery. It contains **no data-forwarding code path** — even a fully compromised server cannot see or relay your traffic. If hole-punching fails, peers stay disconnected by default; the administrator may **manually assign a peer relay** in the Web admin page. Data flows only between nodes, never through the server, and there is no automatic relay fallback.
 
 ## Key Features
 
-- **Pure P2P, zero server-side relay** — the server only handles registration, heartbeat, address exchange and punch signaling.
+- **Pure P2P, zero server-side relay** — the server only handles registration, heartbeat, address exchange, punch signaling and relay configuration delivery.
+- **Optional manual relay** — select a relay node for a target in the admin page; it is used only when no direct path exists, and the server never touches the traffic.
 - **Real virtual adapter** — Wintun on Windows, kernel TUN on Linux. Just `ping 10.88.x.y`, `ssh`, or browse `http://10.88.x.y:port`; no SOCKS5 proxy or port mapping needed.
 - **Self-hosted server supported** — use the author's public heartbeat server out of the box (only a server address is required and the network secret is fetched automatically), or deploy your own private server as described in section 3.
 - **End-to-end encryption** — X25519 static keypair, HKDF-SHA256 session keys, AES-256-GCM packet authentication; optional full-encryption mode.
@@ -155,6 +155,12 @@ lynet-server version
 ```
 
 The web panel can rename nodes, change IPs, disable/delete nodes, and supports **multi-select batch IP release** right in the node table (hot-applied within 10 seconds). IPs are assigned randomly within packed /24 blocks; leases are no longer permanent — deleting a node frees the address, and nodes offline for over 7 days are cleaned up together with their leases. It **only exposes metadata and has no traffic-forwarding capability**.
+
+### Selecting a manual peer relay
+
+Use the **Relay** column in the node table to choose a relay node for a target (or keep "Direct"). Typical case: A↔B and B↔C work but A↔C does not — set C's relay to B, and A→C traffic is forwarded by B with the return path learned automatically. The setting is delivered on the next heartbeat (about 10 seconds).
+
+Both the source and the relay node must run **v1.0.18 or newer**; older clients ignore relay packets. The relay node must be able to reach both ends. The server only delivers the configuration and never forwards traffic.
 
 ### Pointing clients at your server
 
