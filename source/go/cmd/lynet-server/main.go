@@ -32,7 +32,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.19"
+const Version = "1.0.23"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -67,6 +67,7 @@ type nodeState struct {
 	ID         string   `json:"id"`
 	Name       string   `json:"name"`
 	Platform   string   `json:"platform"`
+	Version    string   `json:"version,omitempty"`
 	PubKey     string   `json:"pubkey"`
 	IP         string   `json:"ip"`
 	Token      string   `json:"token"`
@@ -95,6 +96,9 @@ type state struct {
 	// Relays maps a target node ID to the node ID selected by the administrator
 	// as its designated relay. Persisted so a server restart keeps the topology.
 	Relays map[string]string `json:"relays,omitempty"`
+	// Migration is pushed to every client on the next heartbeat. Clients that
+	// apply it re-join the target server as if starting for the first time.
+	Migration *model.MigrationInfo `json:"migration,omitempty"`
 }
 
 type server struct {
@@ -386,14 +390,18 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 		ns.Name = req.Name
 	}
 	ns.Platform = req.Platform
+	if req.Version != "" {
+		ns.Version = req.Version
+	}
 	ns.PubKey = req.PubKey
 	ns.UDPPort = req.UDPPort
 	ns.LastSeen = time.Now().Unix()
 	ip := ns.IP
+	migration := s.migrationLocked()
 	s.mu.Unlock()
 	s.save()
 
-	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: s.cfg.CIDR, ServerUDP: s.adv})
+	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Migration: migration})
 }
 
 func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -431,6 +439,9 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	}
 	if req.PubKey != "" {
 		ns.PubKey = req.PubKey
+	}
+	if req.Version != "" {
+		ns.Version = req.Version
 	}
 	now := time.Now().Unix()
 	// 全局会合时隙：下一个 10 秒整点。所有在线节点按同一批时刻同时发包，
@@ -497,6 +508,7 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		resp.Peers = append(resp.Peers, pi)
 	}
 	resp.Relays = s.relayMapLocked()
+	resp.Migration = s.migrationLocked()
 	s.mu.Unlock()
 	sort.Slice(resp.Peers, func(i, j int) bool { return resp.Peers[i].ID < resp.Peers[j].ID })
 	writeJSON(w, resp)
@@ -1040,15 +1052,16 @@ func (s *server) load() {
 	}
 	// leases 单独用 RawMessage 解析，兼容早期版本的 map[string]string 格式。
 	var raw struct {
-		Nodes  map[string]*nodeState `json:"nodes"`
-		Leases json.RawMessage       `json:"leases"`
-		Relays map[string]string     `json:"relays"`
+		Nodes     map[string]*nodeState `json:"nodes"`
+		Leases    json.RawMessage       `json:"leases"`
+		Relays    map[string]string     `json:"relays"`
+		Migration *model.MigrationInfo  `json:"migration"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		s.lg.Printf("状态文件损坏，忽略: %v", err)
 		return
 	}
-	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays}
+	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays, Migration: raw.Migration}
 	if st.Nodes == nil {
 		st.Nodes = map[string]*nodeState{}
 	}
