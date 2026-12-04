@@ -32,6 +32,10 @@ type SyncReq struct {
 	// Unconnected 是本机当前未直连的在线节点 ID 列表（hex）。
 	// 服务端据此向双方下发定向打洞任务（PunchHint），在统一时隙用实时地址互打。
 	Unconnected []string `json:"unconnected,omitempty"`
+	// Prflx reports peer endpoints observed by this node in recent valid packets.
+	// Format: "<peer-id-hex>=<ip:port>". The server returns these endpoints to
+	// the observer as ICE-style peer-reflexive punch candidates.
+	Prflx []string `json:"prflx,omitempty"`
 }
 
 // PunchHint 服务端下发的定向打洞任务：在 At 时刻朝 TargetID 的 Endpoints 发包。
@@ -67,5 +71,8 @@ type SyncResp struct {
 	// PunchHints 是服务端为"互相连不上"的节点对计算的定向打洞任务。
 	// 客户端在 At 时刻对指定目标用给定地址发包，与对端同时打开 NAT 映射。
 	PunchHints []PunchHint `json:"punch_hints,omitempty"`
-	Error      string      `json:"error"`
+	// Relays maps target node ID (hex) to the node ID (hex) chosen by the
+	// administrator as its relay. Clients use it only when direct is unavailable.
+	Relays map[string]string `json:"relays,omitempty"`
+	Error  string            `json:"error"`
 }
