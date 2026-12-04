@@ -56,16 +56,27 @@ $shimBody = @'
 setlocal enabledelayedexpansion
 for /f "tokens=2 delims=:" %%a in ('chcp') do set "_cp=%%a"
 chcp 65001 >nul
+rem Read-only queries (peers/status/ip/version/help/diag, and no-arg=status) pause
+rem on exit, so running them from a shortcut / double-click does not flash away.
+rem Action commands (start/stop/restart/run) must not pause.
+set "_cmd=%~1"
+if "%_cmd%"=="" set "_cmd=status"
+set "_pause=0"
+for %%c in (status st peers ls ip myip version -v --version help -h --help diag) do (
+  if /i "%_cmd%"=="%%c" set "_pause=1"
+)
 if "%~1"=="" (
   "%~dp0lynet-cpp.exe" status
   echo.
   echo   usage: lynet [run^|start^|stop^|restart^|status^|peers^|ip^|version^|help]
   echo.
-  pause
-  set "_rc=0"
 ) else (
   "%~dp0lynet-cpp.exe" %*
-  set "_rc=!ERRORLEVEL!"
+)
+set "_rc=!ERRORLEVEL!"
+if "%_pause%"=="1" (
+  echo.
+  pause
 )
 chcp %_cp% >nul
 exit /b %_rc%
