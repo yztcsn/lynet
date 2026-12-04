@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,11 +32,18 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.14"
+const Version = "1.0.19"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
 const onlineTimeout = int64(30)
+
+const (
+	// prflxTTL keeps peer-reflexive candidates fresh across a few sync cycles.
+	prflxTTL int64 = 120
+	// maxPrflxEndpointsPerPeer bounds memory and hint size for noisy peers.
+	maxPrflxEndpointsPerPeer = 8
+)
 
 func nodeOnline(n *nodeState, now int64) bool {
 	return n != nil && !n.Banned && n.LastSeen > 0 && now-n.LastSeen < onlineTimeout
@@ -84,6 +92,9 @@ type leaseState struct {
 type state struct {
 	Nodes  map[string]*nodeState  `json:"nodes"`
 	Leases map[string]*leaseState `json:"leases"` // nodeID -> 租约
+	// Relays maps a target node ID to the node ID selected by the administrator
+	// as its designated relay. Persisted so a server restart keeps the topology.
+	Relays map[string]string `json:"relays,omitempty"`
 }
 
 type server struct {
@@ -101,6 +112,11 @@ type server struct {
 	// 纯内存、不持久化：打洞是即时需求，服务重启后客户端下一轮心跳会重新上报。
 	// 受 s.mu 保护。TTL 略大于两个同步周期，过期请求自动清理。
 	wantPunch map[string]map[string]int64
+	// prflx stores peer endpoints observed by each node in recent data-plane packets.
+	// Layout: observer ID -> peer ID -> endpoint -> observation timestamp.
+	// The server feeds these endpoints back into punch hints as ICE-style
+	// peer-reflexive candidates. Pure memory, protected by s.mu.
+	prflx map[string]map[string]map[string]int64
 	// punchLog/punchLogged 记录最近一次撮合下发的日志并按 (self,target,at) 去重，
 	// 供 Web 管理端「双向撮合」选项卡展示。纯内存，重启即清空。
 	punchLog    []punchLogEntry
@@ -154,7 +170,7 @@ func main() {
 		lg.Fatalf("cidr 非法: 必须是 IPv4 且掩码位数在 8-30 之间（当前 %s）", cfg.CIDR)
 	}
 
-	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}}, wantPunch: map[string]map[string]int64{}, punchLogged: map[string]int64{}}
+	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}, Leases: map[string]*leaseState{}, Relays: map[string]string{}}, wantPunch: map[string]map[string]int64{}, prflx: map[string]map[string]map[string]int64{}, punchLogged: map[string]int64{}}
 	s.load()
 	s.adv = cfg.Advertise
 	if s.adv == "" {
@@ -447,6 +463,10 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		}
 		s.wantPunch[req.ID][to] = now
 	}
+	// Peer-reflexive endpoints observed by this node are part of the current
+	// NAT mapping toward each peer. Feed them back as punch candidates so both
+	// sides keep targeting the mapping that actually carried a packet.
+	s.recordPrflxLocked(req.ID, req.Prflx, now)
 	// 为每个"互相想连"的节点对生成定向打洞任务：A 想连 B 时，A 和 B 都会
 	// 收到指向对方的 hint（同一 At 时刻 + 服务端最新观测地址），双方同时发包。
 	resp.PunchHints = s.punchHintsLocked(req.ID, rendezvousAt)
@@ -472,12 +492,159 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		if other.ObservedV6 != "" && now-other.ObservedAt < 120 {
 			pi.Endpoints = append(pi.Endpoints, other.ObservedV6)
 		}
+		pi.Endpoints = append(pi.Endpoints, s.prflxForLocked(req.ID, id, now)...)
 		pi.Endpoints = append(pi.Endpoints, other.Local...)
 		resp.Peers = append(resp.Peers, pi)
 	}
+	resp.Relays = s.relayMapLocked()
 	s.mu.Unlock()
 	sort.Slice(resp.Peers, func(i, j int) bool { return resp.Peers[i].ID < resp.Peers[j].ID })
 	writeJSON(w, resp)
+}
+
+// recordPrflxLocked stores peer endpoints observed by a node in the data plane.
+// Reports are encoded as "<peer-id>=<ip:port>" so all clients can send them
+// without relying on nested JSON support. Callers must hold s.mu.
+func (s *server) recordPrflxLocked(observer string, reports []string, now int64) {
+	if len(reports) == 0 {
+		return
+	}
+	if s.prflx == nil {
+		s.prflx = map[string]map[string]map[string]int64{}
+	}
+	for _, report := range reports {
+		parts := strings.SplitN(report, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		peer, endpoint := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		if peer == "" || peer == observer || endpoint == "" {
+			continue
+		}
+		ap, err := netip.ParseAddrPort(endpoint)
+		if err != nil || !ap.IsValid() || ap.Port() == 0 {
+			continue
+		}
+		if s.st != nil {
+			if n := s.st.Nodes[peer]; n == nil || n.Banned {
+				continue
+			}
+		}
+		byPeer := s.prflx[observer]
+		if byPeer == nil {
+			byPeer = map[string]map[string]int64{}
+			s.prflx[observer] = byPeer
+		}
+		eps := byPeer[peer]
+		if eps == nil {
+			eps = map[string]int64{}
+			byPeer[peer] = eps
+		}
+		for ep, at := range eps {
+			if now-at > prflxTTL {
+				delete(eps, ep)
+			}
+		}
+		eps[endpoint] = now
+		if len(eps) > maxPrflxEndpointsPerPeer {
+			type prflxItem struct {
+				endpoint string
+				at       int64
+			}
+			items := make([]prflxItem, 0, len(eps))
+			for ep, at := range eps {
+				items = append(items, prflxItem{endpoint: ep, at: at})
+			}
+			sort.Slice(items, func(i, j int) bool { return items[i].at > items[j].at })
+			next := map[string]int64{}
+			for i := 0; i < maxPrflxEndpointsPerPeer && i < len(items); i++ {
+				next[items[i].endpoint] = items[i].at
+			}
+			byPeer[peer] = next
+		}
+	}
+	s.prunePrflxLocked(now)
+}
+
+// prunePrflxLocked removes stale peer-reflexive observations. Callers must hold s.mu.
+func (s *server) prunePrflxLocked(now int64) {
+	for observer, byPeer := range s.prflx {
+		for peer, eps := range byPeer {
+			for endpoint, at := range eps {
+				if now-at > prflxTTL {
+					delete(eps, endpoint)
+				}
+			}
+			if len(eps) == 0 {
+				delete(byPeer, peer)
+			}
+		}
+		if len(byPeer) == 0 {
+			delete(s.prflx, observer)
+		}
+	}
+}
+
+// prflxForLocked returns fresh peer endpoints observed by observer, newest first.
+// Callers must hold s.mu.
+func (s *server) prflxForLocked(observer, peer string, now int64) []string {
+	eps := s.prflx[observer][peer]
+	if len(eps) == 0 {
+		return nil
+	}
+	type prflxItem struct {
+		endpoint string
+		at       int64
+	}
+	items := make([]prflxItem, 0, len(eps))
+	for endpoint, at := range eps {
+		if now-at <= prflxTTL {
+			items = append(items, prflxItem{endpoint: endpoint, at: at})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].at > items[j].at })
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		out = append(out, item.endpoint)
+	}
+	return out
+}
+
+// punchPortSpan 是定向打洞时对每个观测端口向两侧预测的候选数（±1…±64）。
+// 对称 NAT 的访问目标不同会分配不同外部端口，服务端观测端口只是起点。
+const punchPortSpan = 64
+
+// expandPunchEndpoints 把观测地址扩展为“精确端口 + ±1…±16”候选。
+// 顺序为 exact, +1, -1, +2, -2 ...，让最可能的端口先被扫到；结果去重且保序。
+func expandPunchEndpoints(endpoints []string) []string {
+	out := make([]string, 0, len(endpoints)*(2*punchPortSpan+1))
+	seen := make(map[string]bool, cap(out))
+	add := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, ep := range endpoints {
+		ap, err := netip.ParseAddrPort(ep)
+		if err != nil || ap.Port() == 0 || ap.Port() > 65535 {
+			add(ep)
+			continue
+		}
+		add(ep)
+		base := int(ap.Port())
+		for d := 1; d <= punchPortSpan; d++ {
+			for _, sign := range [...]int{1, -1} {
+				p := base + sign*d
+				if p < 1 || p > 65535 {
+					continue
+				}
+				add(net.JoinHostPort(ap.Addr().String(), strconv.Itoa(p)))
+			}
+		}
+	}
+	return out
 }
 
 // punchHintsLocked 为 self 计算定向打洞任务。调用方须持有 s.mu。
@@ -522,6 +689,9 @@ func (s *server) punchHintsLocked(self string, at int64) []model.PunchHint {
 	for _, id := range targets {
 		other := s.st.Nodes[id]
 		h := model.PunchHint{TargetID: id, At: at}
+		// Peer-reflexive endpoints seen by this node are the freshest mapping
+		// toward the target, so they go ahead of server-observed candidates.
+		h.Endpoints = append(h.Endpoints, s.prflxForLocked(self, id, now)...)
 		// 服务端最近观测到的公网地址优先（IPv4 与 IPv6 都给，客户端自行选择可用族）。
 		if other.Observed != "" && now-other.ObservedAt < 120 {
 			h.Endpoints = append(h.Endpoints, other.Observed)
@@ -532,6 +702,7 @@ func (s *server) punchHintsLocked(self string, at int64) []model.PunchHint {
 		if len(h.Endpoints) == 0 {
 			continue
 		}
+		h.Endpoints = expandPunchEndpoints(h.Endpoints)
 		out = append(out, h)
 		s.recordPunchLocked(self, id, h.Endpoints, at)
 	}
@@ -550,6 +721,7 @@ func (s *server) handleDeregister(w http.ResponseWriter, r *http.Request, body [
 	if ns := s.st.Nodes[req.ID]; ns != nil && ns.Token == req.Token {
 		delete(s.st.Nodes, req.ID)
 		s.releaseLease(req.ID)
+		s.cleanupRelaysLocked(req.ID)
 	}
 	s.mu.Unlock()
 	s.save()
@@ -711,6 +883,7 @@ func (s *server) sweepLeases(now, ttl int64) int {
 		ns := s.st.Nodes[id]
 		if ns == nil {
 			delete(s.st.Leases, id)
+			s.cleanupRelaysLocked(id)
 			s.lg.Printf("租约回收：节点 %s (%s) 已不存在，释放 %s", lease.Name, id, lease.IP)
 			removed++
 			continue
@@ -718,6 +891,7 @@ func (s *server) sweepLeases(now, ttl int64) int {
 		if ttl > 0 && ns.LastSeen > 0 && now-ns.LastSeen > ttl {
 			delete(s.st.Leases, id)
 			delete(s.st.Nodes, id)
+			s.cleanupRelaysLocked(id)
 			s.lg.Printf("租约回收：节点 %s (%s) 离线超过 %d 小时，释放 %s", ns.Name, id, ttl/3600, ns.IP)
 			removed++
 		}
@@ -868,12 +1042,13 @@ func (s *server) load() {
 	var raw struct {
 		Nodes  map[string]*nodeState `json:"nodes"`
 		Leases json.RawMessage       `json:"leases"`
+		Relays map[string]string     `json:"relays"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		s.lg.Printf("状态文件损坏，忽略: %v", err)
 		return
 	}
-	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}}
+	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays}
 	if st.Nodes == nil {
 		st.Nodes = map[string]*nodeState{}
 	}
@@ -893,6 +1068,9 @@ func (s *server) load() {
 	}
 	if st.Leases == nil {
 		st.Leases = map[string]*leaseState{}
+	}
+	if st.Relays == nil {
+		st.Relays = map[string]string{}
 	}
 	s.st = &st
 	// 老版本状态文件可能没有 created_at：用已有的首次心跳记录补齐显示。
