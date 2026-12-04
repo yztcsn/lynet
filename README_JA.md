@@ -8,13 +8,13 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 最新バージョン v1.0.24：プロセス監視による自動再起動
+> ## 🆕 最新バージョン v1.0.25：プロセス監視による自動再起動
 >
 > - **Windows のプロセス監視**：ワンクリック導入スクリプトが登録するタスクを「起動時 + 5 分ごとの繰り返し」の二重トリガーに変更し、`IgnoreNew` を組み合わせました。クライアントプロセスが強制終了・クラッシュ・異常終了しても最大 5 分で自動的に復帰します。プロセスが生存中なら二重起動しません。アンインストールスクリプトは引き続き同じタスクを削除します。
 > - **Linux のサービス監視**：systemd ユニットは `Restart=always` を維持し、プロセス終了後すぐにシステムがサービスを再起動します。
 > - **以前のバージョンからの引き継ぎ**：ハートビートサーバーの移行と検出ページへのフォールバック、管理画面のクライアントバージョン列、手動ノードリレーと自動逆向きルーティング、管理画面の自動更新保護、ICE 形式の prflx エンドポイントの折り返し、ポート予測 ±64、対象を指定した双方向 NAT ホールパンチング、トークンの永続化 + 公開鍵の認領、IPv6 補助ダイレクト接続。
 >
-> ダウンロード：`client/`（Windows C++ / Go-headless、Linux）、`installers/`（ワンクリックパッケージ）、`lynet-android-v1.0.24.apk`（署名済み）。詳細は [Release の説明](https://github.com/yztcsn/lynet/releases/tag/v1.0.24) をご覧ください。
+> ダウンロード：`client/`（Windows C++ / Go-headless、Linux）、`installers/`（ワンクリックパッケージ）、`lynet-android-v1.0.25.apk`（署名済み）。詳細は [Release の説明](https://github.com/yztcsn/lynet/releases/tag/v1.0.25) をご覧ください。
 
 lynet は**純粋な P2P のサイト間仮想LAN**ツールです。TUN 仮想ネットワークアダプタを使用して、各地に分散したマシンを同じサブネット（`10.88.0.0/16`）に配置し、ノード間で直接 UDP 接続を確立します。トラフィックは**いかなるサーバーも介しません**。
 
@@ -45,11 +45,11 @@ lynet は**純粋な P2P のサイト間仮想LAN**ツールです。TUN 仮想�
 
 1. 本リポジトリから `client/windows-go-headless/`（無画面版）、`client/windows-cpp/`（C++ 版）、または `client/linux/`（Linux）のディレクトリ全体をダウンロードします；
 2. `install.bat` を右クリック → **管理者として実行**；
-3. スクリプトにはサーバーアドレス `YOUR_SERVER_IP:7788` が組み込まれており、サーバーからネットワークシークレットを自動取得し、ノード設定を生成し、`lynet` という名前の仮想ネットワークアダプタを作成して `10.88.x.y` を割り当て、起動時の自動起動を登録します。
+3. スクリプトにはサーバーアドレス `47.108.48.69:7788` が組み込まれており、サーバーからネットワークシークレットを自動取得し、ノード設定を生成し、`lynet` という名前の仮想ネットワークアダプタを作成して `10.88.x.y` を割り当て、起動時の自動起動を登録します。
 
 > サーバーを変更したい場合は、`install.bat` の先頭のこの行だけを書き換えればOKです：
 > ```bat
-> set "SERVER=YOUR_SERVER_IP:7788"
+> set "SERVER=47.108.48.69:7788"
 > ```
 
 ### 2. 確認する
@@ -112,7 +112,7 @@ lynet restart    # 重启客户端
 
 ```bash
 cd client/linux
-sudo bash install.sh client -s YOUR_SERVER_IP:7788   # 默认作者心跳服务器，密钥自动领取
+sudo bash install.sh client -s 47.108.48.69:7788   # 默认作者心跳服务器，密钥自动领取
 # 自建服务端且关闭 open_join 时：
 sudo bash install.sh client -s <你的服务器IP> -k <密钥>
 ```
