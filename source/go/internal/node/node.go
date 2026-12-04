@@ -32,7 +32,21 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.14"
+const Version = "1.0.19"
+
+const (
+	prflxTTL                 = 120 * time.Second
+	maxPrflxEndpointsPerPeer = 8
+	confirmedRxTTL           = 12 * time.Second
+	relayRouteTTL            = 5 * time.Minute
+)
+
+// relayRoute is a locally learned reverse route: origin -> via.
+// It is refreshed by every forwarded packet and expires when traffic stops.
+type relayRoute struct {
+	via [8]byte
+	at  time.Time
+}
 
 // Peer 是一个对端节点。
 type Peer struct {
@@ -55,6 +69,9 @@ type Peer struct {
 	lastRecv   atomic.Int64
 	lastSend   atomic.Int64
 	lastSwLog  atomic.Int64
+	// confirmedRx is the last time a PONG or real data proved that this peer
+	// can receive our packets. Control packets must not silence punching.
+	confirmedRx atomic.Int64
 	// 激进打洞的扫描窗口状态，受 n.mu 保护。
 	scanStart time.Time
 	scanRound int
@@ -129,6 +146,18 @@ type Node struct {
 	clockOffset atomic.Int64
 	lastErr     atomic.Value // string
 
+	// prflxMu protects peer-reflexive endpoints observed in inbound packets.
+	// They are reported to the server and reused as punch candidates.
+	prflxMu   sync.Mutex
+	prflxSeen map[[8]byte]map[netip.AddrPort]int64
+
+	// relayRoutes is the server-configured target -> relay map, and relayVia is
+	// the reverse route learned from forwarded packets. Both are consulted only
+	// when a direct path to the target has not been confirmed.
+	relayRoutes atomic.Value // map[[8]byte][8]byte
+	relayViaMu  sync.Mutex
+	relayVia    map[[8]byte]relayRoute
+
 	// 统计：用于定位丢包/性能瓶颈
 	rxPkts      atomic.Uint64
 	txPkts      atomic.Uint64
@@ -175,13 +204,14 @@ type nodeReader struct {
 // New 创建节点。
 func New(c *cfg.Config, id *cfg.Identity, priv *ecdh.PrivateKey, lg *log.Logger) (*Node, error) {
 	n := &Node{
-		Cfg:      c,
-		Identity: id,
-		priv:     priv,
-		pub:      priv.PublicKey().Bytes(),
-		peers:    make(map[[8]byte]*Peer),
-		log:      lg,
-		stop:     make(chan struct{}),
+		Cfg:       c,
+		Identity:  id,
+		priv:      priv,
+		pub:       priv.PublicKey().Bytes(),
+		peers:     make(map[[8]byte]*Peer),
+		prflxSeen: make(map[[8]byte]map[netip.AddrPort]int64),
+		log:       lg,
+		stop:      make(chan struct{}),
 	}
 	n.txPool.New = func() any { return make([]byte, 0, 2048) }
 	for _, s := range c.LanNetworks {
@@ -543,6 +573,7 @@ func (n *Node) sync() error {
 		UDPPort:        int(n.localPort.Load()),
 		LocalEndpoints: n.localEndpoints(),
 		Unconnected:    n.unconnectedIDs(),
+		Prflx:          n.prflxReports(),
 	}
 	var resp model.SyncResp
 	if err := n.httpDo("/api/sync", &req, &resp); err != nil {
@@ -579,6 +610,7 @@ func (n *Node) sync() error {
 		// 这一轮能抢先撞开 NAT，双保险。
 		go n.punchDirected(resp.RendezvousAt)
 	}
+	n.applyRelayRoutes(resp.Relays)
 	n.applySync(resp.Peers)
 	return nil
 }
@@ -588,18 +620,149 @@ func (n *Node) serverNow() int64 {
 	return time.Now().Unix() + n.clockOffset.Load()
 }
 
-// unconnectedIDs 返回当前在线但尚未直连的对端 ID（hex）。
-// 服务端据此把双方拉进同一个会合时隙做定向互打。
+// unconnectedIDs 返回当前在线但尚未确认双向直连的对端 ID（hex）。
+// 一端收到探测包就停止上报会让另一端永远等不到继续撮合，因此这里以
+// PONG/真实数据确认作为双向可达条件。
 func (n *Node) unconnectedIDs() []string {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	out := make([]string, 0, len(n.peers))
+	now := time.Now()
 	for id, p := range n.peers {
-		if p.online && !p.hasActive {
-			out = append(out, hex.EncodeToString(id[:]))
+		if !p.online {
+			continue
+		}
+		confirmed := p.confirmedRx.Load()
+		if p.hasActive && confirmed != 0 && now.Sub(time.Unix(0, confirmed)) < confirmedRxTTL {
+			continue
+		}
+		out = append(out, hex.EncodeToString(id[:]))
+	}
+	return out
+}
+
+// notePrflx records the source endpoint of a successfully authenticated peer
+// packet. The server returns it to us as a fresh punch candidate.
+func (n *Node) notePrflx(id [8]byte, ap netip.AddrPort) {
+	if !ap.IsValid() || ap.Port() == 0 || ap.Addr().IsUnspecified() || ap.Addr().IsLoopback() {
+		return
+	}
+	if n.isVirtualIP(ap.Addr()) || n.isExcludedIP(ap.Addr()) {
+		return
+	}
+	now := time.Now().UnixNano()
+	n.prflxMu.Lock()
+	defer n.prflxMu.Unlock()
+	if n.prflxSeen == nil {
+		n.prflxSeen = make(map[[8]byte]map[netip.AddrPort]int64)
+	}
+	eps := n.prflxSeen[id]
+	if eps == nil {
+		eps = make(map[netip.AddrPort]int64)
+		n.prflxSeen[id] = eps
+	}
+	for endpoint, at := range eps {
+		if time.Duration(now-at) > prflxTTL {
+			delete(eps, endpoint)
+		}
+	}
+	eps[ap] = now
+	for len(eps) > maxPrflxEndpointsPerPeer {
+		var oldestEP netip.AddrPort
+		var oldestAt int64
+		for endpoint, at := range eps {
+			if !oldestEP.IsValid() || at < oldestAt {
+				oldestEP, oldestAt = endpoint, at
+			}
+		}
+		delete(eps, oldestEP)
+	}
+}
+
+// prflxReports encodes observed endpoints as "<peer-id>=<ip:port>" strings.
+func (n *Node) prflxReports() []string {
+	now := time.Now().UnixNano()
+	n.prflxMu.Lock()
+	defer n.prflxMu.Unlock()
+	out := make([]string, 0, len(n.prflxSeen))
+	for id, eps := range n.prflxSeen {
+		for endpoint, at := range eps {
+			if time.Duration(now-at) > prflxTTL {
+				continue
+			}
+			out = append(out, hex.EncodeToString(id[:])+"="+endpoint.String())
 		}
 	}
 	return out
+}
+
+// applyRelayRoutes stores the relay map delivered by the server.
+func (n *Node) applyRelayRoutes(routes map[string]string) {
+	out := make(map[[8]byte][8]byte, len(routes))
+	for targetHex, relayHex := range routes {
+		tb, err1 := hex.DecodeString(targetHex)
+		rb, err2 := hex.DecodeString(relayHex)
+		if err1 != nil || err2 != nil || len(tb) != 8 || len(rb) != 8 {
+			continue
+		}
+		var target, relay [8]byte
+		copy(target[:], tb)
+		copy(relay[:], rb)
+		if target == n.ID || relay == n.ID || target == relay {
+			continue
+		}
+		out[target] = relay
+	}
+	n.relayRoutes.Store(out)
+}
+
+// noteRelayVia records a reverse route learned from a forwarded packet.
+func (n *Node) noteRelayVia(origin, via [8]byte) {
+	if origin == n.ID || via == n.ID || origin == via {
+		return
+	}
+	n.relayViaMu.Lock()
+	if n.relayVia == nil {
+		n.relayVia = map[[8]byte]relayRoute{}
+	}
+	n.relayVia[origin] = relayRoute{via: via, at: time.Now()}
+	n.relayViaMu.Unlock()
+}
+
+// relayFor returns the relay to use for id, or false when direct should win.
+func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
+	var zero [8]byte
+	if id == n.ID {
+		return zero, false
+	}
+	if p := n.peerByID(id); p != nil {
+		n.mu.RLock()
+		direct := p.hasActive
+		n.mu.RUnlock()
+		confirmed := p.confirmedRx.Load()
+		if direct && confirmed != 0 && time.Since(time.Unix(0, confirmed)) < confirmedRxTTL {
+			return zero, false
+		}
+	}
+	if routes, _ := n.relayRoutes.Load().(map[[8]byte][8]byte); routes != nil {
+		if via, ok := routes[id]; ok && via != id && via != n.ID {
+			return via, true
+		}
+	}
+	n.relayViaMu.Lock()
+	route, ok := n.relayVia[id]
+	n.relayViaMu.Unlock()
+	if ok && time.Since(route.at) < relayRouteTTL && route.via != id && route.via != n.ID {
+		return route.via, true
+	}
+	return zero, false
+}
+
+// peerByID looks up a peer by its 8-byte node ID.
+func (n *Node) peerByID(id [8]byte) *Peer {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.peers[id]
 }
 
 func (n *Node) applySync(list []model.PeerInfo) {
@@ -1389,7 +1552,22 @@ func (n *Node) dialLocal(addr netip.AddrPort) (net.Conn, error) {
 	return d.Dial("tcp", netip.AddrPortFrom(ip, addr.Port()).String())
 }
 
+// sendInner applies administrator-configured relays to real data frames.
+// Punch/keep/ping probes always stay direct so hole punching is never masked.
 func (n *Node) sendInner(p *Peer, typ byte, inner []byte) error {
+	if typ == proto.TypeData && len(inner) > 0 &&
+		(inner[0] == proto.InnerIP || inner[0] == proto.InnerStream) {
+		if via, ok := n.relayFor(p.ID); ok {
+			if rp := n.peerByID(via); rp != nil && rp != p {
+				return n.sendInnerDirect(rp, proto.TypeData, proto.EncodeRelayRequest(p.ID, n.ID, inner))
+			}
+		}
+	}
+	return n.sendInnerDirect(p, typ, inner)
+}
+
+// sendInnerDirect is the raw send path without relay routing.
+func (n *Node) sendInnerDirect(p *Peer, typ byte, inner []byte) error {
 	n.mu.RLock()
 	sess := p.sess
 	active := p.active
@@ -1546,6 +1724,7 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 	if err != nil {
 		return
 	}
+	n.notePrflx(p.ID, addr)
 	if typ != proto.TypeFast && typ != proto.TypeRaw {
 		// 高速/明文分支返回的 inner 直接指向读缓冲，不能让它变成 decBuf，
 		// 否则下一次全加密解包的 dst 会与密文重叠导致数据损坏。
@@ -1569,6 +1748,9 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 		// 循环。现在只有 PONG（我主动探测的回包，双向铁证）和真实数据包能接管
 		// active，探测包只加入候选列表。
 		isCtl := typ == proto.TypePunch || isKeep || isPing
+		if !isCtl || isPong {
+			p.confirmedRx.Store(nowNano)
+		}
 		// 快路径：绝大多数数据来自当前活跃地址，不需要拿 n.mu，也不打分。
 		act, _ := p.activeFast.Load().(netip.AddrPort)
 		if !isCtl && act.IsValid() && act == addr {
@@ -1636,6 +1818,56 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 	if len(inner) == 0 {
 		return
 	}
+	if inner[0] == proto.InnerRelay {
+		n.handleRelayInner(p, inner, addr)
+		return
+	}
+	n.handleInnerPayload(p, inner, addr)
+}
+
+// handleRelayInner processes a relay envelope. Request packets are forwarded
+// to the final target; forward packets teach the receiver a reverse route.
+func (n *Node) handleRelayInner(from *Peer, inner []byte, addr netip.AddrPort) {
+	mode, target, origin, payload, ok := proto.DecodeRelay(inner)
+	if !ok || len(payload) == 0 {
+		return
+	}
+	switch mode {
+	case proto.RelayRequest:
+		// The outer header is authenticated by the session with 'from', so the
+		// claimed origin must match it. This blocks spoofed relay envelopes.
+		if origin != from.ID {
+			return
+		}
+		if target == n.ID {
+			n.noteRelayVia(origin, from.ID)
+			n.handleInnerPayload(from, payload, addr)
+			return
+		}
+		tp := n.peerByID(target)
+		if tp == nil || tp.ID == from.ID {
+			return
+		}
+		n.mu.RLock()
+		online := tp.online
+		n.mu.RUnlock()
+		if !online {
+			return
+		}
+		// Send directly to the target: applying relay routing here would create
+		// a forwarding loop when the target also has a configured relay.
+		_ = n.sendInnerDirect(tp, proto.TypeData, proto.EncodeRelayForward(origin, payload))
+	case proto.RelayForward:
+		if origin == n.ID || origin == from.ID {
+			return
+		}
+		n.noteRelayVia(origin, from.ID)
+		n.handleInnerPayload(from, payload, addr)
+	}
+}
+
+// handleInnerPayload dispatches the original inner frame.
+func (n *Node) handleInnerPayload(p *Peer, inner []byte, addr netip.AddrPort) {
 	switch inner[0] {
 	case proto.InnerIP:
 		// 入口也要过滤：其它节点若未升级，仍可能把底层 VPN 的控制包发进来。
@@ -1694,7 +1926,6 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 			n.mu.Unlock()
 		}
 	}
-	_ = typ
 }
 
 func (n *Node) writeTUN(pkt []byte) {
