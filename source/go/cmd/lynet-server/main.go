@@ -31,7 +31,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.11"
+const Version = "1.0.14"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -101,6 +101,10 @@ type server struct {
 	// 纯内存、不持久化：打洞是即时需求，服务重启后客户端下一轮心跳会重新上报。
 	// 受 s.mu 保护。TTL 略大于两个同步周期，过期请求自动清理。
 	wantPunch map[string]map[string]int64
+	// punchLog/punchLogged 记录最近一次撮合下发的日志并按 (self,target,at) 去重，
+	// 供 Web 管理端「双向撮合」选项卡展示。纯内存，重启即清空。
+	punchLog    []punchLogEntry
+	punchLogged map[string]int64
 }
 
 func main() {
@@ -150,7 +154,7 @@ func main() {
 		lg.Fatalf("cidr 非法: 必须是 IPv4 且掩码位数在 8-30 之间（当前 %s）", cfg.CIDR)
 	}
 
-	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}}, wantPunch: map[string]map[string]int64{}}
+	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}}, wantPunch: map[string]map[string]int64{}, punchLogged: map[string]int64{}}
 	s.load()
 	s.adv = cfg.Advertise
 	if s.adv == "" {
@@ -529,6 +533,7 @@ func (s *server) punchHintsLocked(self string, at int64) []model.PunchHint {
 			continue
 		}
 		out = append(out, h)
+		s.recordPunchLocked(self, id, h.Endpoints, at)
 	}
 	return out
 }
