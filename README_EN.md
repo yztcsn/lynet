@@ -8,6 +8,18 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
+> ## 🆕 What's new in v1.0.11: Directed bidirectional hole-punching
+>
+> This release fixes a stubborn problem: some peers are **both online and both sending punch packets, yet never connect**. The root cause is timing — one side sends before the other's NAT mapping is open, and by the time the other sends, the first packets are already dropped. v1.0.11 solves it at the architecture level:
+>
+> - **Server-mediated pairing**: every heartbeat reports "online but not yet direct" peers. The server computes `punch_hints` for each such pair and, in a shared rendezvous slot (10-second aligned), hands each side the other's **freshly observed public address**.
+> - **Simultaneous directed burst**: both endpoints receive hints pointing at each other in the same slot and fire Keep+Ping bursts at those addresses, opening their NAT mappings at the same instant — turning a lucky guess into a manufactured hit window.
+> - **More accurate than local candidates**: hints use the server's latest observed address, bypassing stale or ZeroTier/Docker overlay-polluted candidates; addresses still pass overlay/virtual-network filtering, so no tunnel-in-tunnel loops.
+> - **All three platforms**: Go / C++ / Android clients supported; mixed old/new versions are safe and can be upgraded in batches (old clients simply don't receive hints, their existing punch logic is unaffected).
+> - **Carried over** from earlier releases: persistent token + public-key reclaim (no more 403 after upgrades/reinstalls), IPv6 auxiliary direct channel, global rendezvous slots, and Web admin rename fix + one-click offline host cleanup.
+>
+> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.11.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.11).
+
 lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
 
 The public server is only a **signaling / heartbeat server**: node registration, virtual IP allocation, address exchange and NAT hole-punching. It contains **no data-forwarding code path** — even a fully compromised server cannot see or relay your traffic. If hole-punching fails, the peers simply stay disconnected; there is no automatic fallback to a relay.
