@@ -37,6 +37,33 @@ func TestPunchHintsLockedBidirectional(t *testing.T) {
 	}
 }
 
+// TestPunchHintsIncludePeerReflexiveEndpoints verifies that an endpoint observed
+// by the requesting node is returned as a fresh punch candidate.
+func TestPunchHintsIncludePeerReflexiveEndpoints(t *testing.T) {
+	now := time.Now().Unix()
+	s := &server{
+		st:        &state{Nodes: map[string]*nodeState{}},
+		wantPunch: map[string]map[string]int64{},
+		prflx:     map[string]map[string]map[string]int64{},
+	}
+	const a, b = "nodeA", "nodeB"
+	s.st.Nodes[a] = &nodeState{ID: a, LastSeen: now, Observed: "1.1.1.1:1000", ObservedAt: now}
+	s.st.Nodes[b] = &nodeState{ID: b, LastSeen: now, Observed: "2.2.2.2:2000", ObservedAt: now}
+	s.wantPunch[b] = map[string]int64{a: now}
+
+	s.recordPrflxLocked(b, []string{"nodeA=9.9.9.9:9001"}, now)
+	hints := s.punchHintsLocked(b, 12345)
+	assertHint(t, hints, a, "9.9.9.9:9001", 12345)
+	assertHint(t, hints, a, "1.1.1.1:1000", 12345)
+	if got := s.prflxForLocked(b, a, now); len(got) != 1 || got[0] != "9.9.9.9:9001" {
+		t.Fatalf("prflx endpoints=%v, want [9.9.9.9:9001]", got)
+	}
+	s.prunePrflxLocked(now + prflxTTL + 1)
+	if got := s.prflxForLocked(b, a, now+prflxTTL+1); len(got) != 0 {
+		t.Fatalf("stale prflx endpoints must be removed, got %v", got)
+	}
+}
+
 func assertHint(t *testing.T, hints []model.PunchHint, target, endpoint string, at int64) {
 	t.Helper()
 	for _, h := range hints {
