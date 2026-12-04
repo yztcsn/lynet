@@ -307,9 +307,84 @@ type adminNode struct {
 	Online    bool   `json:"online"`
 	Banned    bool   `json:"banned"`
 	Observed  string `json:"observed"`
+	Relay     string `json:"relay,omitempty"` // relay node ID (hex), empty when direct-only
 	LastSeen  string `json:"last_seen"`
 	AgeSec    int64  `json:"age_sec"`
 	CreatedAt string `json:"created_at"`
+}
+
+// relayMapLocked returns the active relay routes for client sync. Only routes
+// whose target and relay both exist, are enabled and are online are delivered.
+// Callers must hold s.mu.
+func (s *server) relayMapLocked() map[string]string {
+	out := make(map[string]string, len(s.st.Relays))
+	now := time.Now().Unix()
+	for target, relay := range s.st.Relays {
+		if target == "" || relay == "" || target == relay {
+			continue
+		}
+		t, r := s.st.Nodes[target], s.st.Nodes[relay]
+		if t == nil || r == nil || t.Banned || r.Banned {
+			continue
+		}
+		if !nodeOnline(t, now) || !nodeOnline(r, now) {
+			continue
+		}
+		out[target] = relay
+	}
+	return out
+}
+
+// validateRelayLocked checks that a relay assignment cannot form a loop.
+// Callers must hold s.mu.
+func (s *server) validateRelayLocked(target, relay string) error {
+	if target == "" || relay == "" {
+		return fmt.Errorf("目标节点和中继节点都不能为空")
+	}
+	if target == relay {
+		return fmt.Errorf("节点不能给自己做中继")
+	}
+	t, r := s.st.Nodes[target], s.st.Nodes[relay]
+	if t == nil {
+		return fmt.Errorf("目标节点不存在")
+	}
+	if r == nil {
+		return fmt.Errorf("中继节点不存在")
+	}
+	if r.Banned {
+		return fmt.Errorf("中继节点已被禁用")
+	}
+	seen := map[string]bool{}
+	cur := relay
+	for i := 0; i < 8; i++ {
+		if cur == target {
+			return fmt.Errorf("中继链不能成环")
+		}
+		if seen[cur] {
+			return fmt.Errorf("中继链不能成环")
+		}
+		seen[cur] = true
+		next := s.st.Relays[cur]
+		if next == "" {
+			break
+		}
+		cur = next
+	}
+	return nil
+}
+
+// cleanupRelaysLocked drops every route that references one of the given IDs.
+// Callers must hold s.mu.
+func (s *server) cleanupRelaysLocked(ids ...string) {
+	drop := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		drop[id] = true
+	}
+	for target, relay := range s.st.Relays {
+		if drop[target] || drop[relay] {
+			delete(s.st.Relays, target)
+		}
+	}
 }
 
 func (s *server) adminNodes() map[string]any {
@@ -320,7 +395,7 @@ func (s *server) adminNodes() map[string]any {
 	for id, n := range s.st.Nodes {
 		an := adminNode{
 			ID: id, Name: n.Name, IP: n.IP, Platform: n.Platform, Banned: n.Banned,
-			Observed: n.Observed, Online: nodeOnline(n, now),
+			Observed: n.Observed, Online: nodeOnline(n, now), Relay: s.st.Relays[id],
 		}
 		if n.LastSeen > 0 {
 			an.LastSeen = time.Unix(n.LastSeen, 0).Format("2006-01-02 15:04:05")
@@ -417,6 +492,7 @@ func (s *server) adminDeleteOffline() (int, error) {
 		name, ip := n.Name, n.IP
 		delete(s.st.Nodes, id)
 		s.releaseLease(id)
+		s.cleanupRelaysLocked(id)
 		removed++
 		s.lg.Printf("管理端：一键清理离线节点 %s (%s)，已释放 IP %s", name, id, ip)
 	}
@@ -509,6 +585,7 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		// 租约不再永久：删除节点的同时释放 IP，地址立刻回到池子。
 		delete(s.st.Nodes, id)
 		s.releaseLease(id)
+		s.cleanupRelaysLocked(id)
 		s.lg.Printf("管理端：删除节点 %s (%s)，已释放 IP %s", ns.Name, id, ns.IP)
 	case "releaseip":
 		// 显式释放租约；节点若在线，下一次心跳会重新分配地址。
@@ -533,6 +610,22 @@ func (s *server) applyActionLocked(action, id, value string) error {
 			ns.LastSeen = 0
 		}
 		s.lg.Printf("管理端：%s 禁用状态 = %v", ns.Name, ns.Banned)
+	case "setrelay":
+		relay := strings.TrimSpace(value)
+		if err := s.validateRelayLocked(id, relay); err != nil {
+			return err
+		}
+		if s.st.Relays == nil {
+			s.st.Relays = map[string]string{}
+		}
+		s.st.Relays[id] = relay
+		s.lg.Printf("管理端：节点 %s (%s) 的流量指定由 %s 中继", ns.Name, id, relay)
+	case "clearrelay":
+		if s.st.Relays == nil {
+			s.st.Relays = map[string]string{}
+		}
+		delete(s.st.Relays, id)
+		s.lg.Printf("管理端：已清除节点 %s (%s) 的中继设置", ns.Name, id)
 	default:
 		return fmt.Errorf("未知操作")
 	}
@@ -574,6 +667,7 @@ h1{font-size:18px;margin:0 0 4px}
 .sub{color:#8b98ad;font-size:12px;margin-bottom:10px}
 label{display:block;font-size:12px;color:#9aa8bd;margin:8px 0 4px}
 input{width:100%;padding:7px 10px;border-radius:6px;border:1px solid #2a3550;background:#0f1522;color:#e6ebf5;font-size:13px;outline:none}
+select{padding:3px 4px;border-radius:6px;border:1px solid #2a3550;background:#0f1522;color:#e6ebf5;font-size:11px;max-width:150px;outline:none}
 input:focus{border-color:#3d6ff0}
 button{cursor:pointer;border:0;border-radius:6px;padding:7px 12px;font-size:13px;background:#3d6ff0;color:#fff}
 button:hover{background:#2f5cd8}
@@ -654,11 +748,11 @@ input[type=checkbox]{width:auto;cursor:pointer}
           <span class="sub" style="margin:0">勾选后批量释放 IP；「一键删除离线主机」只清理离线节点（30 秒宽限内视为在线），并释放其 IP。</span>
         </div>
         <table>
-          <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:210px">操作</th></tr></thead>
+          <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:160px">中继</th><th style="width:210px">操作</th></tr></thead>
           <tbody id="tb"></tbody>
         </table>
       </div>
-      <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
+      <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。「中继」列可为某台节点指定转发节点：当它与目标无法直连时，数据会经所选节点转发；直连恢复后自动优先直连。设置约 10 秒后由下一次心跳下发。</div>
     </div>
     <div id="viewPunch" class="hide">
       <div class="card table-wrap" style="padding:6px 10px">
@@ -746,6 +840,7 @@ function doLogin(){
 function doLogout(){api('/api/admin/logout',{}).then(function(){show('login')})}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 function load(){
+  var scrollY=window.scrollY||0;
   Promise.all([api('/api/admin/nodes'),api('/api/admin/leases')]).then(function(arr){
     var d=arr[0],ld=arr[1];
     if(d.error){show('login');return}
@@ -758,7 +853,7 @@ function load(){
       rows.push({
         id:l.id,name:l.name||n.name||l.id,ip:l.ip,
         hasNode:!!byId[l.id],online:n.online||false,banned:n.banned||false,
-        platform:n.platform||'',observed:n.observed||'',
+        platform:n.platform||'',observed:n.observed||'',relay:n.relay||'',
         createdAt:n.created_at||l.created_at||'',lastSeen:n.last_seen||'',ageSec:n.age_sec||0
       });
     });
@@ -766,7 +861,7 @@ function load(){
     d.nodes.forEach(function(n){
       if(!leases.some(function(l){return l.id===n.id})){
         rows.push({id:n.id,name:n.name,ip:n.ip,hasNode:true,online:n.online,banned:n.banned,
-          platform:n.platform,observed:n.observed,createdAt:n.created_at,lastSeen:n.last_seen,ageSec:n.age_sec||0})
+          platform:n.platform,observed:n.observed,relay:n.relay||'',createdAt:n.created_at,lastSeen:n.last_seen,ageSec:n.age_sec||0})
       }
     });
     $('cidr').textContent='虚拟网段 '+d.cidr+' · 共 '+d.nodes.length+' 个节点 · '+rows.length+' 条租约';
@@ -775,9 +870,10 @@ function load(){
       for(var i=0;i<4;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)-(y[i]||0)}
       return 0
     });
-    window._rows=rows;window._cidr=d.cidr;
+    window._rows=rows;window._cidr=d.cidr;window._allNodes=d.nodes||[];
     $('offlineCount').textContent='离线 '+rows.filter(function(n){return n.hasNode&&!n.online}).length;
-    renderRows()
+    renderRows();
+    window.scrollTo(0,scrollY)
   })
 }
 function renderRows(){
@@ -798,7 +894,24 @@ function renderRows(){
         '<td class="mono">'+esc(n.observed||'-')+'</td>'+
         '<td>'+esc(n.createdAt||'-')+'</td>'+
         '<td>'+esc(n.lastSeen||'-')+(n.lastSeen?' <span class="sub">('+ageText+')</span>':'')+'</td>'+
+        '<td class="relay-cell"></td>'+
         '<td class="actions"></td>';
+      var relayCell=tr.querySelector('.relay-cell');
+      if(n.hasNode){
+        var sel=document.createElement('select');
+        sel.title='该节点无法直连时由哪个节点转发';
+        var none=document.createElement('option');none.value='';none.textContent='直连';sel.appendChild(none);
+        (window._allNodes||[]).forEach(function(m){
+          if(m.id===n.id)return;
+          var o=document.createElement('option');o.value=m.id;o.textContent=m.name+' ('+m.ip+')';
+          if(m.id===n.relay)o.selected=true;sel.appendChild(o)
+        });
+        sel.onchange=function(){
+          if(sel.value)act('setrelay',n.id,sel.value);
+          else act('clearrelay',n.id,'')
+        };
+        relayCell.appendChild(sel)
+      }else{relayCell.textContent='-'}
       var td=tr.lastElementChild;
       if(n.hasNode){
         td.appendChild(btn('重命名',function(){
@@ -861,9 +974,27 @@ function act(action,id,value){
 }
 boot()
 // Auto refresh: node state turns offline within 30s after uninstall/disconnect.
-var loading=false;
+// Never rebuild the table while the user is operating a control, otherwise an
+// open relay dropdown or a half-finished button click is lost mid-action.
+var loading=false,uiBusy=false;
+function isFormControl(el){return !!(el&&/^(SELECT|INPUT|BUTTON|TEXTAREA)$/.test(el.tagName))}
+document.addEventListener('mousedown',function(e){
+  if(isFormControl(e.target))uiBusy=true
+});
+document.addEventListener('focusin',function(e){
+  if(isFormControl(e.target))uiBusy=true
+});
+document.addEventListener('change',function(e){
+  if(isFormControl(e.target))setTimeout(function(){uiBusy=false},800)
+});
+document.addEventListener('focusout',function(e){
+  if(isFormControl(e.target))setTimeout(function(){
+    uiBusy=isFormControl(document.activeElement)
+  },800)
+});
 setInterval(function(){
-  if(document.hidden||loading)return;
+  if(document.hidden||loading||uiBusy)return;
+  if(isFormControl(document.activeElement))return;
   if(!$('app')||$('app').classList.contains('hide'))return;
   loading=true;
   api('/api/admin/nodes').then(function(d){
