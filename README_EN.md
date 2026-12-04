@@ -8,14 +8,13 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 What's new in v1.0.23: heartbeat-server migration + client versions in the admin page
+> ## 🆕 What's new in v1.0.24: process watchdog, automatic restart after an unexpected exit
 >
-> - **Server migration**: a self-hosted server's admin console has a new "Server Migration" tab. After re-entering the admin credentials, the administrator can push a new heartbeat server address; the default port is used when none is given. On the next heartbeat, clients re-join the new server exactly like a fresh install: new network secret, token and virtual IP.
-> - **Discovery fallback**: when the heartbeat server cannot be reached, clients fetch the public discovery page (`https://example.invalid/discovery1`, returning `203.0.113.100:7788` in the example) and run the same initialization flow.
-> - **Version column**: the admin node table now shows the version reported by each client, so upgrades are easy to verify.
-> - **Carried over**: manual peer relays with automatic reverse routes, admin auto-refresh protection, ICE-style peer-reflexive endpoints, ±64 port prediction, directed bidirectional hole-punching, persistent token + public-key reclaim and IPv6 auxiliary direct channel.
+> - **Windows watchdog**: the one-click installer registers a scheduled task with two triggers — at startup plus a repeat every 5 minutes — combined with `IgnoreNew`. If the client process is killed, crashes or exits abnormally, it is brought back automatically within 5 minutes; a still-running instance is never started twice. The uninstaller still removes the same task.
+> - **Linux watchdog**: the systemd unit keeps `Restart=always`, so the service is restarted immediately by the system.
+> - **Carried over**: heartbeat-server migration and discovery fallback, client version column in the admin page, manual peer relays with automatic reverse routes, admin auto-refresh protection, ICE-style peer-reflexive endpoints, ±64 port prediction, directed bidirectional hole-punching, persistent token + public-key reclaim and IPv6 auxiliary direct channel.
 >
-> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.23.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.23).
+> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.24.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.24).
 
 lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
 
@@ -32,6 +31,7 @@ The public server is only a **signaling / heartbeat server**: node registration,
 - **Web admin UI** (self-hosted server) — rename nodes, change IPs, multi-select batch-release leases, disable/delete nodes; metadata only, no traffic capability.
 - **Cross-platform** — Linux (amd64 / arm64), Windows (C++ build / headless Go build).
 - **Single-binary deployment** — no third-party runtime dependencies.
+- **Process watchdog** — the Windows one-click package registers boot autostart plus a watchdog task every 5 minutes, so an unexpectedly exited process is restarted automatically; on Linux, systemd's `Restart=always` handles it.
 
 ---
 
