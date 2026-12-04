@@ -288,6 +288,14 @@ func (s *server) adminMux() http.Handler {
 		}
 		writeJSON(w, s.adminLeases())
 	})
+	mux.HandleFunc("/api/admin/punch", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authed(r) {
+			w.WriteHeader(401)
+			writeJSON(w, map[string]any{"error": "未登录"})
+			return
+		}
+		writeJSON(w, s.adminPunch())
+	})
 	return mux
 }
 
@@ -533,6 +541,7 @@ func (s *server) applyActionLocked(action, id, value string) error {
 
 func (s *server) startAdmin() error {
 	s.loadAdmin()
+	s.startPunchLogCleanup()
 	addr := s.cfg.AdminListen
 	if addr == "" {
 		addr = fmt.Sprintf("127.0.0.1:%d", 19999)
@@ -588,6 +597,15 @@ input[type=checkbox]{width:auto;cursor:pointer}
 .count{color:#6ea8fe}
 .bar-actions{display:flex;gap:8px;align-items:center;flex-wrap:nowrap}
 .actions{display:flex;gap:4px;align-items:center;flex-wrap:nowrap;white-space:nowrap}
+.tabs{display:flex;gap:6px;margin:12px 0 10px;border-bottom:1px solid #232d42}
+.tab{border:0;border-radius:6px 6px 0 0;padding:8px 14px;font-size:13px;background:transparent;color:#8b98ad}
+.tab:hover{background:#222c42;color:#e6ebf5}
+.tab.active{background:#3d6ff0;color:#fff}
+.log-line{border-bottom:1px solid #1f293d;padding:5px 0;white-space:normal;word-break:break-all}
+.log-line:last-child{border-bottom:0}
+.log-time{color:#6ea8fe;margin-right:8px}
+.log-pair{color:#dce6f7}
+.log-note{color:#8b98ad;margin-left:8px}
 </style></head>
 <body>
 <div class="wrap">
@@ -621,27 +639,93 @@ input[type=checkbox]{width:auto;cursor:pointer}
         <button class="ghost" onclick="doLogout()">退出</button>
       </div>
     </div>
-    <div class="card table-wrap" style="padding:6px 10px">
-      <div class="bar-actions" style="margin:4px 0;flex-wrap:wrap;row-gap:6px">
-        <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allNode" onchange="toggleAll(this.checked)"> 全选</label>
-        <button class="danger small" onclick="releaseSelected()">批量释放选中 IP</button>
-        <label style="margin:0 0 0 6px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="offlineOnly" onchange="renderRows()"> 只看离线</label>
-        <span class="tag" id="offlineCount">离线 0</span>
-        <button class="danger small" onclick="deleteOffline()">一键删除离线主机</button>
-        <span class="sub" style="margin:0">勾选后批量释放 IP；「一键删除离线主机」只清理离线节点（30 秒宽限内视为在线），并释放其 IP。</span>
-      </div>
-      <table>
-        <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:210px">操作</th></tr></thead>
-        <tbody id="tb"></tbody>
-      </table>
+    <div class="tabs">
+      <button class="tab active" id="tabBtnNodes" onclick="switchTab('nodes')">节点管理</button>
+      <button class="tab" id="tabBtnPunch" onclick="switchTab('punch')">双向撮合</button>
     </div>
-    <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
+    <div id="viewNodes">
+      <div class="card table-wrap" style="padding:6px 10px">
+        <div class="bar-actions" style="margin:4px 0;flex-wrap:wrap;row-gap:6px">
+          <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allNode" onchange="toggleAll(this.checked)"> 全选</label>
+          <button class="danger small" onclick="releaseSelected()">批量释放选中 IP</button>
+          <label style="margin:0 0 0 6px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="offlineOnly" onchange="renderRows()"> 只看离线</label>
+          <span class="tag" id="offlineCount">离线 0</span>
+          <button class="danger small" onclick="deleteOffline()">一键删除离线主机</button>
+          <span class="sub" style="margin:0">勾选后批量释放 IP；「一键删除离线主机」只清理离线节点（30 秒宽限内视为在线），并释放其 IP。</span>
+        </div>
+        <table>
+          <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:210px">操作</th></tr></thead>
+          <tbody id="tb"></tbody>
+        </table>
+      </div>
+      <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。</div>
+    </div>
+    <div id="viewPunch" class="hide">
+      <div class="card table-wrap" style="padding:6px 10px">
+        <div class="bar-actions" style="margin:4px 0;flex-wrap:wrap;row-gap:6px">
+          <span class="tag" id="punchCount">待撮合 0 对</span>
+          <span class="tag" id="punchNext">下一时隙 -</span>
+          <button class="ghost small" onclick="loadPunch()">刷新撮合</button>
+          <span class="sub" style="margin:0">下列节点仍有未直连对端，服务端会按统一时隙向双方下发指向彼此实时地址的定向打洞任务。</span>
+        </div>
+        <table>
+          <thead><tr><th>请求方</th><th>目标</th><th>状态</th><th>服务端观测地址</th><th>请求时间</th><th>最近下发时隙</th></tr></thead>
+          <tbody id="punchPairs"></tbody>
+        </table>
+      </div>
+      <div class="section-title">最近撮合日志 <span class="tag" id="punchLogCount">0 条</span></div>
+      <div class="card" id="punchLogs" style="max-height:420px;overflow:auto"></div>
+    </div>
   </div>
 </div>
 <script>
 var $=function(id){return document.getElementById(id)};
 function api(p,body){return fetch(p,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):null}).then(function(r){return r.json()})}
 function show(v){['setup','login','app'].forEach(function(k){$(k).classList.add('hide')});$(v).classList.remove('hide')}
+function switchTab(k){
+  window._punchTab=k;
+  $('viewNodes').classList.toggle('hide',k!=='nodes');
+  $('viewPunch').classList.toggle('hide',k!=='punch');
+  $('tabBtnNodes').classList.toggle('active',k==='nodes');
+  $('tabBtnPunch').classList.toggle('active',k==='punch');
+  if(k==='punch')loadPunch()
+}
+function timeOf(sec){return sec?new Date(sec*1000).toLocaleTimeString('zh-CN',{hour12:false}):'-'}
+function loadPunch(){
+  api('/api/admin/punch').then(function(d){
+    if(d.error){show('login');return}
+    var pairs=d.pairs||[],tb=$('punchPairs');tb.innerHTML='';
+    $('punchCount').textContent='待撮合 '+pairs.length+' 对';
+    $('punchNext').textContent='下一时隙 '+timeOf(d.next_at);
+    $('punchLogCount').textContent=(d.log_total||0)+' 条';
+    if(!pairs.length){
+      var tr=document.createElement('tr');
+      tr.innerHTML='<td colspan="6" class="sub">当前没有待撮合节点对</td>';
+      tb.appendChild(tr)
+    }
+    pairs.forEach(function(p){
+      var tr=document.createElement('tr');
+      var state=p.mutual?'<span class="tag">双向请求</span>':'<span class="tag">单向请求</span>';
+      var from=(p.from_name||p.from_id)+(p.from_ip?' ('+p.from_ip+')':'');
+      var to=(p.to_name||p.to_id)+(p.to_ip?' ('+p.to_ip+')':'');
+      tr.innerHTML='<td>'+esc(from)+'</td>'+
+        '<td>'+esc(to)+'</td>'+
+        '<td>'+state+(p.from_online?'':' <span class="tag">请求方离线</span>')+(p.to_online?'':' <span class="tag">目标离线</span>')+'</td>'+
+        '<td class="mono">'+esc((p.endpoints||[]).join(' / ')||'-')+'</td>'+
+        '<td>'+esc(p.ageSec)+' 秒前</td>'+
+        '<td class="mono">'+esc(timeOf(p.last_hint_at))+'</td>';
+      tb.appendChild(tr)
+    });
+    var logs=d.logs||[],box=$('punchLogs');
+    if(!logs.length){box.innerHTML='<div class="sub">暂无撮合日志</div>';return}
+    box.innerHTML=logs.map(function(e){
+      return '<div class="log-line"><span class="log-time">['+esc(e.time)+']</span>'+
+        '<span class="log-pair">'+esc(e.self_name||e.self_id)+' → '+esc(e.target_name||e.target_id)+'</span> '+
+        '<span class="mono">'+esc((e.endpoints||[]).join(' / '))+'</span>'+
+        '<span class="log-note">'+esc(e.note)+'</span></div>'
+    }).join('')
+  })
+}
 function boot(){api('/api/admin/anonymous').then(function(d){
   if(!d.initialized){show('setup')}else if(d.authed){show('app');load()}else{show('login')}
 })}
@@ -784,7 +868,9 @@ setInterval(function(){
   loading=true;
   api('/api/admin/nodes').then(function(d){
     if(d&&d.error){show('login');loading=false;return}
-    load();loading=false
+    load();
+    if(window._punchTab==='punch')loadPunch();
+    loading=false
   }).catch(function(){loading=false})
 },5000)
 </script>
