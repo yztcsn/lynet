@@ -37,6 +37,9 @@ final class Proto {
     static final byte INNER_STREAM = 4;
     static final byte INNER_KEEP = 5;
     static final byte INNER_BYE = 6;
+    static final byte INNER_RELAY = 7;
+    static final byte RELAY_REQUEST = 1;
+    static final byte RELAY_FORWARD = 2;
 
     static final String KEEP_FAST_TOKEN = "fast=1";
     static final String KEEP_RAW_TOKEN = "raw=1";
@@ -44,6 +47,52 @@ final class Proto {
     private static final SecureRandom RNG = new SecureRandom();
 
     private Proto() {}
+
+    /** Relay request: INNER_RELAY | mode | target(8) | origin(8) | inner. */
+    static byte[] encodeRelayRequest(byte[] target, byte[] origin, byte[] inner) {
+        byte[] out = new byte[18 + inner.length];
+        out[0] = INNER_RELAY; out[1] = RELAY_REQUEST;
+        System.arraycopy(target, 0, out, 2, 8);
+        System.arraycopy(origin, 0, out, 10, 8);
+        System.arraycopy(inner, 0, out, 18, inner.length);
+        return out;
+    }
+
+    /** Relay forward: INNER_RELAY | mode | origin(8) | inner. */
+    static byte[] encodeRelayForward(byte[] origin, byte[] inner) {
+        byte[] out = new byte[10 + inner.length];
+        out[0] = INNER_RELAY; out[1] = RELAY_FORWARD;
+        System.arraycopy(origin, 0, out, 2, 8);
+        System.arraycopy(inner, 0, out, 10, inner.length);
+        return out;
+    }
+
+    static final class RelayEnvelope {
+        byte mode;
+        byte[] target;
+        byte[] origin;
+        byte[] payload;
+    }
+
+    static RelayEnvelope decodeRelay(byte[] inner) {
+        if (inner.length < 10 || inner[0] != INNER_RELAY) return null;
+        RelayEnvelope env = new RelayEnvelope();
+        env.mode = inner[1];
+        if (env.mode == RELAY_REQUEST) {
+            if (inner.length < 18) return null;
+            env.target = Arrays.copyOfRange(inner, 2, 10);
+            env.origin = Arrays.copyOfRange(inner, 10, 18);
+            env.payload = Arrays.copyOfRange(inner, 18, inner.length);
+            return env;
+        }
+        if (env.mode == RELAY_FORWARD) {
+            env.target = new byte[8];
+            env.origin = Arrays.copyOfRange(inner, 2, 10);
+            env.payload = Arrays.copyOfRange(inner, 10, inner.length);
+            return env;
+        }
+        return null;
+    }
 
     /** Per-peer session: derived keys plus the fast-header mask. */
     static final class Session {
