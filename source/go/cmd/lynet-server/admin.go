@@ -786,7 +786,7 @@ input[type=checkbox]{width:auto;cursor:pointer}
         <h1 style="font-size:15px">心跳服务器迁移</h1>
         <div class="sub" id="mgCurrent">当前未设置迁移目标</div>
         <label>新的心跳服务器（IP 或域名 + 端口；留端口则使用默认端口）</label>
-        <input id="mgServer" placeholder="例如 203.0.113.100:7788">
+        <input id="mgServer" placeholder="例如 47.108.48.69:7788">
         <div class="msg" id="mgMsg"></div>
         <div class="row" style="margin-top:8px">
           <button onclick="saveMgServer()">下发迁移指令</button>
@@ -821,7 +821,7 @@ function loadMigration(){
     $('mgLock').classList.add('hide');$('mgPanel').classList.remove('hide');
     $('mgCurrent').textContent=d.server?('迁移目标 '+d.server+'（序号 '+d.seq+'）'):'当前未设置迁移目标，客户端继续使用自身配置的心跳服务器';
     if(d.server)$('mgServer').value=d.server;
-    else $('mgServer').placeholder='例如 203.0.113.100:'+(d.default_port||7788)
+    else $('mgServer').placeholder='例如 47.108.48.69:'+(d.default_port||7788)
   })
 }
 function doMgReauth(){
