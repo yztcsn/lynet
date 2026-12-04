@@ -73,6 +73,10 @@ public class LynetVpnService extends VpnService {
     // last slot executed, so each rendezvous slot fires only once.
     private volatile List<Api.PunchHint> punchHints = new ArrayList<>();
     private volatile long lastDirectedAt = 0;
+    // Server clock minus local clock (Unix seconds), measured from each sync's
+    // "now". Rendezvous slots are absolute server timestamps; a skewed local
+    // clock would otherwise miss the punch window entirely.
+    private volatile long clockOffset = 0;
     private final AtomicReference<String> status = new AtomicReference<>("未连接");
     private final AtomicBoolean serverConnected = new AtomicBoolean(false);
     private volatile NetPrefix virtualNet = parseCidr(DEFAULT_CIDR);
@@ -620,6 +624,7 @@ public class LynetVpnService extends VpnService {
         Api.SyncResp resp = api.sync(req);
         applyNet(resp.ip, resp.cidr);
         if (resp.serverUdp != null && !resp.serverUdp.isEmpty()) serverUdpStr = resp.serverUdp;
+        if (resp.now > 0) clockOffset = resp.now - (System.currentTimeMillis() / 1000L);
         punchHints = resp.punchHints;
         serverConnected.set(true);
         synchronized (peers) {
@@ -701,10 +706,10 @@ public class LynetVpnService extends VpnService {
     private void sendDirected() {
         List<Api.PunchHint> hints = punchHints;
         if (hints == null || hints.isEmpty()) return;
-        long nowSec = System.currentTimeMillis() / 1000L;
+        long nowSec = System.currentTimeMillis() / 1000L + clockOffset;
         long at = 0;
         for (Api.PunchHint h : hints) if (h.at > at) at = h.at;
-        if (at == 0 || nowSec < at - 1 || nowSec > at + 1 || lastDirectedAt == at) return;
+        if (at == 0 || nowSec < at - 4 || nowSec > at + 6 || lastDirectedAt == at) return;
         lastDirectedAt = at;
 
         List<String> eps = keepEndpoints();
@@ -735,12 +740,12 @@ public class LynetVpnService extends VpnService {
             try {
                 byte[] pkt = sealFor(p, Proto.TYPE_PUNCH, keepInner);
                 byte[] px = sealFor(p, Proto.TYPE_DATA, ping);
-                for (int round = 0; round < 4; round++) {
+                for (int round = 0; round < 15; round++) {
                     for (InetSocketAddress ap : targets) {
                         udpSend(pkt, ap);
                         udpSend(px, ap);
                     }
-                    try { Thread.sleep(100); } catch (InterruptedException e) { return; }
+                    try { Thread.sleep(200); } catch (InterruptedException e) { return; }
                 }
             } catch (Exception ignored) {}
         }
