@@ -42,7 +42,8 @@ using namespace std;
 
 static const int MAGIC0 = 0x4c, MAGIC1 = 0x59, VERSION = 1;
 static const int TYPE_PUNCH = 1, TYPE_DATA = 2, TYPE_FAST = 3, TYPE_RAW = 4;
-static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5;
+static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5, INNER_RELAY = 7;
+static const uint8_t RELAY_REQUEST = 1, RELAY_FORWARD = 2;
 
 static string jsonEscape(const string& s); // 定义在下方，saveToken/注册请求提前使用
 
@@ -251,6 +252,9 @@ struct Peer {
     bool fastOK = false;
     uint32_t seq = 0;
     uint64_t lastRecv = 0, lastSend = 0;
+    // confirmedRx is refreshed by PONG or real data only. One-way control
+    // packets must not stop the server from pairing an unreachable peer.
+    uint64_t confirmedRx = 0;
     vector<sockaddr_in> cands;
     map<uint64_t, CandProbe> probe;   // 候选地址 -> 探测状态（受 g_peerMu 保护）
     uint8_t key[32] = {0};
@@ -270,7 +274,15 @@ struct Peer {
     uint32_t lastPort = 0;
     uint64_t rttMs = 0;
     bool online = false;
+    // Reverse route learned from a forwarded packet: this peer is reachable via relayVia.
+    string relayVia;
+    uint64_t relayViaAt = 0;
 };
+
+static const uint64_t PRFLX_TTL_MS = 120000;
+static const int MAX_PRFLX_PER_PEER = 8;
+static const uint64_t CONFIRMED_RX_TIMEOUT_MS = 12000;
+static const uint64_t RELAY_ROUTE_TTL_MS = 300000;
 
 static Config g_cfg;
 static Identity g_id;
@@ -323,6 +335,16 @@ static string g_token, g_ip = "10.88.0.7", g_cidr = "10.88.0.0/16", g_serverUdp;
 static string g_lastSync, g_lastError;
 static recursive_mutex g_peerMu;
 static map<string, Peer> g_peers;
+// Peer-reflexive endpoints observed in inbound packets: peer hex ID -> endpoint -> tick.
+static map<string, map<string, uint64_t>> g_prflx;
+// Administrator-configured relay routes: target hex ID -> relay hex ID.
+static map<string, string> g_relayRoutes;
+
+// findPeerLocked returns a stable peer pointer; caller must hold g_peerMu.
+static Peer* findPeerLocked(const string& key) {
+    auto it = g_peers.find(key);
+    return it == g_peers.end() ? NULL : &it->second;
+}
 
 // DirectedHint 是服务端下发的定向打洞任务：在 at（Unix 秒）时刻朝指定节点的
 // 实时公网地址发包，与对端同时打开 NAT 映射。g_hints 受 g_hintMu 保护。
@@ -779,6 +801,82 @@ static void sendToPeer(Peer& p, int typ, const vector<uint8_t>& inner) {
     }
 }
 
+// Relay envelopes are authenticated by the outer session between sender and
+// relay, so the relay can trust the origin ID only when it matches that sender.
+static vector<uint8_t> encodeRelayRequest(const uint8_t target[8], const uint8_t origin[8],
+                                          const uint8_t* inner, size_t n) {
+    vector<uint8_t> out(18 + n);
+    out[0] = INNER_RELAY; out[1] = RELAY_REQUEST;
+    memcpy(&out[2], target, 8);
+    memcpy(&out[10], origin, 8);
+    if (n) memcpy(&out[18], inner, n);
+    return out;
+}
+
+static vector<uint8_t> encodeRelayForward(const uint8_t origin[8], const uint8_t* inner, size_t n) {
+    vector<uint8_t> out(10 + n);
+    out[0] = INNER_RELAY; out[1] = RELAY_FORWARD;
+    memcpy(&out[2], origin, 8);
+    if (n) memcpy(&out[10], inner, n);
+    return out;
+}
+
+static bool decodeRelay(const uint8_t* in, size_t n, uint8_t& mode,
+                        uint8_t target[8], uint8_t origin[8],
+                        const uint8_t** payload, size_t* payloadLen) {
+    if (n < 10 || in[0] != INNER_RELAY) return false;
+    mode = in[1];
+    if (mode == RELAY_REQUEST) {
+        if (n < 18) return false;
+        memcpy(target, in + 2, 8);
+        memcpy(origin, in + 10, 8);
+        *payload = in + 18; *payloadLen = n - 18;
+        return true;
+    }
+    if (mode == RELAY_FORWARD) {
+        memset(target, 0, 8);
+        memcpy(origin, in + 2, 8);
+        *payload = in + 10; *payloadLen = n - 10;
+        return true;
+    }
+    return false;
+}
+
+// relayFor returns the relay node key for p, or empty when direct should win.
+static string relayFor(Peer& p) {
+    string key = keyOf(p.id);
+    uint64_t confirmed = aload(p.confirmedRx);
+    if (aloadb(p.hasActive) && confirmed && (nowMs() - confirmed) < CONFIRMED_RX_TIMEOUT_MS) return "";
+    lock_guard<recursive_mutex> lk(g_peerMu);
+    string self = hexEncode(g_id.id, 8);
+    auto it = g_relayRoutes.find(key);
+    if (it != g_relayRoutes.end() && it->second != key && it->second != self) return it->second;
+    if (!p.relayVia.empty() && p.relayVia != key && p.relayVia != self
+        && (nowMs() - p.relayViaAt) < RELAY_ROUTE_TTL_MS) return p.relayVia;
+    return "";
+}
+
+// sendToPeerRouted applies relay routes only to real data frames. Probe packets
+// stay direct so hole punching and path quality tracking are never masked.
+static void sendToPeerRouted(Peer& p, int typ, const vector<uint8_t>& inner) {
+    if (typ == TYPE_DATA && !inner.empty() && (inner[0] == INNER_IP || inner[0] == INNER_STREAM)) {
+        string via = relayFor(p);
+        if (!via.empty()) {
+            Peer* rp = NULL;
+            {
+                lock_guard<recursive_mutex> lk(g_peerMu);
+                rp = findPeerLocked(via);
+            }
+            if (rp && rp != &p) {
+                vector<uint8_t> wrapped = encodeRelayRequest(p.id, g_id.id, inner.data(), inner.size());
+                sendToPeer(*rp, TYPE_DATA, wrapped);
+                return;
+            }
+        }
+    }
+    sendToPeer(p, typ, inner);
+}
+
 static string encodeKeep(const vector<string>& items) {
     string out;
     unsigned char n = 0;
@@ -937,8 +1035,49 @@ static void replyTo(Peer& p, const sockaddr_in& from, const vector<uint8_t>& inn
     udpSendSafe(from, pkt.data(), (int)pkt.size());
 }
 
+static void handleInner(Peer& p, const uint8_t* inner, size_t n, const sockaddr_in& from);
+
+static void handleRelay(Peer& p, const uint8_t* inner, size_t n, const sockaddr_in& from) {
+    uint8_t mode = 0, target[8] = {0}, origin[8] = {0};
+    const uint8_t* payload = NULL;
+    size_t payloadLen = 0;
+    if (!decodeRelay(inner, n, mode, target, origin, &payload, &payloadLen)) return;
+    if (!payload || !payloadLen || payload[0] == INNER_RELAY) return; // no nested relay
+    string key = keyOf(p.id);
+    if (mode == RELAY_REQUEST) {
+        if (memcmp(origin, p.id, 8) != 0) return; // origin must match authenticated sender
+        if (memcmp(target, g_id.id, 8) == 0) {
+            handleInner(p, payload, payloadLen, from);
+            return;
+        }
+        Peer* tp = NULL;
+        {
+            lock_guard<recursive_mutex> lk(g_peerMu);
+            tp = findPeerLocked(keyOf(target));
+        }
+        if (!tp || tp == &p) return;
+        vector<uint8_t> fwd = encodeRelayForward(origin, payload, payloadLen);
+        sendToPeer(*tp, TYPE_DATA, fwd); // direct: never re-enter relay routing
+        return;
+    }
+    if (mode == RELAY_FORWARD) {
+        if (memcmp(origin, g_id.id, 8) == 0 || memcmp(origin, p.id, 8) == 0) return;
+        Peer* op = NULL;
+        {
+            lock_guard<recursive_mutex> lk(g_peerMu);
+            op = findPeerLocked(keyOf(origin));
+            if (op) { op->relayVia = key; op->relayViaAt = nowMs(); }
+        }
+        handleInner(op ? *op : p, payload, payloadLen, from);
+    }
+}
+
 static void handleInner(Peer& p, const uint8_t* inner, size_t n, const sockaddr_in& from) {
     if (!n) return;
+    if (inner[0] == INNER_RELAY) {
+        handleRelay(p, inner, n, from);
+        return;
+    }
     if (inner[0] == INNER_KEEP) {
         auto items = decodeKeep(inner + 1, n - 1);
         bool fast = false, raw = false;
@@ -991,6 +1130,43 @@ static bool parseEndpoint(const string& s, sockaddr_in& out) {
     return out.sin_addr.S_un.S_addr != INADDR_NONE;
 }
 
+// notePrflx records an authenticated inbound source endpoint for later sync
+// reporting. Virtual and overlay addresses are excluded to avoid tunnel loops.
+static void notePrflx(const uint8_t id[8], const sockaddr_in& from) {
+    if (!from.sin_port || from.sin_addr.S_un.S_addr == INADDR_NONE) return;
+    if (isVirtualAddr(from.sin_addr.S_un.S_addr) || isOverlayAddr(from.sin_addr.S_un.S_addr)) return;
+    string peer = hexEncode(id, 8);
+    string endpoint = endpointString(from);
+    uint64_t now = GetTickCount64();
+    lock_guard<recursive_mutex> lk(g_peerMu);
+    map<string, uint64_t>& eps = g_prflx[peer];
+    for (auto it = eps.begin(); it != eps.end();) {
+        if (now - it->second > PRFLX_TTL_MS) it = eps.erase(it);
+        else ++it;
+    }
+    eps[endpoint] = now;
+    while (eps.size() > (size_t)MAX_PRFLX_PER_PEER) {
+        auto oldest = eps.begin();
+        for (auto it = eps.begin(); it != eps.end(); ++it) {
+            if (it->second < oldest->second) oldest = it;
+        }
+        eps.erase(oldest);
+    }
+}
+
+// prflxReports encodes observed endpoints as "<peer-id>=<ip:port>" strings.
+static vector<string> prflxReports() {
+    uint64_t now = GetTickCount64();
+    vector<string> out;
+    lock_guard<recursive_mutex> lk(g_peerMu);
+    for (auto& kv : g_prflx) {
+        for (auto& ep : kv.second) {
+            if (now - ep.second <= PRFLX_TTL_MS) out.push_back(kv.first + "=" + ep.first);
+        }
+    }
+    return out;
+}
+
 static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) {
     if (n < 24) return;
     // 源地址落在虚拟网段内，说明是隧道自身报文被路由回来的产物，
@@ -1040,6 +1216,7 @@ static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) 
     uint64_t now = GetTickCount64();
     // 记录对端最近的真实源端口，供端口预测扫描当基线。
     if (from.sin_port) astore32(pp->lastPort, (uint32_t)ntohs(from.sin_port));
+    notePrflx(pp->id, from);
     bool isKeep = !inner.empty() && inner[0] == INNER_KEEP;
     bool isPong = !inner.empty() && inner[0] == INNER_PONG;
     bool isPing = !inner.empty() && inner[0] == INNER_PING;
@@ -1051,6 +1228,7 @@ static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) 
     // 规则：只有 PONG（我主动探测的回包，双向可达铁证）和真正的数据包
     // 可以接管 active；探测包只能加入候选列表。
     bool isCtl = typ == TYPE_PUNCH || isKeep || isPing;
+    if (!isCtl || isPong) astore(pp->confirmedRx, now);
     // active 决策全部走原子快照，收包热路径无锁。
     // 顺序：先写 active/activeKey/activeScore，最后 astoreb(hasActive) 发布；
     // 发包线程 acquire 读到 hasActive=true 时其它字段必然已可见。
@@ -1130,7 +1308,7 @@ shared_ptr<Mux> muxForIp(const string& ip) {
         vector<uint8_t> inner(f.size() + 1);
         inner[0] = INNER_STREAM;
         memcpy(&inner[1], f.data(), f.size());
-        sendToPeer(pit->second, TYPE_DATA, inner);
+        sendToPeerRouted(pit->second, TYPE_DATA, inner);
     };
     auto m = make_shared<Mux>(sendFn, dialLocal);
     g_muxes[key] = m;
@@ -1442,7 +1620,7 @@ static bool doRegister() {
     ostringstream body;
     body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
          << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
-         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.14\"}";
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.19\"}";
     string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
     if (!g_token.empty() && resp.find("error") != string::npos) {
         g_token.clear();
@@ -1515,7 +1693,10 @@ static void syncLoop() {
             bool firstUnc = true;
             for (auto& kv : g_peers) {
                 Peer& p = kv.second;
-                if (aloadb(p.online) && !aloadb(p.hasActive)) {
+                uint64_t confirmed = aload(p.confirmedRx);
+                bool confirmedDirect = aloadb(p.hasActive) && confirmed
+                    && (GetTickCount64() - confirmed) < CONFIRMED_RX_TIMEOUT_MS;
+                if (aloadb(p.online) && !confirmedDirect) {
                     if (!firstUnc) unc << ",";
                     firstUnc = false;
                     unc << "\"" << hexEncode(p.id, 8) << "\"";
@@ -1523,11 +1704,20 @@ static void syncLoop() {
             }
         }
         unc << "]";
+        vector<string> prflx = prflxReports();
+        ostringstream pfx;
+        pfx << "[";
+        for (size_t i = 0; i < prflx.size(); i++) {
+            if (i) pfx << ",";
+            pfx << "\"" << jsonEscape(prflx[i]) << "\"";
+        }
+        pfx << "]";
         ostringstream body;
         body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"token\":\"" << g_token
              << "\",\"name\":\"" << jsonEscape(g_cfg.name) << "\",\"platform\":\"windows\",\"pubkey\":\""
              << base64Encode(g_id.pub,32) << "\",\"udp_port\":" << g_cfg.listen
-             << ",\"local_endpoints\":" << ep.str() << ",\"unconnected\":" << unc.str() << "}";
+             << ",\"local_endpoints\":" << ep.str() << ",\"unconnected\":" << unc.str()
+             << ",\"prflx\":" << pfx.str() << "}";
         string resp = httpPost(g_cfg.server, "/api/sync", body.str(), g_cfg.secret, g_token);
         JsonParser jp(resp); Json j = jp.parse();
         if (!j.str("error").empty()) {
@@ -1567,8 +1757,17 @@ static void syncLoop() {
                     }
                 }
             }
+            map<string, string> relays;
+            if (j.has("relays")) {
+                for (auto& kv : j.get("relays").obj) {
+                    if (kv.first.size() == 16 && kv.second.type == Json::Str && kv.second.s.size() == 16) {
+                        relays[kv.first] = kv.second.s;
+                    }
+                }
+            }
             set<string> seen;
             lock_guard<recursive_mutex> lk(g_peerMu);
+            g_relayRoutes.swap(relays);
             for (auto& jp2 : j.get("peers").arr) {
                 string sid = jp2.str("id");
                 uint8_t id[8];
@@ -1741,7 +1940,7 @@ static void processTunPacket(const BYTE* pkt, DWORD size) {
             inner[0] = INNER_IP;
             memcpy(&inner[1], pkt, size);
             // sendToPeer 已改为无锁，lastSend 原子写，整段发包不再持全局锁。
-            sendToPeer(*target, TYPE_DATA, inner);
+            sendToPeerRouted(*target, TYPE_DATA, inner);
             astore(target->lastSend, GetTickCount64());
         }
     }
@@ -1868,7 +2067,7 @@ static bool startDetached() {
 static int cliMain(int argc, char** argv) {
     if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
     string cmd = argv[1];
-    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.14 (windows/amd64)\n"); return 0; }
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.19 (windows/amd64)\n"); return 0; }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
         return 0;
