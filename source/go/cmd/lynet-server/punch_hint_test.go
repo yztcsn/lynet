@@ -12,7 +12,7 @@ import (
 func TestPunchHintsLockedBidirectional(t *testing.T) {
 	now := time.Now().Unix()
 	s := &server{
-		st: &state{Nodes: map[string]*nodeState{}},
+		st:        &state{Nodes: map[string]*nodeState{}},
 		wantPunch: map[string]map[string]int64{},
 	}
 	const a, b, c = "nodeA", "nodeB", "nodeC"
