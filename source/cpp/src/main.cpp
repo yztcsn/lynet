@@ -42,7 +42,7 @@
 using namespace std;
 
 static const int MAGIC0 = 0x4c, MAGIC1 = 0x59, VERSION = 1;
-static const string CLIENT_VERSION = "1.0.24";
+static const string CLIENT_VERSION = "1.0.25";
 static const int TYPE_PUNCH = 1, TYPE_DATA = 2, TYPE_FAST = 3, TYPE_RAW = 4;
 static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5, INNER_RELAY = 7;
 static const uint8_t RELAY_REQUEST = 1, RELAY_FORWARD = 2;
@@ -50,7 +50,7 @@ static const uint8_t RELAY_REQUEST = 1, RELAY_FORWARD = 2;
 static string jsonEscape(const string& s); // 定义在下方，saveToken/注册请求提前使用
 
 struct Config {
-    string server = "YOUR_SERVER_IP:7788";
+    string server = "47.108.48.69:7788";
     string secret;
     string name = "DELL_CPP";
     string iface = "lynet";
@@ -2288,7 +2288,7 @@ static int cliMain(int argc, char** argv) {
         bindAddr.sin_family = AF_INET; bindAddr.sin_addr.S_un.S_addr = htonl(INADDR_ANY); bindAddr.sin_port = htons(0);
         bind(s,(sockaddr*)&bindAddr,sizeof(bindAddr));
         if (idx) { uint32_t v = htonl(idx); setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char*)&v, sizeof(v)); }
-        const char* targets[] = {"YOUR_SERVER_IP","192.168.2.40","192.168.2.1","10.88.0.2"};
+        const char* targets[] = {"47.108.48.69","192.168.2.40","192.168.2.1","10.88.0.2"};
         for (auto t : targets) {
             sockaddr_in sa; memset(&sa,0,sizeof(sa));
             sa.sin_family = AF_INET; sa.sin_port = htons(7789);
