@@ -173,11 +173,15 @@ try {
 
 # 4) SYSTEM 计划任务：开机自启、崩溃自动重启
 $action = New-ScheduledTaskAction -Execute $exe -Argument 'run' -WorkingDirectory $installDir
-$trigger = New-ScheduledTaskTrigger -AtStartup
+# 开机触发 + 每 5 分钟无限重复：配合 MultipleInstances IgnoreNew 充当守护。
+# 进程意外退出（强杀/崩溃）后下一次重复会重新拉起；进程仍在则忽略，不重复启动。
+# 仅靠 RestartCount/RestartInterval 不够：它只在任务以失败退出码结束时生效。
+$triggerBoot = New-ScheduledTaskTrigger -AtStartup
+$triggerRep  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(10) -RepetitionInterval (New-TimeSpan -Minutes 5)
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Step "已注册开机自启任务 $taskName（SYSTEM）"
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($triggerBoot, $triggerRep) -Principal $principal -Settings $settings -Force | Out-Null
+Step "已注册开机自启 + 每 5 分钟守护任务 $taskName（SYSTEM）"
 
 # 5) 启动并验证：必须等到网卡真正出现并配上地址，再补网卡专属防火墙规则
 if (-not $NoStart) {
