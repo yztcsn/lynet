@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -41,6 +42,7 @@
 using namespace std;
 
 static const int MAGIC0 = 0x4c, MAGIC1 = 0x59, VERSION = 1;
+static const string CLIENT_VERSION = "1.0.23";
 static const int TYPE_PUNCH = 1, TYPE_DATA = 2, TYPE_FAST = 3, TYPE_RAW = 4;
 static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5, INNER_RELAY = 7;
 static const uint8_t RELAY_REQUEST = 1, RELAY_FORWARD = 2;
@@ -48,7 +50,7 @@ static const uint8_t RELAY_REQUEST = 1, RELAY_FORWARD = 2;
 static string jsonEscape(const string& s); // 定义在下方，saveToken/注册请求提前使用
 
 struct Config {
-    string server = "47.108.48.69:7788";
+    string server = "YOUR_SERVER_IP:7788";
     string secret;
     string name = "DELL_CPP";
     string iface = "lynet";
@@ -64,6 +66,8 @@ struct Config {
     vector<string> lanNetworks;
     vector<string> excludeNetworks; // 不可作为 UDP 打洞候选的 overlay/容器网段
     string token;                   // 服务端下发的节点令牌，持久化避免重启被 403
+    string migrationServer;         // last heartbeat-server migration applied
+    int64_t migrationSeq = 0;       // guards against stale migration instructions
     // 激进打洞：对长期打不通的公网候选做端口预测 + 随机端口扫描，
     // 并用 peer-reflexive 回包确认新路径。默认开启。
     bool aggressivePunch = true;
@@ -125,6 +129,12 @@ static Config loadConfig() {
             c.excludeNetworks = {"172.16.0.0/12", "10.147.0.0/16", "10.242.0.0/16"};
         }
         c.token = j.str("token");
+        c.migrationServer = j.str("migration_server");
+        if (j.has("migration_seq")) {
+            // Older builds wrote this setting as a JSON string via saveSetting.
+            const Json& ms = j.get("migration_seq");
+            c.migrationSeq = ms.type == Json::Str ? (int64_t)atoll(ms.s.c_str()) : (int64_t)ms.num;
+        }
         if (!j.has("blocked_ports")) c.blockedPorts.push_back(9993);
     }
     return c;
@@ -232,6 +242,105 @@ static string httpPost(const string& server, const string& path, const string& b
     return resp;
 }
 
+// httpGetUrl performs a GET for JSON APIs and the HTTPS discovery page.
+static string httpGetUrl(const string& url) {
+    string rest = url, scheme = "http";
+    size_t sep = rest.find("://");
+    if (sep != string::npos) {
+        scheme = rest.substr(0, sep);
+        rest = rest.substr(sep + 3);
+    }
+    size_t slash = rest.find('/');
+    string authority = slash == string::npos ? rest : rest.substr(0, slash);
+    string path = slash == string::npos ? string("/") : rest.substr(slash);
+    string host = authority, portStr = scheme == "https" ? "443" : "80";
+    size_t colon = authority.find(':');
+    if (colon != string::npos) {
+        host = authority.substr(0, colon);
+        portStr = authority.substr(colon + 1);
+    }
+    bool secure = scheme == "https";
+    wstring whost(host.begin(), host.end()), wpath(path.begin(), path.end()), wport(portStr.begin(), portStr.end());
+    HINTERNET sess = WinHttpOpen(L"lynet-cpp/1.0",
+        secure ? WINHTTP_ACCESS_TYPE_DEFAULT_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!sess) return "";
+    WinHttpSetTimeouts(sess, 4000, 4000, 6000, 10000);
+    HINTERNET conn = WinHttpConnect(sess, whost.c_str(), (INTERNET_PORT)_wtoi(wport.c_str()), 0);
+    if (!conn) { WinHttpCloseHandle(sess); return ""; }
+    HINTERNET req = WinHttpOpenRequest(conn, L"GET", wpath.c_str(), NULL, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
+    if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return ""; }
+    string resp;
+    if (WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL)) {
+        DWORD got = 0;
+        char buf[8192];
+        while (WinHttpReadData(req, buf, sizeof(buf), &got) && got) resp.append(buf, got);
+    }
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess);
+    return resp;
+}
+
+static string normalizeServerAddr(const string& input) {
+    string v = input;
+    size_t a = v.find_first_not_of(" \t\r\n");
+    if (a == string::npos) return "";
+    size_t b = v.find_last_not_of(" \t\r\n");
+    v = v.substr(a, b - a + 1);
+    if (!v.empty() && v.back() == '/') v.pop_back();
+    size_t scheme = v.find("://");
+    if (scheme != string::npos) v = v.substr(scheme + 3);
+    if (v.empty()) return "";
+    string host = v, portStr = "7788";
+    size_t colon = v.find(':');
+    if (colon != string::npos) {
+        host = v.substr(0, colon);
+        portStr = v.substr(colon + 1);
+    }
+    int port = atoi(portStr.c_str());
+    if (host.empty() || port < 1 || port > 65535) return "";
+    return host + ":" + to_string(port);
+}
+
+static bool sameServerAddr(const string& a, const string& b) {
+    return a.size() == b.size() && equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+        return tolower((unsigned char)x) == tolower((unsigned char)y);
+    });
+}
+
+// discoverServer reads the current heartbeat server from the public fallback page.
+static string discoverServer() {
+    string body = httpGetUrl("https://example.invalid/discovery1");
+    if (body.empty()) return "";
+    try {
+        regex quoted("\"(?:server|heartbeat|heartbeat_server|addr|address|endpoint)\"\\s*:\\s*\"([^\"]+)\"", regex::icase);
+        smatch m;
+        if (regex_search(body, m, quoted)) {
+            string v = normalizeServerAddr(m[1].str());
+            if (!v.empty()) return v;
+        }
+        regex labeled("(?:server|heartbeat|heartbeat_server|addr|address|endpoint)\\s*[:=]\\s*([A-Za-z0-9][A-Za-z0-9.\\-]*)(?::(\\d{2,5}))?", regex::icase);
+        string::const_iterator it = body.cbegin();
+        while (regex_search(it, body.cend(), m, labeled)) {
+            string v = m[1].str();
+            if (m[2].matched) v += ":" + m[2].str();
+            string norm = normalizeServerAddr(v);
+            if (!norm.empty() && norm != "example.invalid:443") return norm;
+            it = m.suffix().first;
+        }
+        regex hostPort("\\b((?:\\d{1,3}\\.){3}\\d{1,3}|(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}):(\\d{2,5})\\b");
+        it = body.begin();
+        while (regex_search(it, body.cend(), m, hostPort)) {
+            string norm = normalizeServerAddr(m[1].str() + ":" + m[2].str());
+            if (!norm.empty() && norm != "example.invalid:443") return norm;
+            it = m.suffix().first;
+        }
+    } catch (...) {
+        return "";
+    }
+    return "";
+}
+
 // CandProbe 是单个候选地址的探测状态：first/alive/down 都是 tick 毫秒。
 // 私网候选连续无回包时会被降级（分数降到 0），让真正可达的公网地址接管。
 struct CandProbe {
@@ -288,10 +397,9 @@ static Config g_cfg;
 static Identity g_id;
 static SOCKET g_udp = INVALID_SOCKET;
 
-// saveToken 把注册得到的节点令牌持久化回 lynet.json。token 是 32 位十六进制串，
-// 无需转义。保留文件里已有的其它字段，避免覆盖用户配置。
-static void saveToken(const string& token) {
-    if (g_cfg.token == token) return;
+// saveSetting persists one string field into lynet.json while preserving all
+// other user settings. Used for token, server, secret and migration state.
+static void saveSetting(const string& key, const string& value) {
     string path = dataDir() + "\\lynet.json";
     string s;
     Json all;
@@ -301,8 +409,8 @@ static void saveToken(const string& token) {
     } else {
         all.type = Json::Obj;
     }
-    Json tok; tok.type = Json::Str; tok.s = token;
-    all.obj["token"] = tok;
+    Json field; field.type = Json::Str; field.s = value;
+    all.obj[key] = field;
     ostringstream oss;
     oss << "{";
     bool first = true;
@@ -329,6 +437,12 @@ static void saveToken(const string& token) {
     }
     oss << "}";
     writeFile(path, oss.str());
+}
+
+// saveToken 把注册得到的节点令牌持久化回 lynet.json，避免重启被服务端 403 拒绝。
+static void saveToken(const string& token) {
+    if (g_cfg.token == token) return;
+    saveSetting("token", token);
     g_cfg.token = token;
 }
 static string g_token, g_ip = "10.88.0.7", g_cidr = "10.88.0.0/16", g_serverUdp;
@@ -1620,7 +1734,7 @@ static bool doRegister() {
     ostringstream body;
     body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
          << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
-         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.19\"}";
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"" << CLIENT_VERSION << "\"}";
     string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
     if (!g_token.empty() && resp.find("error") != string::npos) {
         g_token.clear();
@@ -1639,6 +1753,71 @@ static bool doRegister() {
     g_serverUdp = j.str("server_udp");
     printf("[register] token=%s ip=%s cidr=%s\n", g_token.c_str(), g_ip.c_str(), g_cidr.c_str());
     return !g_token.empty();
+}
+
+static void sendServerReg();
+
+// Apply a heartbeat-server migration: re-join like a fresh install (secret,
+// token and virtual IP), then drop all state bound to the old server.
+static bool applyMigration(const string& target, int64_t seq) {
+    string norm = normalizeServerAddr(target);
+    if (norm.empty() || sameServerAddr(norm, g_cfg.server)) return false;
+    if (seq > 0 && seq <= g_cfg.migrationSeq && sameServerAddr(norm, g_cfg.migrationServer)) return false;
+    string joinBody = httpGetUrl("http://" + norm + "/api/join");
+    JsonParser jp(joinBody); Json j = jp.parse();
+    string secret = j.str("secret");
+    if (secret.empty()) {
+        printf("[migration] 无法从 %s 领取网络密钥，保持原服务器\n", norm.c_str());
+        return false;
+    }
+    printf("[migration] 心跳服务器 %s -> %s，重新领取密钥与虚拟 IP\n", g_cfg.server.c_str(), norm.c_str());
+    saveSetting("server", norm);
+    saveSetting("secret", secret);
+    saveSetting("token", "");
+    saveSetting("migration_server", norm);
+    if (seq > g_cfg.migrationSeq) saveSetting("migration_seq", to_string(seq));
+    g_cfg.server = norm;
+    g_cfg.secret = secret;
+    g_cfg.token.clear();
+    g_token.clear();
+    g_cfg.migrationServer = norm;
+    if (seq > g_cfg.migrationSeq) g_cfg.migrationSeq = seq;
+    {
+        lock_guard<recursive_mutex> lk(g_peerMu);
+        g_peers.clear();
+        g_prflx.clear();
+        g_relayRoutes.clear();
+    }
+    {
+        lock_guard<recursive_mutex> lk(g_hintMu);
+        g_hints.clear();
+    }
+    g_serverUdp.clear();
+    if (!doRegister()) {
+        printf("[migration] 注册到新服务器失败\n");
+        return false;
+    }
+    sendServerReg();
+    printf("[migration] 已迁移到 %s，虚拟 IP %s\n", norm.c_str(), g_ip.c_str());
+    return true;
+}
+
+static int g_syncFails = 0;
+static uint64_t g_lastDiscoveryMs = 0;
+
+// Fallback when the configured heartbeat server cannot be reached at all.
+static void maybeDiscoverServer() {
+    uint64_t now = GetTickCount64();
+    if (g_lastDiscoveryMs && now - g_lastDiscoveryMs < 300000) return;
+    g_lastDiscoveryMs = now;
+    string addr = discoverServer();
+    if (addr.empty()) {
+        printf("[discover] 未能从发现页获取心跳服务器\n");
+        return;
+    }
+    if (sameServerAddr(addr, g_cfg.server)) return;
+    printf("[discover] 发现页返回心跳服务器 %s\n", addr.c_str());
+    if (applyMigration(addr, 0)) g_syncFails = 0;
 }
 
 static void sendServerReg() {
@@ -1714,16 +1893,40 @@ static void syncLoop() {
         pfx << "]";
         ostringstream body;
         body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"token\":\"" << g_token
-             << "\",\"name\":\"" << jsonEscape(g_cfg.name) << "\",\"platform\":\"windows\",\"pubkey\":\""
+             << "\",\"name\":\"" << jsonEscape(g_cfg.name) << "\",\"platform\":\"windows\",\"version\":\"" << CLIENT_VERSION << "\",\"pubkey\":\""
              << base64Encode(g_id.pub,32) << "\",\"udp_port\":" << g_cfg.listen
              << ",\"local_endpoints\":" << ep.str() << ",\"unconnected\":" << unc.str()
              << ",\"prflx\":" << pfx.str() << "}";
         string resp = httpPost(g_cfg.server, "/api/sync", body.str(), g_cfg.secret, g_token);
+        if (resp.empty()) {
+            g_syncFails++;
+            maybeDiscoverServer();
+            Sleep(1000);
+            continue;
+        }
         JsonParser jp(resp); Json j = jp.parse();
         if (!j.str("error").empty()) {
+            g_syncFails++;
             printf("[sync] %s, re-register\n", j.str("error").c_str());
+            if (g_syncFails >= 3) maybeDiscoverServer();
             doRegister();
         } else {
+            g_syncFails = 0;
+            // 管理员下发的心跳服务器迁移：立即切换并重新初始化。
+            if (j.has("migration")) {
+                const Json& mg = j.get("migration");
+                string target = mg.str("server");
+                int64_t seq = (int64_t)mg.get("seq").num;
+                if (!target.empty()) {
+                    string norm = normalizeServerAddr(target);
+                    if (norm.empty() || !sameServerAddr(norm, g_cfg.server)) {
+                        if (applyMigration(target, seq)) {
+                            Sleep(1000);
+                            continue;
+                        }
+                    }
+                }
+            }
             applyNet(j.str("ip"), j.str("cidr"));
             g_serverUdp = j.str("server_udp");
             g_lastSync = isoNow();
@@ -2067,7 +2270,7 @@ static bool startDetached() {
 static int cliMain(int argc, char** argv) {
     if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
     string cmd = argv[1];
-    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.19 (windows/amd64)\n"); return 0; }
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp %s (windows/amd64)\n", CLIENT_VERSION.c_str()); return 0; }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
         return 0;
@@ -2085,7 +2288,7 @@ static int cliMain(int argc, char** argv) {
         bindAddr.sin_family = AF_INET; bindAddr.sin_addr.S_un.S_addr = htonl(INADDR_ANY); bindAddr.sin_port = htons(0);
         bind(s,(sockaddr*)&bindAddr,sizeof(bindAddr));
         if (idx) { uint32_t v = htonl(idx); setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char*)&v, sizeof(v)); }
-        const char* targets[] = {"47.108.48.69","192.168.2.40","192.168.2.1","10.88.0.2"};
+        const char* targets[] = {"YOUR_SERVER_IP","192.168.2.40","192.168.2.1","10.88.0.2"};
         for (auto t : targets) {
             sockaddr_in sa; memset(&sa,0,sizeof(sa));
             sa.sin_family = AF_INET; sa.sin_port = htons(7789);
@@ -2167,8 +2370,12 @@ int main() {
     // 必须先拿到服务端分配的虚拟 IP 再配置网卡。注册失败时绝不能用代码里的
     // 默认 10.88.0.7 顶上——那样多个节点会撞同一个 IP，互相访问不了。
     bool registered = false;
+    int regFails = 0;
     for (int i = 0; i < 6; i++) {
         if (doRegister()) { registered = true; break; }
+        // Try the public discovery page early: if the old heartbeat server is
+        // gone, the migration push can never reach this client.
+        if (++regFails >= 2) { maybeDiscoverServer(); regFails = 0; }
         printf("[register] 注册失败，2 秒后重试 (%d/6)，请检查服务器地址/密钥/网络\n", i + 1);
         Sleep(2000);
     }
