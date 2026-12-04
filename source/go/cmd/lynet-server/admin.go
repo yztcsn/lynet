@@ -296,6 +296,7 @@ func (s *server) adminMux() http.Handler {
 		}
 		writeJSON(w, s.adminPunch())
 	})
+	s.registerMigrationRoutes(mux)
 	return mux
 }
 
@@ -304,6 +305,7 @@ type adminNode struct {
 	Name      string `json:"name"`
 	IP        string `json:"ip"`
 	Platform  string `json:"platform"`
+	Version   string `json:"version"`
 	Online    bool   `json:"online"`
 	Banned    bool   `json:"banned"`
 	Observed  string `json:"observed"`
@@ -394,7 +396,7 @@ func (s *server) adminNodes() map[string]any {
 	list := make([]adminNode, 0, len(s.st.Nodes))
 	for id, n := range s.st.Nodes {
 		an := adminNode{
-			ID: id, Name: n.Name, IP: n.IP, Platform: n.Platform, Banned: n.Banned,
+			ID: id, Name: n.Name, IP: n.IP, Platform: n.Platform, Version: n.Version, Banned: n.Banned,
 			Observed: n.Observed, Online: nodeOnline(n, now), Relay: s.st.Relays[id],
 		}
 		if n.LastSeen > 0 {
@@ -675,7 +677,7 @@ button.ghost{background:#222c42;color:#c8d4e6}
 button.danger{background:#a63b3b}
 button.small{padding:3px 6px;font-size:11px;line-height:1.3;white-space:nowrap}
 .msg{margin-top:8px;font-size:12px;color:#ff8a8a;min-height:16px}
-table{width:100%;min-width:1120px;border-collapse:collapse;font-size:12px}
+table{width:100%;min-width:1200px;border-collapse:collapse;font-size:12px}
 .table-wrap{overflow-x:auto}
 th,td{text-align:left;padding:5px 6px;border-bottom:1px solid #222c42;vertical-align:middle;white-space:nowrap}
 th{color:#8b98ad;font-weight:500;font-size:11px}
@@ -736,6 +738,7 @@ input[type=checkbox]{width:auto;cursor:pointer}
     <div class="tabs">
       <button class="tab active" id="tabBtnNodes" onclick="switchTab('nodes')">节点管理</button>
       <button class="tab" id="tabBtnPunch" onclick="switchTab('punch')">双向撮合</button>
+      <button class="tab" id="tabBtnMigration" onclick="switchTab('migration')">服务器迁移</button>
     </div>
     <div id="viewNodes">
       <div class="card table-wrap" style="padding:6px 10px">
@@ -748,7 +751,7 @@ input[type=checkbox]{width:auto;cursor:pointer}
           <span class="sub" style="margin:0">勾选后批量释放 IP；「一键删除离线主机」只清理离线节点（30 秒宽限内视为在线），并释放其 IP。</span>
         </div>
         <table>
-          <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:160px">中继</th><th style="width:210px">操作</th></tr></thead>
+          <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>版本</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:160px">中继</th><th style="width:210px">操作</th></tr></thead>
           <tbody id="tb"></tbody>
         </table>
       </div>
@@ -770,6 +773,31 @@ input[type=checkbox]{width:auto;cursor:pointer}
       <div class="section-title">最近撮合日志 <span class="tag" id="punchLogCount">0 条</span></div>
       <div class="card" id="punchLogs" style="max-height:420px;overflow:auto"></div>
     </div>
+    <div id="viewMigration" class="hide">
+      <div id="mgLock" class="card" style="max-width:420px">
+        <h1 style="font-size:15px">二次验证</h1>
+        <div class="sub">修改心跳服务器属于敏感操作，请重新输入管理账户和密码解锁设置（15 分钟内有效）</div>
+        <label>用户名</label><input id="mgUser" autocomplete="username">
+        <label>密码</label><input id="mgPass" type="password" autocomplete="current-password">
+        <div class="msg" id="mgLockMsg"></div>
+        <button onclick="doMgReauth()">解锁设置</button>
+      </div>
+      <div id="mgPanel" class="card hide" style="max-width:680px">
+        <h1 style="font-size:15px">心跳服务器迁移</h1>
+        <div class="sub" id="mgCurrent">当前未设置迁移目标</div>
+        <label>新的心跳服务器（IP 或域名 + 端口；留端口则使用默认端口）</label>
+        <input id="mgServer" placeholder="例如 203.0.113.100:7788">
+        <div class="msg" id="mgMsg"></div>
+        <div class="row" style="margin-top:8px">
+          <button onclick="saveMgServer()">下发迁移指令</button>
+          <button class="ghost" onclick="clearMgServer()">取消迁移</button>
+        </div>
+        <div class="sub" style="margin-top:12px;line-height:1.7">
+          下发后所有在线客户端会在下一次心跳（约 10 秒）收到新地址，随后像首次安装一样自动领取网络密钥、重新申请虚拟 IP 并重建连接。<br>
+          若客户端暂时连不上原服务器，会自动访问 https://example.invalid/discovery1 获取可用的心跳服务器地址并完成同样的初始化流程。
+        </div>
+      </div>
+    </div>
   </div>
 </div>
 <script>
@@ -780,9 +808,45 @@ function switchTab(k){
   window._punchTab=k;
   $('viewNodes').classList.toggle('hide',k!=='nodes');
   $('viewPunch').classList.toggle('hide',k!=='punch');
+  $('viewMigration').classList.toggle('hide',k!=='migration');
   $('tabBtnNodes').classList.toggle('active',k==='nodes');
   $('tabBtnPunch').classList.toggle('active',k==='punch');
-  if(k==='punch')loadPunch()
+  $('tabBtnMigration').classList.toggle('active',k==='migration');
+  if(k==='punch')loadPunch();
+  if(k==='migration')loadMigration()
+}
+function loadMigration(){
+  api('/api/admin/migration').then(function(d){
+    if(d.error){$('mgLock').classList.remove('hide');$('mgPanel').classList.add('hide');return}
+    $('mgLock').classList.add('hide');$('mgPanel').classList.remove('hide');
+    $('mgCurrent').textContent=d.server?('迁移目标 '+d.server+'（序号 '+d.seq+'）'):'当前未设置迁移目标，客户端继续使用自身配置的心跳服务器';
+    if(d.server)$('mgServer').value=d.server;
+    else $('mgServer').placeholder='例如 203.0.113.100:'+(d.default_port||7788)
+  })
+}
+function doMgReauth(){
+  $('mgLockMsg').textContent='';
+  api('/api/admin/reauth',{user:$('mgUser').value.trim(),pass:$('mgPass').value}).then(function(d){
+    if(d.error){$('mgLockMsg').textContent=d.error;return}
+    $('mgPass').value='';loadMigration()
+  })
+}
+function saveMgServer(){
+  $('mgMsg').textContent='';
+  var v=$('mgServer').value.trim();
+  if(!v){$('mgMsg').textContent='请输入新的心跳服务器地址';return}
+  api('/api/admin/migration',{server:v}).then(function(d){
+    if(d.error){$('mgMsg').textContent=d.error;return}
+    $('mgMsg').style.color='#31c48d';$('mgMsg').textContent='已下发，等待客户端下一次心跳生效';
+    loadMigration()
+  })
+}
+function clearMgServer(){
+  if(!confirm('确认取消迁移？客户端将不再收到切换指令。'))return;
+  api('/api/admin/migration',{server:''}).then(function(d){
+    if(d.error){$('mgMsg').textContent=d.error;return}
+    loadMigration()
+  })
 }
 function timeOf(sec){return sec?new Date(sec*1000).toLocaleTimeString('zh-CN',{hour12:false}):'-'}
 function loadPunch(){
@@ -853,7 +917,7 @@ function load(){
       rows.push({
         id:l.id,name:l.name||n.name||l.id,ip:l.ip,
         hasNode:!!byId[l.id],online:n.online||false,banned:n.banned||false,
-        platform:n.platform||'',observed:n.observed||'',relay:n.relay||'',
+        platform:n.platform||'',version:n.version||'',observed:n.observed||'',relay:n.relay||'',
         createdAt:n.created_at||l.created_at||'',lastSeen:n.last_seen||'',ageSec:n.age_sec||0
       });
     });
@@ -861,7 +925,7 @@ function load(){
     d.nodes.forEach(function(n){
       if(!leases.some(function(l){return l.id===n.id})){
         rows.push({id:n.id,name:n.name,ip:n.ip,hasNode:true,online:n.online,banned:n.banned,
-          platform:n.platform,observed:n.observed,relay:n.relay||'',createdAt:n.created_at,lastSeen:n.last_seen,ageSec:n.age_sec||0})
+          platform:n.platform,version:n.version||'',observed:n.observed,relay:n.relay||'',createdAt:n.created_at,lastSeen:n.last_seen,ageSec:n.age_sec||0})
       }
     });
     $('cidr').textContent='虚拟网段 '+d.cidr+' · 共 '+d.nodes.length+' 个节点 · '+rows.length+' 条租约';
@@ -891,6 +955,7 @@ function renderRows(){
         '<td>'+esc(n.name)+(n.banned?' <span class="tag">已禁用</span>':'')+'</td>'+
         '<td class="mono">'+esc(n.ip)+'</td>'+
         '<td>'+esc(n.platform||'-')+'</td>'+
+        '<td class="mono">'+esc(n.version||'-')+'</td>'+
         '<td class="mono">'+esc(n.observed||'-')+'</td>'+
         '<td>'+esc(n.createdAt||'-')+'</td>'+
         '<td>'+esc(n.lastSeen||'-')+(n.lastSeen?' <span class="sub">('+ageText+')</span>':'')+'</td>'+
