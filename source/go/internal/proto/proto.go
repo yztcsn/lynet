@@ -42,6 +42,14 @@ const (
 	InnerStream = 4 // 可靠流复用帧
 	InnerKeep   = 5 // 保活 + 本地候选地址交换
 	InnerBye    = 6 // 节点下线通知
+	InnerRelay  = 7 // designated peer relay envelope
+)
+
+// Relay envelope modes. The sender node ID in the outer header is always the
+// authenticated source, so the relay only has to trust its own session peer.
+const (
+	RelayRequest = 1 // source -> relay: carry target ID, origin ID and original inner frame
+	RelayForward = 2 // relay -> target: carry origin ID and original inner frame
 )
 
 // ErrShort 表示报文长度不足。
@@ -348,6 +356,49 @@ func DecodeKeep(b []byte) []string {
 		p += l
 	}
 	return out
+}
+
+// EncodeRelayRequest wraps an inner frame for delivery through a relay.
+// Layout: InnerRelay | RelayRequest | target(8) | origin(8) | original inner.
+func EncodeRelayRequest(target, origin [8]byte, inner []byte) []byte {
+	out := make([]byte, 18, 18+len(inner))
+	out[0] = InnerRelay
+	out[1] = RelayRequest
+	copy(out[2:10], target[:])
+	copy(out[10:18], origin[:])
+	return append(out, inner...)
+}
+
+// EncodeRelayForward wraps an inner frame for the final target. The target
+// learns the reverse route from the origin ID and processes the inner frame.
+func EncodeRelayForward(origin [8]byte, inner []byte) []byte {
+	out := make([]byte, 10, 10+len(inner))
+	out[0] = InnerRelay
+	out[1] = RelayForward
+	copy(out[2:10], origin[:])
+	return append(out, inner...)
+}
+
+// DecodeRelay parses a relay envelope. For RelayForward the target is zero.
+func DecodeRelay(inner []byte) (mode byte, target, origin [8]byte, payload []byte, ok bool) {
+	if len(inner) < 10 || inner[0] != InnerRelay {
+		return 0, target, origin, nil, false
+	}
+	mode = inner[1]
+	switch mode {
+	case RelayRequest:
+		if len(inner) < 18 {
+			return 0, target, origin, nil, false
+		}
+		copy(target[:], inner[2:10])
+		copy(origin[:], inner[10:18])
+		return mode, target, origin, inner[18:], true
+	case RelayForward:
+		copy(origin[:], inner[2:10])
+		return mode, target, origin, inner[10:], true
+	default:
+		return 0, target, origin, nil, false
+	}
 }
 
 // PutU32/PutU16 便于内部帧编码。
