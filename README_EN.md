@@ -2,7 +2,7 @@
 
 > Self-hosted server supported (or use the author's heartbeat server out of the box). No relay by default (a peer relay can be selected manually in the admin page). No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack.
 >
-> 中文: [README.md](README.md) · Русский: [README_RU.md](README_RU.md)
+> 中文: [README.md](README.md) · Русский: [README_RU.md](README_RU.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
 
 | Comparison with | 中文 | English | Русский |
 | --- | --- | --- | --- |
@@ -223,7 +223,7 @@ Existing direct links keep working (data never traverses the server). Nodes re-r
 
 ```
 github_release/
-├── README.md / README_EN.md / README_RU.md
+├── README.md / README_EN.md / README_RU.md / README_JA.md / README_FR.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # comparison with similar tools
 ├── source/                         # full source (C++ / Go, public server IP removed)
 ├── server/linux/                   # self-hosted server (optional)
