@@ -42,7 +42,7 @@
 using namespace std;
 
 static const int MAGIC0 = 0x4c, MAGIC1 = 0x59, VERSION = 1;
-static const string CLIENT_VERSION = "1.0.23";
+static const string CLIENT_VERSION = "1.0.24";
 static const int TYPE_PUNCH = 1, TYPE_DATA = 2, TYPE_FAST = 3, TYPE_RAW = 4;
 static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5, INNER_RELAY = 7;
 static const uint8_t RELAY_REQUEST = 1, RELAY_FORWARD = 2;
