@@ -23,6 +23,8 @@ Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" 
 Write-Host "[lynet] removing firewall rules..." -ForegroundColor Green
 Remove-NetFirewallRule -DisplayName "lynet" 2>$null
 Remove-NetFirewallRule -DisplayName "lynet-udp" 2>$null
+# 清理所有 lynet* 残留规则（lynet-icmp / lynet-tun / 历史命名等）。
+Remove-NetFirewallRule -DisplayName "lynet*" -ErrorAction SilentlyContinue 2>$null
 
 $oldPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
 if ($oldPath -like "*$InstallDir*") {
