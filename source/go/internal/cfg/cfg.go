@@ -51,10 +51,15 @@ type Config struct {
 	// Token 是服务端下发的节点所有权令牌。持久化保存，避免进程重启后
 	// token 丢失被服务端当成冒领节点拒绝（403），导致节点永久无法入网。
 	// 由客户端在注册成功后自动写回，用户不要手动修改。
-	Token   string `json:"token"`
-	Control string `json:"control"` // 本地控制接口地址
-	DataDir string `json:"data_dir"`
-	NoTray  bool   `json:"no_tray"` // 无托盘（无界面运行）
+	Token string `json:"token"`
+	// MigrationSeq is the last heartbeat-server migration applied by this
+	// client. Stored together with the target so stale instructions from an
+	// old server cannot bounce the client back and forth.
+	MigrationSeq    int64  `json:"migration_seq,omitempty"`
+	MigrationTarget string `json:"migration_target,omitempty"`
+	Control         string `json:"control"` // 本地控制接口地址
+	DataDir         string `json:"data_dir"`
+	NoTray          bool   `json:"no_tray"` // 无托盘（无界面运行）
 
 	path string
 }
