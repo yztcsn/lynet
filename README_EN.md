@@ -8,13 +8,13 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 What's new in v1.0.24: process watchdog, automatic restart after an unexpected exit
+> ## 🆕 What's new in v1.0.25: process watchdog, automatic restart after an unexpected exit
 >
 > - **Windows watchdog**: the one-click installer registers a scheduled task with two triggers — at startup plus a repeat every 5 minutes — combined with `IgnoreNew`. If the client process is killed, crashes or exits abnormally, it is brought back automatically within 5 minutes; a still-running instance is never started twice. The uninstaller still removes the same task.
 > - **Linux watchdog**: the systemd unit keeps `Restart=always`, so the service is restarted immediately by the system.
 > - **Carried over**: heartbeat-server migration and discovery fallback, client version column in the admin page, manual peer relays with automatic reverse routes, admin auto-refresh protection, ICE-style peer-reflexive endpoints, ±64 port prediction, directed bidirectional hole-punching, persistent token + public-key reclaim and IPv6 auxiliary direct channel.
 >
-> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.24.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.24).
+> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.25.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.25).
 
 lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
 
@@ -45,11 +45,11 @@ Install the client on every machine (both Windows and Linux are covered in this 
 
 1. Grab the whole `client/windows-go-headless/` (headless), `client/windows-cpp/` (C++) or `client/linux/` (Linux) directory from this repository;
 2. Right-click `install.bat` → **Run as administrator**;
-3. The server address `YOUR_SERVER_IP:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
+3. The server address `47.108.48.69:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
 
 > Want a different server? Edit one line at the top of `install.bat`:
 > ```bat
-> set "SERVER=YOUR_SERVER_IP:7788"
+> set "SERVER=47.108.48.69:7788"
 > ```
 
 ### 2. Verify
@@ -112,7 +112,7 @@ lynet restart    # restart the client
 
 ```bash
 cd client/linux
-sudo bash install.sh client -s YOUR_SERVER_IP:7788   # author's heartbeat server by default; secret fetched automatically
+sudo bash install.sh client -s 47.108.48.69:7788   # author's heartbeat server by default; secret fetched automatically
 # self-hosted server with open_join disabled:
 sudo bash install.sh client -s <your-server-ip> -k <secret>
 ```
