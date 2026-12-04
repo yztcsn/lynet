@@ -101,7 +101,7 @@ func (s *server) recordPunchLocked(self, target string, endpoints []string, at i
 		note = "对端请求撮合，已通知双方"
 	}
 
-	eps := append([]string(nil), endpoints...)
+	eps := summarizeEndpoints(endpoints, 6)
 	e := punchLogEntry{
 		Time:       time.Unix(at, 0).Format("15:04:05"),
 		At:         at,
@@ -127,6 +127,16 @@ func minLen(s string, n int) int {
 		return len(s)
 	}
 	return n
+}
+
+// summarizeEndpoints 把端口预测后的长地址列表压缩成“前 N 个 + 省略数”，
+// 避免管理页日志一行塞进 33 个地址。
+func summarizeEndpoints(eps []string, limit int) []string {
+	if len(eps) <= limit {
+		return append([]string(nil), eps...)
+	}
+	out := append([]string(nil), eps[:limit]...)
+	return append(out, fmt.Sprintf("...(+%d)", len(eps)-limit))
 }
 
 // punchEndpointsLocked 返回服务端最近观测到的目标地址（IPv4 + IPv6）。
