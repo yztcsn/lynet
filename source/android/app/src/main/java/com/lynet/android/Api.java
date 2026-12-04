@@ -10,7 +10,9 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /** HTTP client for lynet-server's /api/join, /api/register, /api/sync. */
@@ -90,6 +92,9 @@ final class Api {
         JSONArray unc = new JSONArray();
         for (String id : req.unconnected) unc.put(id);
         j.put("unconnected", unc);
+        JSONArray prflx = new JSONArray();
+        for (String report : req.prflx) prflx.put(report);
+        j.put("prflx", prflx);
         String body = http(base + "/api/sync", "POST", j.toString(), secret, token, 12000);
         JSONObject r = new JSONObject(body);
         if (r.has("error") && !r.optString("error").isEmpty()) throw new Exception(r.getString("error"));
@@ -99,6 +104,15 @@ final class Api {
         out.serverUdp = r.optString("server_udp");
         out.now = r.optLong("now", 0L);
         out.rendezvousAt = r.optLong("rendezvous_at", 0L);
+        JSONObject relays = r.optJSONObject("relays");
+        if (relays != null) {
+            java.util.Iterator<String> keys = relays.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                String value = relays.optString(key, "");
+                if (!value.isEmpty()) out.relays.put(key, value);
+            }
+        }
         JSONArray peers = r.optJSONArray("peers");
         if (peers != null) {
             for (int i = 0; i < peers.length(); i++) {
@@ -185,12 +199,14 @@ final class Api {
         String id, token, name, pubkey; int udpPort;
         List<String> localEndpoints = new ArrayList<>();
         List<String> unconnected = new ArrayList<>();
+        List<String> prflx = new ArrayList<>();
     }
     static final class SyncResp {
         String ip, cidr, serverUdp;
         long now, rendezvousAt;
         final List<PeerInfo> peers = new ArrayList<>();
         final List<PunchHint> punchHints = new ArrayList<>();
+        final Map<String, String> relays = new HashMap<>();
     }
     static final class PeerInfo {
         String id, name, ip, pubkey;
