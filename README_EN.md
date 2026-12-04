@@ -8,16 +8,14 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 What's new in v1.0.19: manually select a peer relay in the admin page
+> ## 🆕 What's new in v1.0.23: heartbeat-server migration + client versions in the admin page
 >
-> The default is still pure P2P. When two machines cannot establish a direct connection, the administrator can now **manually assign another node as a relay** for one of them in the Web admin page. If A↔B and B↔C work but A↔C does not, set C's relay to B and A→C traffic flows through B. Relaying happens only between nodes; the server still never forwards data.
+> - **Server migration**: a self-hosted server's admin console has a new "Server Migration" tab. After re-entering the admin credentials, the administrator can push a new heartbeat server address; the default port is used when none is given. On the next heartbeat, clients re-join the new server exactly like a fresh install: new network secret, token and virtual IP.
+> - **Discovery fallback**: when the heartbeat server cannot be reached, clients fetch the public discovery page (`https://example.invalid/discovery1`, returning `203.0.113.100:7788` in the example) and run the same initialization flow.
+> - **Version column**: the admin node table now shows the version reported by each client, so upgrades are easy to verify.
+> - **Carried over**: manual peer relays with automatic reverse routes, admin auto-refresh protection, ICE-style peer-reflexive endpoints, ±64 port prediction, directed bidirectional hole-punching, persistent token + public-key reclaim and IPv6 auxiliary direct channel.
 >
-> - **Relay selector**: the node table has a new "Relay" column; pick a relay node per target or keep "Direct". It is used only while the target has no confirmed bidirectional direct path, and direct is resumed automatically once available.
-> - **Automatic reverse route**: the target learns the return route from forwarded packets, so replies use the same relay; learned routes expire after 5 minutes of inactivity. Relays must run v1.0.18+; older clients do not understand relay packets.
-> - **v1.0.19 fix**: admin auto-refresh no longer resets dropdowns/buttons you are operating, and keeps the scroll position.
-> - **Carried over** from earlier releases: ICE-style peer-reflexive endpoint reporting, ±64 port prediction, directed bidirectional hole-punching, persistent token + public-key reclaim, IPv6 auxiliary direct channel, global rendezvous slots, Web admin rename fix and one-click offline host cleanup.
->
-> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.19.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.19).
+> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.23.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.23).
 
 lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
 
