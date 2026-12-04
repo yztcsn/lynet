@@ -2,7 +2,7 @@
 
 > Поддерживается установка собственного сервера (можно также использовать сервер автора «из коробки»), ретранслятор по умолчанию не нужен (можно вручную выбрать узел-ретранслятор в панели управления), не нужно пробрасывать порты. Установите клиент — и машины общаются через `ping` / `ssh` / любые порты так, будто находятся в одном дата-центре.
 >
-> 中文: [README.md](README.md) · English: [README_EN.md](README_EN.md)
+> 中文: [README.md](README.md) · English: [README_EN.md](README_EN.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
 
 | Сравнение с | 中文 | English | Русский |
 | --- | --- | --- | --- |
@@ -223,7 +223,7 @@ sudo bash install.sh client -s <IP> -k <ключ>          # если open_join 
 
 ```
 github_release/
-├── README.md / README_EN.md / README_RU.md
+├── README.md / README_EN.md / README_RU.md / README_JA.md / README_FR.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # сравнение с аналогами
 ├── source/                         # полные исходники (C++ / Go, публичный IP удалён)
 ├── server/linux/                   # собственный сервер (необязательно)
