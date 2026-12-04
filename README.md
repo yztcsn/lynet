@@ -2,7 +2,7 @@
 
 > 支持自行部署服务端（也可用作者心跳服务器即装即用）、默认无需中继（可在管理页手动指定节点中继）、无需配置端口映射 —— 装好客户端就能像在同一个机房一样互相 `ping` / `ssh` / 访问任意端口。
 >
-> English: [README_EN.md](README_EN.md) · Русский: [README_RU.md](README_RU.md)
+> English: [README_EN.md](README_EN.md) · Русский: [README_RU.md](README_RU.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
 
 | 同类软件对比 | 中文 | English | Русский |
 | --- | --- | --- | --- |
@@ -223,7 +223,7 @@ sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手�
 
 ```
 github_release/
-├── README.md / README_EN.md / README_RU.md
+├── README.md / README_EN.md / README_RU.md / README_JA.md / README_FR.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # 同类软件对比
 ├── source/                         # 完整源码（C++ / Go，已去除公网服务器 IP）
 ├── server/linux/                   # 自建服务端（可选）
