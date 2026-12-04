@@ -32,7 +32,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.11"
+const Version = "1.0.14"
 
 // Peer 是一个对端节点。
 type Peer struct {
@@ -117,12 +117,17 @@ type Node struct {
 	tunDev tun.Device
 	log    *log.Logger
 
-	serverOK     atomic.Bool
-	lastSync     atomic.Int64
-	rendezvousAt atomic.Int64 // 服务端下发的下一个全局会合时刻（Unix 秒）
-	lastRendez   atomic.Int64 // 本节点上次执行会合脉冲的时刻，避免同一时隙重复触发
-	punchHints   atomic.Value // []model.PunchHint，服务端下发的定向打洞任务
-	lastErr      atomic.Value // string
+	serverOK       atomic.Bool
+	lastSync       atomic.Int64
+	rendezvousAt   atomic.Int64 // 服务端下发的下一个全局会合时刻（Unix 秒）
+	lastRendez     atomic.Int64 // 本节点上次执行会合脉冲的时刻，避免同一时隙重复触发
+	punchHints     atomic.Value // []model.PunchHint，服务端下发的定向打洞任务
+	lastDirectedAt atomic.Int64 // 上次定向打洞的 at，避免同一时隙被 sync 与会合循环重复打
+	// clockOffset 是"服务端 Unix 秒 - 本机 Unix 秒"，由每次心跳的 resp.Now 测得。
+	// 会合时隙 at 来自服务端时钟，本机若时钟不准，直接用 time.Now().Unix()
+	// 比对会永远错位——定向打洞时对面不开门，正是"双方在线却连不上"的隐患。
+	clockOffset atomic.Int64
+	lastErr     atomic.Value // string
 
 	// 统计：用于定位丢包/性能瓶颈
 	rxPkts      atomic.Uint64
@@ -554,6 +559,15 @@ func (n *Node) sync() error {
 			n.serverUDP.Store(ap)
 		}
 	}
+	// 用服务端时钟校准本机：会合时隙 at 是服务端 Unix 秒，本机时钟若偏差
+	// 几秒，就会永远错过打洞窗口。偏移随每次心跳更新，容忍时钟缓慢漂移。
+	if resp.Now > 0 {
+		off := resp.Now - time.Now().Unix()
+		n.clockOffset.Store(off)
+		if off > 2 || off < -2 {
+			n.log.Printf("本机时钟与服务端相差 %d 秒，会合打洞已按时服务端时钟校准", off)
+		}
+	}
 	if resp.RendezvousAt > 0 {
 		n.rendezvousAt.Store(resp.RendezvousAt)
 	}
@@ -561,9 +575,17 @@ func (n *Node) sync() error {
 	// 在对齐时刻执行（比 applySync 的普通候选突发更精准）。
 	if resp.PunchHints != nil {
 		n.punchHints.Store(resp.PunchHints)
+		// 立即打一轮，不干等下一个会合时隙：对端若也在靠近的时隙发包，
+		// 这一轮能抢先撞开 NAT，双保险。
+		go n.punchDirected(resp.RendezvousAt)
 	}
 	n.applySync(resp.Peers)
 	return nil
+}
+
+// serverNow 返回按服务端时钟校准后的当前 Unix 秒。
+func (n *Node) serverNow() int64 {
+	return time.Now().Unix() + n.clockOffset.Load()
 }
 
 // unconnectedIDs 返回当前在线但尚未直连的对端 ID（hex）。
@@ -1079,7 +1101,7 @@ func (n *Node) rendezvousLoop() {
 			if at <= 0 {
 				continue
 			}
-			now := time.Now().Unix()
+			now := n.serverNow() // 用服务端时钟比对，避免本机时钟偏差导致会合错位
 			// 到达（或刚刚错过）会合时隙，且这个时隙还没执行过。
 			if now < at || n.lastRendez.Load() == at {
 				continue
@@ -1156,6 +1178,10 @@ func (n *Node) punchDirected(at int64) {
 	if len(hints) == 0 {
 		return
 	}
+	// 同一 at 只打一次：sync 立即调用与会合循环调用会传入相同的 at。
+	if at > 0 && n.lastDirectedAt.Swap(at) == at {
+		return
+	}
 	caps := []string{proto.KeepFastToken}
 	if n.Cfg.RawMode {
 		caps = append(caps, proto.KeepRawToken)
@@ -1207,7 +1233,11 @@ func (n *Node) punchDirected(at int64) {
 		if len(eps) == 0 {
 			continue
 		}
-		for i := 0; i < 4; i++ {
+		// 持续窗口而非瞬时突发：双方 sync 相位、会合 ticker 相位都不同，
+		// 卡在精确 at 秒会互相错过。持续 3 秒低频发包，双方的窗口必然重叠，
+		// 对称 NAT 下只要有一瞬间同时在线即可撞开映射。
+		const rounds = 15
+		for i := 0; i < rounds; i++ {
 			for _, ep := range eps {
 				_ = n.udpWrite(pkt, ep)
 				_ = n.udpWrite(px, ep)
@@ -1215,10 +1245,10 @@ func (n *Node) punchDirected(at int64) {
 			select {
 			case <-n.stop:
 				return
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(200 * time.Millisecond):
 			}
 		}
-		n.log.Printf("定向打洞 %s：向服务端下发地址 %v 突发 4 轮", p.Name, eps)
+		n.log.Printf("定向打洞 %s：向服务端下发地址 %v 持续 %d 轮", p.Name, eps, rounds)
 	}
 }
 
@@ -1961,12 +1991,12 @@ func (n *Node) punchAll() {
 // 带宽上限约 96 包/秒/对端（每包 ~40 字节），只在长时间未直连时启用，
 // 打满 40 秒后冷却 25 秒，不会长时间持续扫描。
 const (
-	scanBatch     = 96               // 每轮探测端口数
-	scanPredict   = 32               // 以观测端口为中心做 ±N 精确预测
-	scanIdleAfter = 8 * time.Second  // 双向静默超过这个时间才启用扫描
-	scanFirstGrace = 6 * time.Second // 首次发现后的宽限期；覆盖开局高频打洞，避免瞬时突发
-	scanRunFor    = 40 * time.Second // 单次连续扫描时长
-	scanCooldown  = 25 * time.Second // 扫描窗口结束后的冷却时长
+	scanBatch      = 96               // 每轮探测端口数
+	scanPredict    = 32               // 以观测端口为中心做 ±N 精确预测
+	scanIdleAfter  = 8 * time.Second  // 双向静默超过这个时间才启用扫描
+	scanFirstGrace = 6 * time.Second  // 首次发现后的宽限期；覆盖开局高频打洞，避免瞬时突发
+	scanRunFor     = 40 * time.Second // 单次连续扫描时长
+	scanCooldown   = 25 * time.Second // 扫描窗口结束后的冷却时长
 )
 
 // predictPorts 生成一轮探测端口：先围绕观测端口做小步长预测，再随机补齐。
