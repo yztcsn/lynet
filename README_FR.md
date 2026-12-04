@@ -8,13 +8,13 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 Dernière version v1.0.24 : surveillance du processus et redémarrage automatique
+> ## 🆕 Dernière version v1.0.25 : surveillance du processus et redémarrage automatique
 >
 > - **Surveillance sous Windows** : le script d'installation enregistre une tâche avec deux déclencheurs — au démarrage et toutes les 5 minutes — associés à `IgnoreNew`. Si le processus client est tué, plante ou se termine anormalement, il est relancé automatiquement en 5 minutes maximum ; une instance déjà active n'est jamais redémarrée. Le script de désinstallation supprime toujours la même tâche.
 > - **Surveillance sous Linux** : l'unité systemd conserve `Restart=always` ; le système relance immédiatement le service après la sortie du processus.
 > - **Versions précédentes** : migration du serveur de heartbeat et repli sur la page de découverte, colonne version des clients dans l'administration, relais manuel entre nœuds et routes inverses automatiques, protection contre le rafraîchissement automatique, renvoi d'extrémités prflx de type ICE, prédiction de port ±64, perçage NAT bidirectionnel ciblé, persistance du jeton + récupération de clé publique, connexion directe auxiliaire IPv6.
 >
-> Téléchargements : `client/` (Windows C++ / Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.24.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.24).
+> Téléchargements : `client/` (Windows C++ / Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.25.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.25).
 
 lynet est un outil de **réseau local virtuel inter-sites en pur P2P**. Il utilise une carte réseau virtuelle TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds établissent des connexions UDP directes entre eux, et le trafic **ne passe par aucun serveur de relais**.
 
@@ -45,11 +45,11 @@ Installez le client sur chaque machine à interconnecter (les méthodes d'instal
 
 1. Téléchargez l'intégralité du répertoire `client/windows-go-headless/` (version sans interface), `client/windows-cpp/` (version C++) ou `client/linux/` (Linux) depuis ce dépôt ;
 2. Faites un clic droit sur `install.bat` → **Exécuter en tant qu'administrateur** ;
-3. L'adresse du serveur `YOUR_SERVER_IP:7788` est intégrée au script ; celui-ci récupère automatiquement le secret réseau auprès du serveur, génère la configuration du nœud, crée une carte réseau virtuelle nommée `lynet`, lui attribue une adresse `10.88.x.y`, puis enregistre un démarrage automatique au boot.
+3. L'adresse du serveur `47.108.48.69:7788` est intégrée au script ; celui-ci récupère automatiquement le secret réseau auprès du serveur, génère la configuration du nœud, crée une carte réseau virtuelle nommée `lynet`, lui attribue une adresse `10.88.x.y`, puis enregistre un démarrage automatique au boot.
 
 > Vous souhaitez changer de serveur ? Modifiez simplement cette ligne en tête de `install.bat` :
 > ```bat
-> set "SERVER=YOUR_SERVER_IP:7788"
+> set "SERVER=47.108.48.69:7788"
 > ```
 
 ### 2. Vérification
@@ -112,7 +112,7 @@ lynet restart    # 重启客户端
 
 ```bash
 cd client/linux
-sudo bash install.sh client -s YOUR_SERVER_IP:7788   # 默认作者心跳服务器，密钥自动领取
+sudo bash install.sh client -s 47.108.48.69:7788   # 默认作者心跳服务器，密钥自动领取
 # 自建服务端且关闭 open_join 时：
 sudo bash install.sh client -s <你的服务器IP> -k <密钥>
 ```
