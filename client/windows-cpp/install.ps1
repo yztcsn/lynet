@@ -2,10 +2,10 @@
 <#
   lynet C++ 一键安装（自动向服务端领取网络密钥，虚拟 IP 由服务端注册时分配）
   用法：右键 install.bat 以管理员运行；或
-        powershell -ExecutionPolicy Bypass -File install.ps1 -Server YOUR_SERVER_IP:7788
+        powershell -ExecutionPolicy Bypass -File install.ps1 -Server 47.108.48.69:7788
 #>
 param(
-    [string]$Server = "YOUR_SERVER_IP:7788",
+    [string]$Server = "47.108.48.69:7788",
     [string]$Secret = "",
     [string]$Name = "",
     [string]$Iface = "lynet",
