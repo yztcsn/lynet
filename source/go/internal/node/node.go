@@ -4,6 +4,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"lynet/internal/cfg"
+	"lynet/internal/discover"
 	"lynet/internal/model"
 	"lynet/internal/proto"
 	"lynet/internal/stream"
@@ -32,7 +34,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.19"
+const Version = "1.0.23"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -122,8 +124,18 @@ type Node struct {
 	udp       *net.UDPConn
 	udp6      *net.UDPConn // 可选 IPv6 辅助通道；无 IPv6 时为 nil
 	serverUDP atomic.Value // netip.AddrPort
-	token     atomic.Value // string
-	localPort atomic.Int32
+	// serverAddr is the normalized heartbeat server host:port currently in use.
+	// It can change at runtime when the admin pushes a migration or the client
+	// falls back to the public discovery page.
+	serverAddr atomic.Value // string
+	token      atomic.Value // string
+	localPort  atomic.Int32
+
+	// migrationMu serializes server switches. syncFails/lastDiscovery drive the
+	// fallback discovery when the configured server stays unreachable.
+	migrationMu   sync.Mutex
+	syncFails     atomic.Int32
+	lastDiscovery atomic.Int64
 
 	myIP atomic.Value // string
 	cidr atomic.Value // string
@@ -269,7 +281,14 @@ func New(c *cfg.Config, id *cfg.Identity, priv *ecdh.PrivateKey, lg *log.Logger)
 		bindOutboundInterface(conn, pfx, c.Iface)
 	}
 
-	sa, err := resolveUDP(c.Server)
+	serverAddr, err := discover.NormalizeServer(c.Server, discover.DefaultPort)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("服务器地址非法: %w", err)
+	}
+	c.Server = serverAddr
+	n.serverAddr.Store(serverAddr)
+	sa, err := resolveUDP(serverAddr)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("解析服务器地址失败: %w", err)
@@ -464,7 +483,11 @@ func (n *Node) httpDo(path string, body any, out any) error {
 	if err != nil {
 		return err
 	}
-	url := "http://" + n.Cfg.Server + path
+	serverAddr, _ := n.serverAddr.Load().(string)
+	if serverAddr == "" {
+		serverAddr = n.Cfg.Server
+	}
+	url := "http://" + serverAddr + path
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
 	if err != nil {
 		return err
@@ -510,6 +533,147 @@ func (n *Node) saveToken(tok string) {
 		return
 	}
 	n.log.Printf("节点令牌已持久化，重启后可自动重新入网")
+}
+
+// joinServer performs the same bootstrap a fresh install does: ask the new
+// server for the network secret and CIDR via /api/join.
+func (n *Node) joinServer(serverAddr string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+serverAddr+"/api/join", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := sharedHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("新服务器返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	var v struct {
+		OK        bool   `json:"ok"`
+		Secret    string `json:"secret"`
+		CIDR      string `json:"cidr"`
+		Advertise string `json:"advertise"`
+		Error     string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return "", err
+	}
+	if v.Error != "" {
+		return "", fmt.Errorf("%s", v.Error)
+	}
+	if v.Secret == "" {
+		return "", fmt.Errorf("新服务器未开放自动加入，需要人工配置网络密钥")
+	}
+	return v.Secret, nil
+}
+
+// applyMigration moves the node to another heartbeat server and rebuilds its
+// registration from scratch, exactly like a first install: new secret, new
+// token, new virtual IP and a clean peer table.
+func (n *Node) applyMigration(serverAddr string, seq int64) error {
+	norm, err := discover.NormalizeServer(serverAddr, discover.DefaultPort)
+	if err != nil {
+		return err
+	}
+	current, _ := n.serverAddr.Load().(string)
+	if strings.EqualFold(norm, current) {
+		return nil
+	}
+	n.migrationMu.Lock()
+	defer n.migrationMu.Unlock()
+	current, _ = n.serverAddr.Load().(string)
+	if strings.EqualFold(norm, current) {
+		return nil
+	}
+	// A stale push from an old server must not bounce us back.
+	if seq > 0 && seq <= n.Cfg.MigrationSeq && strings.EqualFold(norm, n.Cfg.MigrationTarget) {
+		return nil
+	}
+	secret, err := n.joinServer(norm)
+	if err != nil {
+		return fmt.Errorf("从新服务器领取网络密钥失败: %w", err)
+	}
+	n.log.Printf("心跳服务器迁移: %s -> %s，正在重新领取密钥与虚拟 IP", current, norm)
+
+	n.Cfg.Server = norm
+	n.Cfg.Secret = secret
+	n.Cfg.Token = ""
+	if seq > n.Cfg.MigrationSeq {
+		n.Cfg.MigrationSeq = seq
+	}
+	n.Cfg.MigrationTarget = norm
+	n.token.Store("")
+	n.serverAddr.Store(norm)
+	if ap, e := resolveUDP(norm); e == nil {
+		n.serverUDP.Store(ap)
+	}
+
+	// Drop every piece of state bound to the old server: peer endpoints,
+	// punch tasks, observed reflexive candidates and relay routes.
+	n.mu.Lock()
+	for _, p := range n.peers {
+		if p.mux != nil {
+			p.mux.Close()
+		}
+	}
+	n.peers = make(map[[8]byte]*Peer)
+	n.mu.Unlock()
+	n.prflxMu.Lock()
+	n.prflxSeen = make(map[[8]byte]map[netip.AddrPort]int64)
+	n.prflxMu.Unlock()
+	n.punchHints.Store([]model.PunchHint(nil))
+	n.relayRoutes.Store(map[[8]byte][8]byte(nil))
+	n.relayViaMu.Lock()
+	n.relayVia = make(map[[8]byte]relayRoute)
+	n.relayViaMu.Unlock()
+	n.serverOK.Store(false)
+	n.clockOffset.Store(0)
+	n.rendezvousAt.Store(0)
+	n.lastDirectedAt.Store(0)
+
+	if err := n.Cfg.Save(); err != nil {
+		n.log.Printf("警告：新心跳服务器配置持久化失败: %v", err)
+	}
+	if err := n.register(); err != nil {
+		return err
+	}
+	n.log.Printf("已迁移到心跳服务器 %s，虚拟 IP %s", norm, n.MyIP())
+	return nil
+}
+
+// maybeDiscover asks the public fallback page for a heartbeat server when the
+// configured one cannot be reached. Retries are rate-limited.
+func (n *Node) maybeDiscover() {
+	now := time.Now()
+	if last := n.lastDiscovery.Load(); last > 0 && now.Sub(time.Unix(0, last)) < 5*time.Minute {
+		return
+	}
+	n.lastDiscovery.Store(now.UnixNano())
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	addr, err := discover.Server(ctx)
+	if err != nil {
+		n.log.Printf("从发现页获取心跳服务器失败: %v", err)
+		return
+	}
+	current, _ := n.serverAddr.Load().(string)
+	if strings.EqualFold(addr, current) {
+		return
+	}
+	n.log.Printf("发现页返回心跳服务器 %s", addr)
+	if err := n.applyMigration(addr, 0); err != nil {
+		n.log.Printf("切换到发现的心跳服务器失败: %v", err)
+		return
+	}
+	n.syncFails.Store(0)
 }
 
 func (n *Node) register() error {
@@ -569,6 +733,7 @@ func (n *Node) sync() error {
 		Token:          tok,
 		Name:           n.Cfg.Name,
 		Platform:       runtime.GOOS,
+		Version:        Version,
 		PubKey:         base64.StdEncoding.EncodeToString(n.pub),
 		UDPPort:        int(n.localPort.Load()),
 		LocalEndpoints: n.localEndpoints(),
@@ -583,6 +748,19 @@ func (n *Node) sync() error {
 		// token 失效则重新注册
 		n.token.Store("")
 		return fmt.Errorf("%s", resp.Error)
+	}
+	// 管理员在 Web 管理端下发的迁移指令：立刻换服务器并重新初始化。
+	// 不再应用旧服务器发来的节点/IP 列表，下一轮心跳在新服务器上重新拉取。
+	if m := resp.Migration; m != nil && m.Server != "" {
+		current, _ := n.serverAddr.Load().(string)
+		if !strings.EqualFold(m.Server, current) {
+			if err := n.applyMigration(m.Server, m.Seq); err != nil {
+				n.log.Printf("应用心跳服务器迁移失败: %v", err)
+			} else {
+				n.setErr("")
+				return nil
+			}
+		}
 	}
 	n.applyNet(resp.IP, resp.CIDR)
 	if resp.ServerUDP != "" {
@@ -1200,8 +1378,11 @@ func (n *Node) syncLoop() {
 	if err := n.sync(); err != nil {
 		n.log.Printf("同步服务器失败: %v", err)
 		n.setErr(err.Error())
+		n.syncFails.Add(1)
+		n.maybeDiscover()
 	} else {
 		n.serverOK.Store(true)
+		n.syncFails.Store(0)
 		n.lastSync.Store(time.Now().Unix())
 		n.setErr("")
 		// 首次同步刚拿到 peers，立刻报到并打一轮洞，不等各自 ticker。
@@ -1223,10 +1404,15 @@ func (n *Node) syncLoop() {
 					n.log.Printf("与服务器连接中断: %v", err)
 				}
 				n.setErr(err.Error())
+				n.syncFails.Add(1)
+				if n.syncFails.Load() >= 3 {
+					n.maybeDiscover()
+				}
 			} else {
 				if !n.serverOK.Swap(true) {
 					n.log.Printf("与服务器连接恢复")
 				}
+				n.syncFails.Store(0)
 				n.lastSync.Store(time.Now().Unix())
 				n.setErr("")
 			}
