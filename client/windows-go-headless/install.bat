@@ -10,7 +10,7 @@ set "SERVER=YOUR_SERVER_IP:7788"
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo [lynet] requesting administrator privileges...
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
     exit /b
 )
 
