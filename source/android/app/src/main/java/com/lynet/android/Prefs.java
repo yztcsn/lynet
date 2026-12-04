@@ -17,7 +17,7 @@ final class Prefs {
         sp = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE);
     }
 
-    String server() { return sp.getString("server", "YOUR_SERVER_IP:7788"); }
+    String server() { return sp.getString("server", "47.108.48.69:7788"); }
     void server(String v) { sp.edit().putString("server", v).apply(); }
 
     String name() { return sp.getString("name", ""); }
