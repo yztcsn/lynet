@@ -45,9 +45,7 @@ Copy-Item $srcExe $Exe -Force
 if (Test-Path $srcDll) { Copy-Item $srcDll (Join-Path $InstallDir "wintun.dll") -Force }
 else { Write-Host "[lynet] WARNING: wintun.dll missing, TUN will not work" -ForegroundColor Yellow }
 
-# config: node name is always this computer's name (identity.json is kept untouched)
-if (Test-Path $Cfg) { Remove-Item $Cfg -Force }
-# Auto-obtain the network secret from the server so the package only needs an IP.
+# 网络密钥不内置在安装包里：优先走 /api/join 自动领取，失败则要求显式传入。
 if (-not $Secret) {
     $joinUrl = "http://$Server/api/join"
     Step "Fetching network config from $joinUrl ..."
@@ -61,29 +59,62 @@ if (-not $Secret) {
         Step "Network secret auto-obtained"
     }
 }
-if (-not $Secret) { Fail "No network secret: server did not return one and -Secret was not supplied" }
-Invoke-Native $Exe @("-config", $Cfg, "init", "-server", $Server, "-secret", $Secret,
-                     "-name", $env:COMPUTERNAME, "-mode", "tun", "-iface", "lynet",
-                     "-notray", "-listen", "$UdpPort")
+if (-not $Secret) { Fail "No network secret: server did not return one; supply -Secret <网络密钥>" }
+
+# config: 默认保留现有配置（cidr / forwards / lan_networks 等），仅覆盖必要字段。
+$hadCfg = Test-Path $Cfg
+$idFile = Join-Path $DataDir "identity.json"
+# -KeepIdentity：明确保留旧节点身份；全新安装（-KeepIdentity 未指定且无旧配置）不复用残留身份。
+if (-not $KeepIdentity -and -not $hadCfg -and (Test-Path $idFile)) { Remove-Item $idFile -Force }
+$oldCfg = $null
+if ($hadCfg) {
+    try { $oldCfg = Get-Content -LiteralPath $Cfg -Raw -Encoding UTF8 | ConvertFrom-Json }
+    catch {
+        Write-Host "[lynet] WARN: 旧配置解析失败，将重新生成: $($_.Exception.Message)" -ForegroundColor Yellow
+        $oldCfg = $null
+    }
+}
+if ($oldCfg) {
+    $oldCfg.server = $Server
+    $oldCfg.secret = $Secret
+    $oldCfg.name = $env:COMPUTERNAME
+    $oldCfg.mode = "tun"
+    $oldCfg.iface = "lynet"
+    $oldCfg.listen = [int]$UdpPort
+    $oldCfg.no_tray = $true
+    # 必须写无 BOM 的 UTF-8：Go 的 encoding/json 不接受文件开头的 BOM。
+    $json = $oldCfg | ConvertTo-Json -Depth 20
+    [System.IO.File]::WriteAllText($Cfg, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Step "Config upgraded in place (cidr/forwards preserved): node name = $env:COMPUTERNAME"
+} else {
+    Invoke-Native $Exe @("-config", $Cfg, "init", "-server", $Server, "-secret", $Secret,
+                         "-name", $env:COMPUTERNAME, "-mode", "tun", "-iface", "lynet",
+                         "-notray", "-listen", "$UdpPort")
+}
 if (-not (Test-Path $Cfg)) { Fail "Failed to write config to $Cfg" }
-Step "Config written: node name = $env:COMPUTERNAME, mode = tun, tray = off"
+Step "Config ready: node name = $env:COMPUTERNAME, mode = tun, tray = off"
 Step "Defaults: no bandwidth cap, fast_mode = on (payload not encrypted, header authenticated)"
 
 # boot-time autostart as SYSTEM (headless: no console, no tray)
 try {
     $act = New-ScheduledTaskAction -Execute $Exe -Argument ("-config `"" + $Cfg + "`" run") -WorkingDirectory $InstallDir
-    $trg = New-ScheduledTaskTrigger -AtStartup
+    # 开机触发 + 每 5 分钟无限重复：配合 MultipleInstances IgnoreNew 充当守护。
+    # 进程若意外退出（强杀/崩溃），下一次重复会重新拉起；进程仍在则被忽略，不会重复启动。
+    # 仅靠 RestartOnFailure 不够：它只在任务以失败退出码结束时触发，正常退出/被杀不会重启。
+    $trgBoot = New-ScheduledTaskTrigger -AtStartup
+    $trgRep  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(10) `
+                 -RepetitionInterval (New-TimeSpan -Minutes 5)
     $pri = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
             -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null
+    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger @($trgBoot, $trgRep) -Principal $pri -Settings $set -Force | Out-Null
 } catch {
     Fail "Failed to register startup task: $($_.Exception.Message)"
 }
 $state = (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State
 if (-not $state) { Fail "Failed to register startup task" }
-Step "Startup task registered (ONSTART, SYSTEM, no UI)"
+Step "Startup task registered (ONSTART + every 5 min watchdog, SYSTEM, no UI)"
 
 Remove-NetFirewallRule -DisplayName "lynet" -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName "lynet" -Direction Inbound -Program $Exe -Action Allow -Profile Any | Out-Null
