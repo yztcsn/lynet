@@ -98,18 +98,23 @@ Step "Defaults: no bandwidth cap, fast_mode = on (payload not encrypted, header 
 # boot-time autostart as SYSTEM (headless: no console, no tray)
 try {
     $act = New-ScheduledTaskAction -Execute $Exe -Argument ("-config `"" + $Cfg + "`" run") -WorkingDirectory $InstallDir
-    $trg = New-ScheduledTaskTrigger -AtStartup
+    # 开机触发 + 每 5 分钟无限重复：配合 MultipleInstances IgnoreNew 充当守护。
+    # 进程若意外退出（强杀/崩溃），下一次重复会重新拉起；进程仍在则被忽略，不会重复启动。
+    # 仅靠 RestartOnFailure 不够：它只在任务以失败退出码结束时触发，正常退出/被杀不会重启。
+    $trgBoot = New-ScheduledTaskTrigger -AtStartup
+    $trgRep  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(10) `
+                 -RepetitionInterval (New-TimeSpan -Minutes 5)
     $pri = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
             -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null
+    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger @($trgBoot, $trgRep) -Principal $pri -Settings $set -Force | Out-Null
 } catch {
     Fail "Failed to register startup task: $($_.Exception.Message)"
 }
 $state = (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State
 if (-not $state) { Fail "Failed to register startup task" }
-Step "Startup task registered (ONSTART, SYSTEM, no UI)"
+Step "Startup task registered (ONSTART + every 5 min watchdog, SYSTEM, no UI)"
 
 Remove-NetFirewallRule -DisplayName "lynet" -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName "lynet" -Direction Inbound -Program $Exe -Action Allow -Profile Any | Out-Null
