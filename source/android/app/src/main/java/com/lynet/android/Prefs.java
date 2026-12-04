@@ -24,6 +24,13 @@ final class Prefs {
     void name(String v) { sp.edit().putString("name", v).apply(); }
 
     String get(String key, String def) { return sp.getString(key, def); }
+    void put(String key, String value) { sp.edit().putString(key, value).apply(); }
+
+    /** Last heartbeat-server migration applied by this client. */
+    String migrationTarget() { return sp.getString("migration_target", ""); }
+    void migrationTarget(String v) { sp.edit().putString("migration_target", v).apply(); }
+    long migrationSeq() { return sp.getLong("migration_seq", 0L); }
+    void migrationSeq(long v) { sp.edit().putLong("migration_seq", v).apply(); }
 
     /** Persistent node ownership token issued by the server. */
     String token() { return sp.getString("token", ""); }
