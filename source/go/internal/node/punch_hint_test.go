@@ -2,24 +2,34 @@ package node
 
 import (
 	"encoding/hex"
+	"sort"
 	"testing"
+	"time"
 )
 
-// TestUnconnectedIDs 验证只上报"在线但未直连"的对端，已直连和离线的都不上报。
+// TestUnconnectedIDs verifies that only online peers without a confirmed
+// bidirectional path are reported, including one-sided false-direct peers.
 func TestUnconnectedIDs(t *testing.T) {
 	n := &Node{peers: map[[8]byte]*Peer{}}
-	var idA, idB, idC [8]byte
-	idA[0], idB[0], idC[0] = 1, 2, 3
-	n.peers[idA] = &Peer{online: true, hasActive: false}  // 未直连 -> 应上报
-	n.peers[idB] = &Peer{online: true, hasActive: true}   // 已直连 -> 不上报
-	n.peers[idC] = &Peer{online: false, hasActive: false} // 离线 -> 不上报
+	var idA, idB, idC, idD [8]byte
+	idA[0], idB[0], idC[0], idD[0] = 1, 2, 3, 4
+	n.peers[idA] = &Peer{online: true, hasActive: false}
+	n.peers[idB] = &Peer{online: true, hasActive: true}
+	n.peers[idB].confirmedRx.Store(time.Now().UnixNano())
+	n.peers[idC] = &Peer{online: false, hasActive: false}
+	n.peers[idD] = &Peer{online: true, hasActive: true}
+	n.peers[idD].confirmedRx.Store(time.Now().Add(-confirmedRxTTL - time.Second).UnixNano())
 
 	got := n.unconnectedIDs()
-	if len(got) != 1 {
-		t.Fatalf("unconnectedIDs=%v, want exactly 1", got)
+	if len(got) != 2 {
+		t.Fatalf("unconnectedIDs=%v, want exactly 2", got)
 	}
-	want := hex.EncodeToString(idA[:])
-	if got[0] != want {
-		t.Fatalf("unconnectedID=%s, want %s", got[0], want)
+	sort.Strings(got)
+	want := []string{hex.EncodeToString(idA[:]), hex.EncodeToString(idD[:])}
+	sort.Strings(want)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("unconnectedIDs=%v, want %v", got, want)
+		}
 	}
 }
