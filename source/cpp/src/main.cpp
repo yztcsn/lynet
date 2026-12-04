@@ -334,6 +334,9 @@ struct DirectedHint {
 static recursive_mutex g_hintMu;
 static vector<DirectedHint> g_hints;
 static int64_t g_lastDirectedAt = 0; // 上次执行定向打洞的 at，避免同一时隙重复
+// 服务端时钟 - 本机时钟（Unix 秒）。会合 at 来自服务端，本机时钟若偏差
+// 几秒就会永远错过打洞窗口；用每次 sync 的 now 字段校准。
+static atomic<int64_t> g_clockOffset(0);
 // g_peers 只插入不删除，std::map 节点地址稳定，锁外持有 Peer* 是安全的。
 // Peer 必须保持可拷贝（sendKeep 的 PeerSnap 会整份复制），所以热字段不能用
 // std::atomic 成员，改用 GCC __atomic builtins 对 POD 字段做原子访问。
@@ -1361,7 +1364,7 @@ static bool sendKeep() {
 // 实时地址（而非可能过时/被过滤的本地候选），双方在同一时刻互打开 NAT 映射。
 // 只有 at 已经到达（±1 秒容差）且本时隙未执行过时才发。
 static void sendDirected() {
-    int64_t nowSec = (int64_t)(nowUnixNano() / 1000000000ULL);
+    int64_t nowSec = (int64_t)(nowUnixNano() / 1000000000ULL) + g_clockOffset.load(memory_order_relaxed);
     vector<DirectedHint> snap;
     {
         lock_guard<recursive_mutex> lk(g_hintMu);
@@ -1370,7 +1373,8 @@ static void sendDirected() {
         for (auto& h : g_hints) {
             if (h.at > at) at = h.at;
         }
-        if (at == 0 || nowSec < at - 1 || nowSec > at + 1 || g_lastDirectedAt == at) return;
+        // 宽窗口：双方 sync/ticker 相位不同，卡精确秒会互相错过。
+        if (at == 0 || nowSec < at - 4 || nowSec > at + 6 || g_lastDirectedAt == at) return;
         g_lastDirectedAt = at;
         snap = g_hints;
     }
@@ -1399,14 +1403,15 @@ static void sendDirected() {
         vector<uint8_t> pkt, pp;
         seal(pc, TYPE_PUNCH, keepInner, pkt);
         seal(pc, TYPE_DATA, ping, pp);
-        for (int round = 0; round < 4; round++) {
+        // 持续 3 秒窗口，让双方发包自然重叠（对称 NAT 只需一瞬间同时在线）。
+        for (int round = 0; round < 15; round++) {
             for (auto& ep : h.eps) {
                 udpSendSafe(ep, pkt.data(), (int)pkt.size());
                 udpSendSafe(ep, pp.data(), (int)pp.size());
             }
-            Sleep(100);
+            Sleep(200);
         }
-        printf("[punch] 定向打洞 %s -> %zu 个服务端地址\n", hexEncode(h.id, 8).c_str(), h.eps.size());
+        printf("[punch] 定向打洞 %s -> %zu 个服务端地址，持续 15 轮\n", hexEncode(h.id, 8).c_str(), h.eps.size());
     }
 }
 
@@ -1437,7 +1442,7 @@ static bool doRegister() {
     ostringstream body;
     body << "{\"id\":\"" << hexEncode(g_id.id,8) << "\",\"name\":\"" << jsonEscape(g_cfg.name)
          << "\",\"platform\":\"windows/amd64\",\"pubkey\":\"" << base64Encode(g_id.pub,32)
-         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.11\"}";
+         << "\",\"udp_port\":" << g_cfg.listen << ",\"version\":\"1.0.14\"}";
     string resp = httpPost(g_cfg.server, "/api/register", body.str(), g_cfg.secret, g_token);
     if (!g_token.empty() && resp.find("error") != string::npos) {
         g_token.clear();
@@ -1533,6 +1538,13 @@ static void syncLoop() {
             g_serverUdp = j.str("server_udp");
             g_lastSync = isoNow();
             g_lastError.clear();
+            // 用服务端 now 校准本机时钟：会合 at 是服务端 Unix 秒，本机时钟
+            // 若偏差几秒就会错过打洞窗口（定向打洞时对面不开门）。
+            if (j.has("now") && j.get("now").num > 0) {
+                int64_t off = (int64_t)j.get("now").num - (int64_t)(nowUnixNano() / 1000000000ULL);
+                g_clockOffset.store(off, memory_order_relaxed);
+                if (off > 2 || off < -2) printf("[sync] 本机时钟与服务端相差 %lld 秒，会合已校准\n", (long long)off);
+            }
             // 解析服务端下发的定向打洞任务（互相想连的节点对）。
             {
                 lock_guard<recursive_mutex> lk(g_hintMu);
@@ -1856,7 +1868,7 @@ static bool startDetached() {
 static int cliMain(int argc, char** argv) {
     if (argc < 2 || !strcmp(argv[1], "run") || !strcmp(argv[1], "daemon")) return 2;
     string cmd = argv[1];
-    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.11 (windows/amd64)\n"); return 0; }
+    if (cmd == "version" || cmd == "-v" || cmd == "--version") { printf("lynet-cpp 1.0.14 (windows/amd64)\n"); return 0; }
     if (cmd == "help" || cmd == "-h" || cmd == "--help") {
         printf("用法: lynet-cpp [run|start|stop|restart|status|peers|ip|version|help]\n");
         return 0;
