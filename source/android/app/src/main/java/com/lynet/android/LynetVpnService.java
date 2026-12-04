@@ -70,8 +70,11 @@ public class LynetVpnService extends VpnService {
     private FileOutputStream tunOut;
     private volatile byte[] myId, myPriv, myPub;
     private volatile String myIdHex, myPubB64, token, myIp, cidr, serverUdpStr;
-    private volatile String serverHost;
+    private volatile String serverHost, currentServer;
     private volatile int serverPort = 7788, localPort;
+    private volatile Api api;
+    private volatile int syncFails = 0;
+    private volatile long lastDiscoveryAt = 0;
     private volatile String lastError;
     private final Map<String, Peer> peers = Collections.synchronizedMap(new LinkedHashMap<>());
     // Server-suggested directed punch tasks (mutually unreachable peers), plus the
@@ -160,6 +163,7 @@ public class LynetVpnService extends VpnService {
                 serverHost = s;
                 serverPort = 7788;
             }
+            currentServer = serverHost + ":" + serverPort;
             checkCancelled();
             final String effectiveSecret;
             if (secret == null || secret.isEmpty()) {
@@ -189,12 +193,21 @@ public class LynetVpnService extends VpnService {
             localPort = udp.getLocalPort();
 
             checkCancelled();
-            final Api api = new Api(server, effectiveSecret, prefs);
+            api = new Api(currentServer, effectiveSecret, prefs);
             final String finalName = name;
             Api.RegisterReq rr = new Api.RegisterReq();
             rr.id = myIdHex; rr.name = name; rr.platform = "android/" + Build.VERSION.RELEASE;
             rr.pubkey = myPubB64; rr.udpPort = localPort;
-            Api.RegisterResp reg = api.register(rr);
+            Api.RegisterResp reg;
+            try {
+                reg = api.register(rr);
+            } catch (Exception registerError) {
+                // The configured server may be gone. Ask the public discovery
+                // page once and rebuild registration there before giving up.
+                if (!maybeDiscoverServer(true)) throw registerError;
+                reg = new Api.RegisterResp(token, myIp, cidr, serverUdpStr, "", 0L);
+                if (reg.token == null || reg.token.isEmpty()) throw registerError;
+            }
             checkCancelled();
             token = reg.token;
             serverUdpStr = reg.serverUdp;
@@ -223,13 +236,13 @@ public class LynetVpnService extends VpnService {
             // Start data-plane threads.
             tunThread = new Thread(this::tunLoop, "lynet-tun");
             udpThread = new Thread(this::udpLoop, "lynet-udp");
-            syncThread = new Thread(() -> syncLoop(api, finalName), "lynet-sync");
+            syncThread = new Thread(() -> syncLoop(finalName), "lynet-sync");
             punchThread = new Thread(this::punchLoop, "lynet-punch");
             regThread = new Thread(this::regLoop, "lynet-reg");
             tunThread.start(); udpThread.start(); syncThread.start(); punchThread.start(); regThread.start();
 
             checkCancelled();
-            doSync(api, finalName);
+            doSync(finalName);
         } catch (CancelledException e) {
             status.set("未连接");
         } catch (Exception e) {
@@ -704,15 +717,78 @@ public class LynetVpnService extends VpnService {
     }
 
     // ---------------- Sync ----------------
-    private void syncLoop(Api api, String name) {
+    /** Move to another heartbeat server and rebuild registration from scratch. */
+    private boolean applyMigration(String target, long seq) {
+        String norm = Api.normalizeServer(target);
+        if (norm == null || norm.isEmpty() || norm.equals(currentServer)) return false;
+        Prefs prefs = new Prefs(this);
+        if (seq > 0 && seq <= prefs.migrationSeq() && norm.equals(prefs.migrationTarget())) return false;
+        try {
+            status.set("正在迁移心跳服务器…");
+            Api.JoinInfo join = Api.join(norm);
+            if (join.secret == null || join.secret.isEmpty()) throw new Exception("新服务器未开放自动加入");
+            prefs.server(norm);
+            prefs.put("secret", join.secret);
+            prefs.token("");
+            prefs.migrationTarget(norm);
+            if (seq > prefs.migrationSeq()) prefs.migrationSeq(seq);
+            int c = norm.lastIndexOf(':');
+            serverHost = norm.substring(0, c);
+            serverPort = Integer.parseInt(norm.substring(c + 1));
+            currentServer = norm;
+            token = "";
+            serverUdpStr = null;
+            serverConnected.set(false);
+            synchronized (peers) { peers.clear(); }
+            punchHints = new ArrayList<>();
+            relayRoutes = new HashMap<>();
+            clockOffset = 0;
+            api = new Api(norm, join.secret, prefs);
+
+            Api.RegisterReq rr = new Api.RegisterReq();
+            rr.id = myIdHex; rr.name = prefs.name().isEmpty() ? android.os.Build.MODEL : prefs.name();
+            rr.platform = "android"; rr.pubkey = myPubB64; rr.udpPort = localPort;
+            Api.RegisterResp reg = api.register(rr);
+            token = reg.token;
+            serverUdpStr = reg.serverUdp;
+            applyNet(reg.ip, reg.cidr);
+            Log.i(TAG, "migrated heartbeat server to " + norm);
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "heartbeat migration failed", e);
+            lastError = e.getMessage();
+            return false;
+        }
+    }
+
+    /** Fetch the heartbeat server from the public fallback page. */
+    private boolean maybeDiscoverServer(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && lastDiscoveryAt > 0 && now - lastDiscoveryAt < 300000) return false;
+        lastDiscoveryAt = now;
+        String addr = Api.discoverServer();
+        if (addr == null || addr.isEmpty()) {
+            Log.d(TAG, "discovery page did not return a server");
+            return false;
+        }
+        String norm = Api.normalizeServer(addr);
+        if (norm == null || norm.equals(currentServer)) return false;
+        return applyMigration(norm, 0);
+    }
+
+    private void syncLoop(String name) {
         while (running.get()) {
             try { Thread.sleep(10000); }
             catch (InterruptedException e) { return; }
             if (!running.get()) break;
-            try { doSync(api, name); }
-            catch (Exception e) {
+            try {
+                doSync(name);
+                syncFails = 0;
+            } catch (Exception e) {
+                syncFails++;
                 Log.d(TAG, "sync: " + e.getMessage());
                 status.set("同步失败: " + e.getMessage());
+                if (syncFails >= 3) maybeDiscoverServer(false);
                 // Token may be invalid: re-register once.
                 try {
                     Api.RegisterReq rr = new Api.RegisterReq();
@@ -725,9 +801,9 @@ public class LynetVpnService extends VpnService {
         }
     }
 
-    private void doSync(Api api, String name) throws Exception {
+    private void doSync(String name) throws Exception {
         Api.SyncReq req = new Api.SyncReq();
-        req.id = myIdHex; req.token = token; req.name = name; req.pubkey = myPubB64; req.udpPort = localPort;
+        req.id = myIdHex; req.token = token; req.name = name; req.pubkey = myPubB64; req.udpPort = localPort; req.version = BuildConfig.VERSION_NAME;
         req.localEndpoints.addAll(localEndpoints());
         // Report online-but-not-direct peers so the server can pair both sides
         // into the same rendezvous slot.
@@ -741,6 +817,10 @@ public class LynetVpnService extends VpnService {
         }
         fillPrflxReports(req);
         Api.SyncResp resp = api.sync(req);
+        if (resp.migrationServer != null && !resp.migrationServer.isEmpty()
+                && applyMigration(resp.migrationServer, resp.migrationSeq)) {
+            return;
+        }
         applyNet(resp.ip, resp.cidr);
         if (resp.serverUdp != null && !resp.serverUdp.isEmpty()) serverUdpStr = resp.serverUdp;
         if (resp.now > 0) clockOffset = resp.now - (System.currentTimeMillis() / 1000L);
