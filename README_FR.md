@@ -8,14 +8,13 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 Dernière version v1.0.23 : migration du serveur de heartbeat + affichage de la version des clients dans la page d'administration
+> ## 🆕 Dernière version v1.0.24 : surveillance du processus et redémarrage automatique
 >
-> - **Migration du serveur de heartbeat** : la page d'administration du serveur auto-hébergé comporte un nouvel onglet « Migration du serveur ». Après avoir saisi à nouveau les identifiants du compte administrateur, il est possible de diffuser une nouvelle adresse de serveur de heartbeat ; si aucun port n'est indiqué, le port par défaut est utilisé. Lors de la prochaine heartbeat, les clients reçoivent l'instruction et récupèrent automatiquement le secret réseau, redemandent une adresse IP virtuelle et reconstruisent la connexion, comme lors d'une première installation.
-> - **Découverte automatique en cas de serveur introuvable** : lorsqu'un client ne parvient pas à joindre le serveur de heartbeat, il consulte la page de découverte publique (`https://example.invalid/discovery1`, qui renvoie `203.0.113.100:7788` dans l'exemple) pour obtenir l'adresse et effectuer la même initialisation.
-> - **Colonne version dans la page d'administration** : le tableau des nœuds affiche directement la version actuelle signalée par chaque client, ce qui permet de vérifier d'un coup d'œil si la mise à jour a pris effet.
-> - **Versions précédentes** : relais manuel entre nœuds, routes inverses automatiques, protection contre le rafraîchissement automatique de la page d'administration, renvoi d'extrémités prflx de type ICE, prédiction de port ±64, perçage NAT bidirectionnel ciblé, persistance du jeton + récupération de clé publique, connexion directe auxiliaire IPv6.
+> - **Surveillance sous Windows** : le script d'installation enregistre une tâche avec deux déclencheurs — au démarrage et toutes les 5 minutes — associés à `IgnoreNew`. Si le processus client est tué, plante ou se termine anormalement, il est relancé automatiquement en 5 minutes maximum ; une instance déjà active n'est jamais redémarrée. Le script de désinstallation supprime toujours la même tâche.
+> - **Surveillance sous Linux** : l'unité systemd conserve `Restart=always` ; le système relance immédiatement le service après la sortie du processus.
+> - **Versions précédentes** : migration du serveur de heartbeat et repli sur la page de découverte, colonne version des clients dans l'administration, relais manuel entre nœuds et routes inverses automatiques, protection contre le rafraîchissement automatique, renvoi d'extrémités prflx de type ICE, prédiction de port ±64, perçage NAT bidirectionnel ciblé, persistance du jeton + récupération de clé publique, connexion directe auxiliaire IPv6.
 >
-> Téléchargements : `client/` (Windows C++ / Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.23.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.23).
+> Téléchargements : `client/` (Windows C++ / Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.24.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.24).
 
 lynet est un outil de **réseau local virtuel inter-sites en pur P2P**. Il utilise une carte réseau virtuelle TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds établissent des connexions UDP directes entre eux, et le trafic **ne passe par aucun serveur de relais**.
 
@@ -32,6 +31,7 @@ Le serveur public ne joue ici que le rôle de « serveur de heartbeat / serveur 
 - **Interface d'administration Web** (serveur auto-hébergé) : renommer les nœuds, modifier les IP virtuelles, désactiver/supprimer des nœuds ; métadonnées uniquement, aucune capacité de traitement du trafic.
 - **Multiplateforme** : Linux (amd64 / arm64), Windows (version C++ / version Go sans interface).
 - **Déploiement en un seul fichier** : le serveur et le client sont des exécutables uniques, sans dépendance d'exécution tierce.
+- **Surveillance du processus** : le paquet Windows enregistre le démarrage au boot ainsi qu'une tâche de surveillance toutes les 5 minutes ; si le processus se termine de façon inattendue, il est relancé automatiquement. Sous Linux, c'est `Restart=always` de systemd qui s'en charge.
 
 ---
 
