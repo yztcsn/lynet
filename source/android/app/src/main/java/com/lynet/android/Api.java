@@ -8,12 +8,15 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import javax.net.ssl.HttpsURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** HTTP client for lynet-server's /api/join, /api/register, /api/sync. */
 final class Api {
@@ -38,7 +41,7 @@ final class Api {
         if (prefs != null) prefs.token(value);
     }
 
-    private static String normalizeServer(String s) {
+    static String normalizeServer(String s) {
         s = s.trim();
         if (s.contains("://")) s = s.replaceFirst("^https?://", "");
         if (!s.contains(":")) s += ":7788";
@@ -75,7 +78,10 @@ final class Api {
         }
         if (r.has("error") && !r.optString("error").isEmpty()) throw new Exception(r.getString("error"));
         saveToken(r.optString("token"));
-        return new RegisterResp(token, r.optString("ip"), r.optString("cidr"), r.optString("server_udp"));
+        JSONObject mg = r.optJSONObject("migration");
+        String mgServer = mg != null ? mg.optString("server", "") : "";
+        long mgSeq = mg != null ? mg.optLong("seq", 0L) : 0L;
+        return new RegisterResp(token, r.optString("ip"), r.optString("cidr"), r.optString("server_udp"), mgServer, mgSeq);
     }
 
     SyncResp sync(SyncReq req) throws Exception {
@@ -86,6 +92,7 @@ final class Api {
         j.put("platform", "android");
         j.put("pubkey", req.pubkey);
         j.put("udp_port", req.udpPort);
+        if (req.version != null && !req.version.isEmpty()) j.put("version", req.version);
         JSONArray arr = new JSONArray();
         for (String e : req.localEndpoints) arr.put(e);
         j.put("local_endpoints", arr);
@@ -104,6 +111,11 @@ final class Api {
         out.serverUdp = r.optString("server_udp");
         out.now = r.optLong("now", 0L);
         out.rendezvousAt = r.optLong("rendezvous_at", 0L);
+        JSONObject mg = r.optJSONObject("migration");
+        if (mg != null) {
+            out.migrationServer = mg.optString("server", "");
+            out.migrationSeq = mg.optLong("seq", 0L);
+        }
         JSONObject relays = r.optJSONObject("relays");
         if (relays != null) {
             java.util.Iterator<String> keys = relays.keys();
@@ -142,6 +154,75 @@ final class Api {
             }
         }
         return out;
+    }
+
+    /** Fetch the current heartbeat server from the public fallback page. */
+    static String discoverServer() {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpsURLConnection) new URL("https://example.invalid/discovery1").openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            int code = conn.getResponseCode();
+            if (code != 200) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                    if (sb.length() > 262144) break;
+                }
+            }
+            return parseServer(sb.toString());
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    static String parseServer(String body) {
+        if (body == null) return null;
+        Pattern quoted = Pattern.compile("\"(?:server|heartbeat|heartbeat_server|addr|address|endpoint)\"\\s*:\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+        Matcher m = quoted.matcher(body);
+        if (m.find()) {
+            String v = cleanServer(m.group(1));
+            if (v != null) return v;
+        }
+        Pattern labeled = Pattern.compile("(?:server|heartbeat|heartbeat_server|addr|address|endpoint)\\s*[:=]\\s*([A-Za-z0-9][A-Za-z0-9.\\-]*)(?::(\\d{2,5}))?", Pattern.CASE_INSENSITIVE);
+        m = labeled.matcher(body);
+        while (m.find()) {
+            String v = cleanServer(m.group(2) == null ? m.group(1) : m.group(1) + ":" + m.group(2));
+            if (v != null && !v.equals("example.invalid:443")) return v;
+        }
+        Pattern hostPort = Pattern.compile("\\b((?:\\d{1,3}\\.){3}\\d{1,3}|(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}):(\\d{2,5})\\b");
+        m = hostPort.matcher(body);
+        while (m.find()) {
+            String v = cleanServer(m.group(1) + ":" + m.group(2));
+            if (v != null && !v.equals("example.invalid:443")) return v;
+        }
+        return null;
+    }
+
+    private static String cleanServer(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.contains("://")) s = s.replaceFirst("^https?://", "");
+        if (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        if (s.isEmpty() || s.contains("/") || s.contains(" ")) return null;
+        String host = s, port = "7788";
+        int c = s.lastIndexOf(':');
+        if (c > 0) {
+            host = s.substring(0, c);
+            port = s.substring(c + 1);
+        }
+        try {
+            int p = Integer.parseInt(port);
+            if (p < 1 || p > 65535 || host.isEmpty()) return null;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+        return host + ":" + port;
     }
 
     private static String http(String url, String method, String body, String secret, String token, int timeoutMs) throws Exception {
@@ -190,20 +271,23 @@ final class Api {
         String id, name, platform, pubkey; int udpPort;
     }
     static final class RegisterResp {
-        final String token, ip, cidr, serverUdp;
-        RegisterResp(String token, String ip, String cidr, String serverUdp) {
+        final String token, ip, cidr, serverUdp, migrationServer;
+        final long migrationSeq;
+        RegisterResp(String token, String ip, String cidr, String serverUdp, String migrationServer, long migrationSeq) {
             this.token = token; this.ip = ip; this.cidr = cidr; this.serverUdp = serverUdp;
+            this.migrationServer = migrationServer; this.migrationSeq = migrationSeq;
         }
     }
     static final class SyncReq {
-        String id, token, name, pubkey; int udpPort;
+        String id, token, name, pubkey, version; int udpPort;
         List<String> localEndpoints = new ArrayList<>();
         List<String> unconnected = new ArrayList<>();
         List<String> prflx = new ArrayList<>();
     }
     static final class SyncResp {
         String ip, cidr, serverUdp;
-        long now, rendezvousAt;
+        long now, rendezvousAt, migrationSeq;
+        String migrationServer = "";
         final List<PeerInfo> peers = new ArrayList<>();
         final List<PunchHint> punchHints = new ArrayList<>();
         final Map<String, String> relays = new HashMap<>();
