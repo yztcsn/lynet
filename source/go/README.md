@@ -11,9 +11,9 @@ X25519 + AES-256-GCM，服务端只读 21 字节明文头，**看不到也改不
 
 | 项目 | 值 |
 | --- | --- |
-| 服务器 | YOUR_SERVER_IP |
+| 服务器 | 47.108.48.69 |
 | 节点端口 | 7788（TCP 注册/心跳 + UDP 打洞信令，同端口） |
-| Web 管理 | http://YOUR_SERVER_IP:19999 （首次打开时创建管理员账号密码） |
+| Web 管理 | http://47.108.48.69:19999 （首次打开时创建管理员账号密码） |
 | 网络密钥 | `YOUR_NETWORK_SECRET` |
 | 虚拟网段 | 10.88.0.0/16（节点加入时随机分配 IP，永久租约绑定节点 ID） |
 | 服务 | `systemctl status lynet-server`（已 enable，开机自启） |
@@ -35,7 +35,7 @@ lynet-server version
 
 ## 二、Web 管理界面（19999）
 
-首次访问 `http://YOUR_SERVER_IP:19999` 会要求创建管理员账号（用户名 + 密码，密码用 PBKDF2-HMAC-SHA256 加盐存储），
+首次访问 `http://47.108.48.69:19999` 会要求创建管理员账号（用户名 + 密码，密码用 PBKDF2-HMAC-SHA256 加盐存储），
 创建后凭账号密码登录（HMAC 签名 Cookie，24 小时有效）。
 
 登录后可对每个客户端节点：
@@ -53,7 +53,7 @@ lynet-server version
 ### Linux（TUN 模式，直接获得虚拟 IP，可 ping / ssh / 访问任意端口）
 
 ```bash
-bash install.sh client -s YOUR_SERVER_IP      # 只需要服务器地址，密钥/节点名/端口全自动
+bash install.sh client -s 47.108.48.69      # 只需要服务器地址，密钥/节点名/端口全自动
 ```
 
 安装脚本会自动：向服务端领取网络密钥（`GET /api/join`）、节点名取主机名、端口默认 7788、模式 tun。
@@ -67,7 +67,7 @@ bash install.sh client -s YOUR_SERVER_IP      # 只需要服务器地址，密�
 
 解压 `lynet-windows-headless-amd64.zip`，右键 `install.bat` → 以管理员身份运行，**没有任何交互**：
 
-- 服务端地址与网络密钥已内置（YOUR_SERVER_IP:7788 / 当前网络密钥），双击即装好并入网；
+- 服务端地址与网络密钥已内置（47.108.48.69:7788 / 当前网络密钥），双击即装好并入网；
 - **无窗口、无托盘、无任何界面**：以 SYSTEM 计划任务在**开机时**自启（session 0），装完即静默常驻；
 - 节点名称**自动取计算机名**（如 `DELL`、`HASEE`），不需要也不允许手工指定；
 - 安装后自动创建 `lynet` 虚拟网卡并分配 `10.88.x.y/16`，可直接 `ping/ssh/浏览器` 访问其它节点。
