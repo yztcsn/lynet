@@ -254,6 +254,15 @@ func (s *server) adminMux() http.Handler {
 			writeJSON(w, map[string]any{"error": "请求格式错误"})
 			return
 		}
+		if req.Action == "movesegment" {
+			n, err := s.adminMoveSegment(req.IDs, req.Value)
+			if err != nil {
+				writeJSON(w, map[string]any{"error": err.Error(), "moved": n})
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true, "moved": n})
+			return
+		}
 		if req.Action == "releaseips" {
 			n, err := s.adminReleaseLeases(req.IDs)
 			if err != nil {
@@ -282,6 +291,14 @@ func (s *server) adminMux() http.Handler {
 		}
 		writeJSON(w, map[string]any{"ok": true, "removed": removed})
 	})
+	mux.HandleFunc("/api/admin/segments", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authed(r) {
+			w.WriteHeader(401)
+			writeJSON(w, map[string]any{"error": "未登录"})
+			return
+		}
+		writeJSON(w, s.adminSegments())
+	})
 	mux.HandleFunc("/api/admin/leases", func(w http.ResponseWriter, r *http.Request) {
 		if !s.authed(r) {
 			w.WriteHeader(401)
@@ -306,6 +323,8 @@ type adminNode struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	IP        string `json:"ip"`
+	SegmentID string `json:"segment_id,omitempty"`
+	Segment   string `json:"segment,omitempty"` // 网段 CIDR，管理端展示用
 	Platform  string `json:"platform"`
 	Version   string `json:"version"`
 	Online    bool   `json:"online"`
@@ -344,6 +363,10 @@ func (s *server) relayMapLocked() map[string]string {
 		if r == nil || r.Banned || !nodeOnline(r, now) {
 			continue
 		}
+		// 网段隔离：跨网段节点不能互为中继。
+		if segmentIDForNode(s, t) != segmentIDForNode(s, r) {
+			continue
+		}
 		out[target] = relay
 	}
 	return out
@@ -373,6 +396,9 @@ func (s *server) validateRelayLocked(target, relay string) error {
 	}
 	if r.Banned {
 		return fmt.Errorf("中继节点已被禁用")
+	}
+	if segmentIDForNode(s, t) != segmentIDForNode(s, r) {
+		return fmt.Errorf("中继节点与目标节点不在同一网段")
 	}
 	seen := map[string]bool{}
 	cur := relay
@@ -421,6 +447,10 @@ func (s *server) adminNodes() map[string]any {
 		an := adminNode{
 			ID: id, Name: n.Name, IP: n.IP, Platform: n.Platform, Version: n.Version, Banned: n.Banned,
 			Observed: n.Observed, Online: nodeOnline(n, now), Relay: s.st.Relays[id],
+			SegmentID: segmentIDForNode(s, n),
+		}
+		if seg := s.segmentForNodeLocked(n); seg != nil {
+			an.Segment = seg.CIDR
 		}
 		if n.LastSeen > 0 {
 			an.LastSeen = time.Unix(n.LastSeen, 0).Format("2006-01-02 15:04:05")
@@ -448,6 +478,7 @@ type adminLease struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	IP        string `json:"ip"`
+	SegmentID string `json:"segment_id,omitempty"`
 	CreatedAt string `json:"created_at"`
 	HasNode   bool   `json:"has_node"` // 节点是否仍在册
 	Online    bool   `json:"online"`
@@ -462,7 +493,15 @@ func (s *server) adminLeases() map[string]any {
 		if lease == nil {
 			continue
 		}
-		item := adminLease{ID: id, Name: lease.Name, IP: lease.IP}
+		segmentID := lease.SegmentID
+		if segmentID == "" {
+			if n := s.st.Nodes[id]; n != nil {
+				segmentID = segmentIDForNode(s, n)
+			} else {
+				segmentID = s.st.DefaultSegment
+			}
+		}
+		item := adminLease{ID: id, Name: lease.Name, IP: lease.IP, SegmentID: segmentID}
 		if lease.CreatedAt > 0 {
 			item.CreatedAt = time.Unix(lease.CreatedAt, 0).Format("2006-01-02 15:04:05")
 		}
@@ -567,9 +606,10 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		if err != nil || !ip.Is4() {
 			return fmt.Errorf("IP 格式错误")
 		}
-		pfx, err := netip.ParsePrefix(s.cfg.CIDR)
+		seg := s.segmentForNodeLocked(ns)
+		pfx, err := netip.ParsePrefix(seg.CIDR)
 		if err != nil || !pfx.Contains(ip) {
-			return fmt.Errorf("IP 不在网段 %s 内", s.cfg.CIDR)
+			return fmt.Errorf("IP 不在该客户端所属网段 %s 内", seg.CIDR)
 		}
 		// 与 allocIPLocked 保持一致：只排除网段地址与广播地址。
 		// .1 是可用地址，不能当作保留地址拒绝。
@@ -603,17 +643,29 @@ func (s *server) applyActionLocked(action, id, value string) error {
 			s.st.Leases[id] = lease
 		}
 		lease.IP = ip.String()
+		lease.SegmentID = ns.SegmentID
 		lease.Name = ns.Name
 		s.lg.Printf("管理端：%s 的 IP 由 %s 改为 %s", id, old, ns.IP)
 	case "delete":
 		if ns == nil {
 			return fmt.Errorf("节点不存在")
 		}
-		// 租约不再永久：删除节点的同时释放 IP，地址立刻回到池子。
+		// 删除节点同时列入拒绝名单：客户端下次心跳会被明确告知退出网段，
+		// 并且不再允许用同一身份重新申请网段。管理员可在网段页恢复。
+		if s.st.Denied == nil {
+			s.st.Denied = map[string]int64{}
+		}
+		s.st.Denied[id] = time.Now().Unix()
 		delete(s.st.Nodes, id)
 		s.releaseLease(id)
 		s.cleanupRelaysLocked(id)
-		s.lg.Printf("管理端：删除节点 %s (%s)，已释放 IP %s", ns.Name, id, ns.IP)
+		s.lg.Printf("管理端：删除节点 %s (%s)，已释放 IP %s 并禁止重新申请网段", ns.Name, id, ns.IP)
+	case "restore":
+		if _, ok := s.st.Denied[id]; !ok {
+			return fmt.Errorf("该客户端不在拒绝名单中")
+		}
+		delete(s.st.Denied, id)
+		s.lg.Printf("管理端：恢复客户端 %s 的入网资格", id)
 	case "releaseip":
 		// 显式释放租约；节点若在线，下一次心跳会重新分配地址。
 		// 节点可能已被删除（孤儿租约），ns 为 nil 时不能取 ns.Name。
@@ -666,6 +718,24 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		s.st.DefaultServerRelay = want
 		s.bumpRelayEpochLocked()
 		s.lg.Printf("管理端：默认服务器中继 = %v", s.st.DefaultServerRelay)
+	case "createsegment":
+		seg, err := s.createSegmentLocked(value)
+		if err != nil {
+			return err
+		}
+		_ = seg
+	case "renamesegment":
+		if err := s.renameSegmentLocked(id, value); err != nil {
+			return err
+		}
+	case "setdefaultsegment":
+		if err := s.setDefaultSegmentLocked(value); err != nil {
+			return err
+		}
+	case "deletesegment":
+		if err := s.deleteSegmentLocked(id); err != nil {
+			return err
+		}
 	case "clearrelay":
 		// "Follow default": remove the per-node override so the global default
 		// server-relay switch applies. This is intentionally different from
@@ -725,6 +795,7 @@ select{padding:3px 4px;border-radius:3px;border:1px solid #1c4a5c;background:#06
 input:focus,select:focus{border-color:#22d3ee;box-shadow:0 0 8px rgba(34,211,238,.35)}
 button{cursor:pointer;border:1px solid #22d3ee;border-radius:3px;padding:7px 12px;font-size:13px;background:rgba(34,211,238,.12);color:#7df9ff;text-shadow:0 0 6px rgba(34,211,238,.4);transition:.15s}
 button:hover{background:rgba(34,211,238,.28);box-shadow:0 0 12px rgba(34,211,238,.4)}
+button:disabled{opacity:.35;cursor:default;box-shadow:none;background:rgba(34,211,238,.06)}
 button.ghost{background:rgba(124,150,170,.08);border-color:#27465a;color:#9fc4d6}
 button.danger{border-color:#ff4d6d;background:rgba(255,77,109,.14);color:#ff8fa3}
 button.small{padding:3px 6px;font-size:11px;line-height:1.3;white-space:nowrap}
@@ -759,6 +830,8 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
 .log-time{color:#22d3ee;margin-right:8px}
 .log-pair{color:#b8e8f7}
 .log-note{color:#6ea8c4;margin-left:8px}
+.linkbtn{border:0;background:transparent;padding:0;color:#7df9ff;text-shadow:0 0 8px rgba(34,211,238,.45);text-align:left;font-size:12px}
+.linkbtn:hover{background:transparent;box-shadow:none;text-decoration:underline}
 </style></head>
 <body>
 <div class="wrap">
@@ -794,28 +867,62 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
     </div>
     <div class="tabs">
       <button class="tab active" id="tabBtnNodes" onclick="switchTab('nodes')">节点管理</button>
+      <button class="tab" id="tabBtnSegments" onclick="switchTab('segments')">网段管理</button>
       <button class="tab" id="tabBtnPunch" onclick="switchTab('punch')">双向撮合</button>
       <button class="tab" id="tabBtnMigration" onclick="switchTab('migration')">服务器迁移</button>
     </div>
     <div id="viewNodes">
       <div class="card table-wrap" style="padding:6px 10px">
         <div class="bar-actions" style="margin:4px 0;flex-wrap:wrap;row-gap:6px">
-          <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allNode" onchange="toggleAll(this.checked)"> 全选</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allNode" onchange="toggleAll(this.checked)"> 全选本页</label>
           <button class="danger small" onclick="releaseSelected()">批量释放选中 IP</button>
+          <select id="moveSegSel" title="批量迁移的目标网段" style="margin-left:6px"></select>
+          <button class="small" onclick="moveSelected()">批量移动网段</button>
+          <button class="danger small" onclick="deleteSelected()">删除选中客户端</button>
           <label style="margin:0 0 0 6px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="offlineOnly" onchange="renderRows()"> 只看离线</label>
           <span class="tag" id="offlineCount">离线 0</span>
           <button class="danger small" onclick="deleteOffline()">一键删除离线主机</button>
           <label style="margin:0 0 0 12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="defaultRelay" onchange="toggleDefaultRelay(this.checked)"> 默认服务器中继</label>
           <span class="sub" style="margin:0" id="defaultRelayHint">开启后，无法直连且未单独指定客户端中继的节点对将经服务器转发</span>
         </div>
+        <div class="bar-actions hide" id="segFilterBar" style="margin:4px 0 8px"><span class="tag">当前只看网段：<b id="segFilterName"></b></span><button class="ghost small" onclick="clearSegmentFilter()">显示全部网段</button></div>
         <table>
-          <thead><tr><th style="width:36px"></th><th class="sortable" onclick="sortBy('status')" title="点击按状态排序">状态<span class="arrow" id="arrowStatus"></span></th><th class="sortable" onclick="sortBy('name')" title="点击按名称排序">名称<span class="arrow" id="arrowName"></span></th><th class="sortable" onclick="sortBy('ip')" title="点击按虚拟 IP 排序">虚拟 IP<span class="arrow" id="arrowIp"></span></th><th class="sortable" onclick="sortBy('platform')" title="点击按平台排序">平台<span class="arrow" id="arrowPlatform"></span></th><th class="sortable" onclick="sortBy('version')" title="点击按版本排序">版本<span class="arrow" id="arrowVersion"></span></th><th class="sortable" onclick="sortBy('observed')" title="点击按公网地址排序">公网地址<span class="arrow" id="arrowObserved"></span></th><th class="sortable" onclick="sortBy('createdAt')" title="点击按加入时间排序">加入时间<span class="arrow" id="arrowCreatedAt"></span></th><th class="sortable" onclick="sortBy('lastSeen')" title="点击按最近在线排序">最近在线<span class="arrow" id="arrowLastSeen"></span></th><th class="sortable" onclick="sortBy('relay')" title="点击按中继配置排序">中继<span class="arrow" id="arrowRelay"></span></th><th style="width:210px">操作</th></tr></thead>
+          <thead><tr><th style="width:36px"></th><th class="sortable" onclick="sortBy('status')" title="点击按状态排序">状态<span class="arrow" id="arrowStatus"></span></th><th class="sortable" onclick="sortBy('name')" title="点击按名称排序">名称<span class="arrow" id="arrowName"></span></th><th class="sortable" onclick="sortBy('ip')" title="点击按虚拟 IP 排序">虚拟 IP<span class="arrow" id="arrowIp"></span></th><th class="sortable" onclick="sortBy('segment')" title="点击按网段排序">网段<span class="arrow" id="arrowSegment"></span></th><th class="sortable" onclick="sortBy('platform')" title="点击按平台排序">平台<span class="arrow" id="arrowPlatform"></span></th><th class="sortable" onclick="sortBy('version')" title="点击按版本排序">版本<span class="arrow" id="arrowVersion"></span></th><th class="sortable" onclick="sortBy('observed')" title="点击按公网地址排序">公网地址<span class="arrow" id="arrowObserved"></span></th><th class="sortable" onclick="sortBy('createdAt')" title="点击按加入时间排序">加入时间<span class="arrow" id="arrowCreatedAt"></span></th><th class="sortable" onclick="sortBy('lastSeen')" title="点击按最近在线排序">最近在线<span class="arrow" id="arrowLastSeen"></span></th><th class="sortable" onclick="sortBy('relay')" title="点击按中继配置排序">中继<span class="arrow" id="arrowRelay"></span></th><th style="width:210px">操作</th></tr></thead>
           <tbody id="tb"></tbody>
         </table>
+        <div class="bar-actions" id="pager" style="justify-content:flex-end;margin-top:8px;gap:6px">
+          <button class="ghost small" id="pageFirst" onclick="gotoPage(1)">首页</button>
+          <button class="ghost small" id="pagePrev" onclick="gotoPage((window._page||1)-1)">上一页</button>
+          <span class="sub" id="pageInfo" style="margin:0"></span>
+          <button class="ghost small" id="pageNext" onclick="gotoPage((window._page||1)+1)">下一页</button>
+          <button class="ghost small" id="pageLast" onclick="gotoPage(window._pages||1)">末页</button>
+        </div>
       </div>
-      <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。<br>
+      <div class="sub" style="margin-top:8px">提示：客户端按所属网段随机分配 IP，不同网段之间完全隔离。批量移动会保留 IP 后两段不变，只替换网段；目标地址被占用时会拒绝该节点并说明原因。租约不再永久：删除节点会立即释放 IP 并将其列入拒绝名单，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。<br>
       「中继」列四种选择：<b>直连</b>＝强制直连，永久禁用中继（即使「默认服务器中继」开着也不会转发）；<b>跟随默认</b>＝交给全局兜底开关决定；<b>★ 服务器中继</b>＝由服务器转发；<b>某个节点</b>＝由该客户端转发。优先级：直连 &gt; 已选服务器/客户端中继 &gt; 跟随默认。直连恢复后自动优先直连。<br>
       服务器侧的转发授权每个数据包都重新检查，所以「取消中继 / 设为直连」对尚未升级的旧客户端也能<b>立即生效</b>；客户端侧还会收到中继配置版本号，下一次心跳（约 10 秒）清掉旧的中继学习缓存。</div>
+    </div>
+    <div id="viewSegments" class="hide">
+      <div class="card" style="max-width:760px">
+        <h1 style="font-size:15px">创建网段</h1>
+        <div class="sub">最多创建 255 个 10.0.0.0/16 ~ 10.254.0.0/16 网段，各网段互不相通。创建时必须输入网段名称，名称仅管理员可见，客户端需知道名称才能使用 lynet join 加入。点击下表中的「加入名称」可只查看该网段下的主机。</div>
+        <label>网段名称（客户端加入时需要输入）</label>
+        <input id="segNewName" placeholder="例如 office-shanghai" maxlength="64">
+        <div class="msg" id="segMsg"></div>
+        <div class="row" style="margin-top:8px"><button onclick="createSegment()">创建网段</button></div>
+      </div>
+      <div class="card table-wrap" style="padding:6px 10px;margin-top:10px">
+        <div class="bar-actions" style="margin:4px 0"><span class="tag" id="segCount">0 个网段</span><button class="ghost small" onclick="loadSegments()">刷新</button></div>
+        <table>
+          <thead><tr><th>ID</th><th>虚拟网段</th><th>加入名称</th><th>在线客户端</th><th>默认</th><th style="width:180px">操作</th></tr></thead>
+          <tbody id="segRows"></tbody>
+        </table>
+      </div>
+      <div class="card" style="margin-top:10px;max-width:760px">
+        <h1 style="font-size:15px">已删除的客户端</h1>
+        <div class="sub">被删除的客户端不再允许申请网段。恢复后可按原身份重新加入。</div>
+        <div id="deniedRows" class="sub">暂无</div>
+      </div>
     </div>
     <div id="viewPunch" class="hide">
       <div class="card table-wrap" style="padding:6px 10px">
@@ -867,11 +974,14 @@ function show(v){['setup','login','app'].forEach(function(k){$(k).classList.add(
 function switchTab(k){
   window._punchTab=k;
   $('viewNodes').classList.toggle('hide',k!=='nodes');
+  $('viewSegments').classList.toggle('hide',k!=='segments');
   $('viewPunch').classList.toggle('hide',k!=='punch');
   $('viewMigration').classList.toggle('hide',k!=='migration');
   $('tabBtnNodes').classList.toggle('active',k==='nodes');
+  $('tabBtnSegments').classList.toggle('active',k==='segments');
   $('tabBtnPunch').classList.toggle('active',k==='punch');
   $('tabBtnMigration').classList.toggle('active',k==='migration');
+  if(k==='segments')loadSegments();
   if(k==='punch')loadPunch();
   if(k==='migration')loadMigration()
 }
@@ -963,10 +1073,48 @@ function doLogin(){
 }
 function doLogout(){api('/api/admin/logout',{}).then(function(){show('login')})}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+var PAGE_SIZE=40;
+function segmentLabel(id){
+  var s=(window._segments||[]).filter(function(x){return x.id===id})[0];
+  return s?(s.cidr+(s.name?'（'+s.name+'）':'')):(id||'未知网段')
+}
+function updateSegmentFilterBar(){
+  var bar=$('segFilterBar');
+  if(!bar)return;
+  var on=!!window._segFilter;
+  bar.classList.toggle('hide',!on);
+  if(on)$('segFilterName').textContent=segmentLabel(window._segFilter)
+}
+function filterBySegment(id){
+  window._segFilter=id||'';window._page=1;
+  updateSegmentFilterBar();
+  switchTab('nodes');
+  renderRows();
+  window.scrollTo(0,0)
+}
+function clearSegmentFilter(){
+  window._segFilter='';window._page=1;
+  updateSegmentFilterBar();
+  renderRows()
+}
+function gotoPage(p){
+  var pages=window._pages||1;
+  p=Math.max(1,Math.min(pages,parseInt(p,10)||1));
+  if(p===window._page)return;
+  window._page=p;renderRows()
+}
+function visibleRows(){
+  var seg=window._segFilter||'',onlyOff=$('offlineOnly')&&$('offlineOnly').checked;
+  return (window._rows||[]).filter(function(n){
+    if(seg&&n.segment_id!==seg)return false;
+    if(onlyOff&&!(n.hasNode&&!n.online))return false;
+    return true
+  })
+}
 // Generic three-state column sorting: 0=default(order by virtual IP), 1=ascending, 2=descending.
 // stateKey maps a sortable column to the field used for comparison.
-var SORT_COLS=['status','name','ip','platform','version','observed','createdAt','lastSeen','relay'];
-var SORT_ARROWS={status:'arrowStatus',name:'arrowName',ip:'arrowIp',platform:'arrowPlatform',version:'arrowVersion',observed:'arrowObserved',createdAt:'arrowCreatedAt',lastSeen:'arrowLastSeen',relay:'arrowRelay'};
+var SORT_COLS=['status','name','ip','segment','platform','version','observed','createdAt','lastSeen','relay'];
+var SORT_ARROWS={status:'arrowStatus',name:'arrowName',ip:'arrowIp',segment:'arrowSegment',platform:'arrowPlatform',version:'arrowVersion',observed:'arrowObserved',createdAt:'arrowCreatedAt',lastSeen:'arrowLastSeen',relay:'arrowRelay'};
 function sortValue(n,key){
   if(key==='status'){
     // Online first, then offline, then orphan leases with no node.
@@ -976,6 +1124,7 @@ function sortValue(n,key){
     var x=String(n.ip||'').split('.').map(Number),y=x.length;
     return (x[0]||0)*16777216+(x[1]||0)*65536+(x[2]||0)*256+(x[3]||0);
   }
+  if(key==='segment')return String(n.segment||n.segment_id||'');
   if(key==='version'){
     // Numeric-aware compare: 1.0.9 < 1.0.33.
     return String(n.version||'').split(/[.\-]/).map(function(p){
@@ -1012,6 +1161,7 @@ function sortBy(key){
   if(window._sortKey===key)window._sortMode=((window._sortMode||0)+1)%3;
   else{window._sortKey=key;window._sortMode=1}
   applySort(window._rows||[]);
+  window._page=1;
   renderRows();
 }
 function toggleDefaultRelay(on){
@@ -1021,17 +1171,30 @@ function toggleDefaultRelay(on){
 }
 function load(){
   var scrollY=window.scrollY||0;
-  Promise.all([api('/api/admin/nodes'),api('/api/admin/leases')]).then(function(arr){
-    var d=arr[0],ld=arr[1];
+  Promise.all([api('/api/admin/nodes'),api('/api/admin/leases'),api('/api/admin/segments')]).then(function(arr){
+    var d=arr[0],ld=arr[1],sd=arr[2]||{};
     if(d.error){show('login');return}
     var leases=(ld&&ld.leases)||[];
     var byId={};d.nodes.forEach(function(n){byId[n.id]=n});
+    window._segments=sd.segments||[];
+    if(window._segFilter&&!window._segments.some(function(s){return s.id===window._segFilter}))window._segFilter='';
+    var sel=$('moveSegSel');
+    if(sel){
+      var old=sel.value;
+      sel.innerHTML='';
+      window._segments.forEach(function(s){
+        var o=document.createElement('option');o.value=s.id;o.textContent=s.cidr+(s.name?'（'+s.name+'）':'');sel.appendChild(o)
+      });
+      if(old)sel.value=old;
+      if(sd.default_segment)sel.value=sd.default_segment
+    }
     // 以租约为基础：在册节点显示节点详情，节点已删除的孤儿租约也保留在表中。
     var rows=[];
     leases.forEach(function(l){
       var n=byId[l.id]||{};
       rows.push({
         id:l.id,name:l.name||n.name||l.id,ip:l.ip,
+        segment_id:l.segment_id||n.segment_id||'',segment:n.segment||'',
         hasNode:!!byId[l.id],online:n.online||false,banned:n.banned||false,
         platform:n.platform||'',version:n.version||'',observed:n.observed||'',relay:n.relay||'',
         createdAt:n.created_at||l.created_at||'',lastSeen:n.last_seen||'',ageSec:n.age_sec||0
@@ -1040,11 +1203,11 @@ function load(){
     // 兼容极少数有节点但尚无租约的旧数据
     d.nodes.forEach(function(n){
       if(!leases.some(function(l){return l.id===n.id})){
-        rows.push({id:n.id,name:n.name,ip:n.ip,hasNode:true,online:n.online,banned:n.banned,
+        rows.push({id:n.id,name:n.name,ip:n.ip,segment_id:n.segment_id||'',segment:n.segment||'',hasNode:true,online:n.online,banned:n.banned,
           platform:n.platform,version:n.version||'',observed:n.observed,relay:n.relay||'',createdAt:n.created_at,lastSeen:n.last_seen,ageSec:n.age_sec||0})
       }
     });
-    $('cidr').textContent='虚拟网段 '+d.cidr+' · 共 '+d.nodes.length+' 个节点 · '+rows.length+' 条租约';
+    $('cidr').textContent='共 '+(window._segments.length||1)+' 个网段（默认 '+sd.default_segment+'） · '+d.nodes.length+' 个节点 · '+rows.length+' 条租约';
     // 最后加入的三台：按加入时间倒序取前三，名称分别红/绿/蓝高亮（与排序方式无关）。
     var colorMap={};
     var timed=rows.filter(function(n){return !!n.createdAt}).slice().sort(function(a,b){
@@ -1065,11 +1228,17 @@ function load(){
   })
 }
 function renderRows(){
-    var rows=window._rows||[],d={cidr:window._cidr||''};
-    var onlyOff=$('offlineOnly')&&$('offlineOnly').checked;
+    var d={cidr:window._cidr||''};
+    updateSegmentFilterBar();
+    var all=visibleRows(),total=all.length,pages=Math.max(1,Math.ceil(total/PAGE_SIZE));
+    window._pages=pages;
+    window._page=Math.max(1,Math.min(pages,window._page||1));
+    if($('pageInfo'))$('pageInfo').textContent=total+' 台 · 第 '+window._page+'/'+pages+' 页（每页 '+PAGE_SIZE+' 台）';
+    ['pageFirst','pagePrev'].forEach(function(id){var b=$(id);if(b)b.disabled=window._page<=1});
+    ['pageNext','pageLast'].forEach(function(id){var b=$(id);if(b)b.disabled=window._page>=pages});
+    var rows=all.slice((window._page-1)*PAGE_SIZE,window._page*PAGE_SIZE);
     var tb=$('tb');tb.innerHTML='';$('allNode').checked=false;
     rows.forEach(function(n){
-      if(onlyOff&&!(n.hasNode&&!n.online))return;
       var tr=document.createElement('tr');
       var age=n.ageSec||0;
       var ageText=age<2?'刚刚':(age<60?age+' 秒前':(age<3600?Math.floor(age/60)+' 分钟前':Math.floor(age/3600)+' 小时前'));
@@ -1078,6 +1247,7 @@ function renderRows(){
         '<td>'+state+'</td>'+
         '<td>'+(function(){var c=(window._nameColors||{})[n.id];return c?'<span style="color:'+c+';font-weight:600">'+esc(n.name)+'</span>':esc(n.name)})()+(n.banned?' <span class="tag">已禁用</span>':'')+'</td>'+
         '<td class="mono">'+esc(n.ip)+'</td>'+
+        '<td class="mono">'+esc((function(){var s=(window._segments||[]).filter(function(x){return x.id===n.segment_id})[0];return n.segment||(s?s.cidr:'')||'-'})())+'</td>'+
         '<td>'+esc(n.platform||'-')+'</td>'+
         '<td class="mono">'+esc(n.version||'-')+'</td>'+
         '<td class="mono">'+esc(n.observed||'-')+'</td>'+
@@ -1118,7 +1288,9 @@ function renderRows(){
           act('rename',n.id,v)
         }));
         td.appendChild(btn('改IP',function(){
-          var v=prompt('新的虚拟 IP（网段 '+d.cidr+'）',n.ip); if(v===null)return;
+          var s=(window._segments||[]).filter(function(x){return x.id===n.segment_id})[0];
+          var cidr=n.segment||(s?s.cidr:d.cidr);
+          var v=prompt('新的虚拟 IP（网段 '+cidr+'）',n.ip); if(v===null)return;
           act('setip',n.id,v.trim())
         }));
         td.appendChild(btn(n.banned?'启用':'禁用',function(){act('ban',n.id,n.banned?'0':'1')}));
@@ -1139,6 +1311,86 @@ function renderRows(){
       tb.appendChild(tr);
     });
 }
+function selectedIds(){
+  var ids=[];document.querySelectorAll('.node-chk').forEach(function(c){if(c.checked)ids.push(c.value)});
+  return ids
+}
+function moveSelected(){
+  var ids=selectedIds(),seg=$('moveSegSel');
+  if(!ids.length){alert('请先勾选要移动的客户端');return}
+  if(!seg||!seg.value){alert('请先创建网段');return}
+  var target=(window._segments||[]).filter(function(s){return s.id===seg.value})[0];
+  if(!confirm('确认把 '+ids.length+' 个客户端移动到 '+((target&&target.cidr)||seg.value)+'？IP 后两段保持不变。'))return;
+  api('/api/admin/action',{action:'movesegment',ids:ids,value:seg.value}).then(function(d){
+    if(d.error){alert(d.error+(d.moved?('（已成功移动 '+d.moved+' 个）'):''));load();return}
+    alert('已移动 '+d.moved+' 个客户端');load()
+  })
+}
+function deleteSelected(){
+  var ids=selectedIds();
+  if(!ids.length){alert('请先勾选要删除的客户端');return}
+  if(!confirm('确认删除选中的 '+ids.length+' 个客户端？它们会立即退出网段且不再允许申请网段。'))return;
+  var chain=Promise.resolve();
+  ids.forEach(function(id){chain=chain.then(function(){return api('/api/admin/action',{action:'delete',id:id})})});
+  chain.then(function(){load()}).catch(function(e){alert('删除失败: '+e);load()})
+}
+function loadSegments(){
+  api('/api/admin/segments').then(function(d){
+    if(d.error){show('login');return}
+    var tb=$('segRows');tb.innerHTML='';
+    $('segCount').textContent=(d.segments||[]).length+' 个网段';
+    (d.segments||[]).forEach(function(s){
+      var tr=document.createElement('tr');
+      tr.innerHTML='<td class="mono">'+esc(s.id)+'</td>'+
+        '<td class="mono">'+esc(s.cidr)+'</td>'+
+        '<td><button class="linkbtn" onclick="filterBySegment(\''+esc(s.id)+'\')" title="点击只显示该网段的主机">'+esc(s.name||'<未命名>')+'</button></td>'+
+        '<td>'+esc(s.online)+'</td>'+
+        '<td>'+(s.default?'<span class="tag">默认</span>':'-')+'</td>'+
+        '<td class="actions"></td>';
+      var td=tr.lastElementChild;
+      td.appendChild(btn('改名称',function(){
+        var v=prompt('新的加入名称（客户端 lynet join 需要输入）',s.name||'');if(v===null)return;
+        api('/api/admin/action',{action:'renamesegment',id:s.id,value:v.trim()}).then(function(r){
+          if(r.error){alert(r.error);return}loadSegments();load()
+        })
+      }));
+      if(!s.default){
+        td.appendChild(btn('设为默认',function(){
+          api('/api/admin/action',{action:'setdefaultsegment',value:s.id}).then(function(r){
+            if(r.error){alert(r.error);return}loadSegments();load()
+          })
+        }));
+        td.appendChild(btn('删除',function(){
+          if(!confirm('确认删除网段 '+s.cidr+'？网段内必须没有客户端和租约。'))return;
+          api('/api/admin/action',{action:'deletesegment',id:s.id}).then(function(r){
+            if(r.error){alert(r.error);return}loadSegments();load()
+          })
+        },'danger'));
+      }
+      tb.appendChild(tr)
+    });
+    var box=$('deniedRows'),list=d.denied||[];
+    box.innerHTML=list.length?list.map(function(x){
+      return '<div class="log-line"><span class="mono">'+esc(x.id)+'</span> <span class="log-note">'+esc(x.at)+'</span> '+
+        '<button class="small ghost" onclick="restoreNode(\''+esc(x.id)+'\')">恢复入网</button></div>'
+    }).join(''):'暂无'
+  })
+}
+function restoreNode(id){
+  api('/api/admin/action',{action:'restore',id:id}).then(function(d){
+    if(d.error){alert(d.error);return}loadSegments();load()
+  })
+}
+function createSegment(){
+  var v=$('segNewName').value.trim();
+  $('segMsg').style.color='';$('segMsg').textContent='';
+  if(!v){$('segMsg').textContent='请输入网段名称';return}
+  api('/api/admin/action',{action:'createsegment',value:v}).then(function(d){
+    if(d.error){$('segMsg').style.color='#ff6b6b';$('segMsg').textContent=d.error;return}
+    $('segNewName').value='';$('segMsg').style.color='#31c48d';$('segMsg').textContent='网段已创建';
+    loadSegments();load()
+  })
+}
 function toggleAll(checked){document.querySelectorAll('.node-chk').forEach(function(c){c.checked=checked})}
 function releaseSelected(){
   var ids=[];document.querySelectorAll('.node-chk').forEach(function(c){if(c.checked)ids.push(c.value)})
@@ -1150,7 +1402,7 @@ function releaseSelected(){
   })
 }
 function deleteOffline(){
-  var off=(window._rows||[]).filter(function(n){return n.hasNode&&!n.online});
+  var off=visibleRows().filter(function(n){return n.hasNode&&!n.online});
   if(!off.length){alert('当前没有离线主机');return}
   var names=off.slice(0,8).map(function(n){return n.name+'('+n.ip+')'}).join('、');
   if(off.length>8)names+=' 等';
@@ -1200,6 +1452,7 @@ setInterval(function(){
     if(d&&d.error){show('login');loading=false;return}
     load();
     if(window._punchTab==='punch')loadPunch();
+    if(window._punchTab==='segments')loadSegments();
     loading=false
   }).catch(function(){loading=false})
 },5000)
