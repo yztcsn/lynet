@@ -1,5 +1,7 @@
 # lynet — Réseau local virtuel · Interconnexion de sites distants
 
+> 🏠 **Site officiel** : [https://lynet.1yz.me](https://lynet.1yz.me) · **GitHub** : [github.com/yztcsn/lynet](https://github.com/yztcsn/lynet) · **Auteur** : yztcsn
+>
 > Prise en charge de l'auto-hébergement du serveur (ou utilisation du serveur de heartbeat de l'auteur, prêt à l'emploi), aucune redirection de port à configurer — une fois le client installé, les machines peuvent se `ping`, se connecter en `ssh` et accéder à n'importe quel port comme si elles étaient dans la même salle serveur. Connectivité : direct par défaut ; en cas d'échec, relais client / relais serveur / relais serveur par défaut dans la page d'administration.
 >
 > 中文: [README.md](README.md) · English: [README_EN.md](README_EN.md) · Русский: [README_RU.md](README_RU.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
@@ -12,15 +14,15 @@
 | --- | --- | --- | --- | --- | --- |
 | Liens | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 Dernière version v1.0.39 : système de relais complet + appariement bidirectionnel
+> ## 🆕 Dernière version v1.0.40 : système de relais complet + appariement bidirectionnel
 >
 > - **Quatre modes de connexion** : direct par défaut ; en cas d'échec, choisissez un « relais client » (n'importe quel nœud en ligne) ou le « ★ Relais serveur » (le serveur transmet les enveloppes sans les déchiffrer), ou activez l'interrupteur global « Relais serveur par défaut ». Priorité : direct > relais client explicite > relais serveur explicite > interrupteur par défaut.
-> - **Arrêt immédiat** : dès que « Direct » est sélectionné, le serveur rejette immédiatement les paquets de relais résiduels — sans attendre un heartbeat ni l'expiration d'un cache (logique serveur v1.0.39/v1.0.39).
+> - **Arrêt immédiat** : dès que « Direct » est sélectionné, le serveur rejette immédiatement les paquets de relais résiduels — sans attendre un heartbeat ni l'expiration d'un cache (logique serveur v1.0.40/v1.0.40).
 > - **Administration** : colonne « Date d'adhésion » triable à trois états, trois derniers nœuds en rouge / vert / bleu, menu de relais avec option serveur et interrupteur par défaut.
 > - **Surveillance du processus** : le package Windows utilise « au démarrage + toutes les 5 minutes » avec `IgnoreNew`, récupération en 5 minutes ; Linux systemd `Restart=always`.
 > - **Appariement bidirectionnel** : les deux côtés percent en même temps, extrémités prflx de type ICE, prédiction ±64, canal IPv6 ; le « journal d'appariement » montre le chemin de chaque paire.
 >
-> Téléchargements : `client/` (Windows Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.39.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.39).
+> Téléchargements : `client/` (Windows Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.40.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.40).
 
 lynet est un outil de **réseau local virtuel inter-sites avec priorité au direct**. Il utilise une carte TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds privilégient les connexions UDP directes. En cas d'échec, un relais client ou serveur peut être choisi dans l'administration ; le chiffrement de bout en bout s'applique toujours.
 
@@ -168,7 +170,7 @@ La colonne « Relais » du tableau des nœuds propose quatre modes, appliqués p
 3. **★ Relais serveur** — pour les paires en NAT symétrique / CGNAT sans relais client utilisable. Le serveur transmet `LYR`/`LYF` sans déchiffrer ; AES-256-GCM est préservé.
 4. **Relais serveur par défaut** — interrupteur global : repli automatique si le direct échoue et qu'aucun relais explicite n'est défini.
 
-Repasser en « Direct » fait **immédiatement** rejeter les paquets de relais résiduels par le serveur (v1.0.39+).
+Repasser en « Direct » fait **immédiatement** rejeter les paquets de relais résiduels par le serveur (v1.0.40+).
 
 ### Connecter les clients à votre serveur
 
