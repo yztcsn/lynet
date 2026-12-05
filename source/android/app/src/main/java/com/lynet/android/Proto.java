@@ -40,6 +40,14 @@ final class Proto {
     static final byte INNER_RELAY = 7;
     static final byte RELAY_REQUEST = 1;
     static final byte RELAY_FORWARD = 2;
+    // Server-relay envelopes. Pure forwarder: the server never decrypts.
+    // Up  : 'L' 'Y' 'R' 1 | target(8) | origin(8) | toklen(1) | token(N) | LY frame
+    // Down: 'L' 'Y' 'F' 1 | origin(8) | LY frame
+    static final byte RELAY_UP0 = 0x4c, RELAY_UP1 = 0x59, RELAY_UP2 = 0x52;
+    static final byte RELAY_DOWN0 = 0x4c, RELAY_DOWN1 = 0x59, RELAY_DOWN2 = 0x46;
+    static final byte RELAY_ENV_VER = 1;
+    static final int RELAY_UP_HEAD = 4 + 8 + 8 + 1, RELAY_DOWN_HEAD = 4 + 8;
+    static final String SERVER_RELAY_ID = "ffffffffffffffff";
 
     static final String KEEP_FAST_TOKEN = "fast=1";
     static final String KEEP_RAW_TOKEN = "raw=1";
