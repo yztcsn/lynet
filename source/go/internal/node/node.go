@@ -34,7 +34,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.25"
+const Version = "1.0.29"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -42,6 +42,10 @@ const (
 	confirmedRxTTL           = 12 * time.Second
 	relayRouteTTL            = 5 * time.Minute
 )
+
+// serverRelayID is the reserved [8]byte marker (all 0xff) for routing traffic
+// through the coordination server. It can never be a real node ID.
+var serverRelayID = [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
 // relayRoute is a locally learned reverse route: origin -> via.
 // It is refreshed by every forwarded packet and expires when traffic stops.
@@ -169,6 +173,10 @@ type Node struct {
 	relayRoutes atomic.Value // map[[8]byte][8]byte
 	relayViaMu  sync.Mutex
 	relayVia    map[[8]byte]relayRoute
+	// defaultServerRelay is the server-side toggle; when set, node pairs with
+	// no confirmed direct path and no explicit client relay are relayed by the
+	// coordination server (pure forward, end-to-end encryption preserved).
+	defaultServerRelay atomic.Bool
 
 	// 统计：用于定位丢包/性能瓶颈
 	rxPkts      atomic.Uint64
@@ -707,6 +715,7 @@ func (n *Node) register() error {
 	// 保证进程重启后仍能证明节点所有权，不再需要人工删服务端记录。
 	n.token.Store(resp.Token)
 	n.saveToken(resp.Token)
+	n.defaultServerRelay.Store(resp.DefaultServerRelay)
 	n.applyNet(resp.IP, resp.CIDR)
 	if resp.ServerUDP != "" {
 		if ap, err := resolveUDP(resp.ServerUDP); err == nil {
@@ -788,6 +797,7 @@ func (n *Node) sync() error {
 		// 这一轮能抢先撞开 NAT，双保险。
 		go n.punchDirected(resp.RendezvousAt)
 	}
+	n.defaultServerRelay.Store(resp.DefaultServerRelay)
 	n.applyRelayRoutes(resp.Relays)
 	n.applySync(resp.Peers)
 	return nil
@@ -932,6 +942,13 @@ func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
 	n.relayViaMu.Unlock()
 	if ok && time.Since(route.at) < relayRouteTTL && route.via != id && route.via != n.ID {
 		return route.via, true
+	}
+	// Default server relay is the lowest-priority fallback: only for node pairs
+	// that are not confirmed-direct (checked above) and have no explicit or
+	// learned client relay. A previously learned server route is handled by the
+	// relayVia branch above.
+	if n.defaultServerRelay.Load() {
+		return serverRelayID, true
 	}
 	return zero, false
 }
@@ -1654,6 +1671,15 @@ func (n *Node) readLoopOn(conn *net.UDPConn) {
 			n.handleServerPacket(buf[:rn], addr)
 			continue
 		}
+		if buf[0] == proto.RelayDown0 && buf[1] == proto.RelayDown1 && buf[2] == proto.RelayDown2 && buf[3] == proto.RelayEnvVer && rn > proto.RelayDownHeadLen {
+			// Downstream server-relay frame: 'L' 'Y' 'F' 1 | origin(8) | LY frame.
+			// It is delivered by the server, not by the origin directly, so it
+			// must not update the origin's direct-path candidates or active route.
+			var origin [8]byte
+			copy(origin[:], buf[4:12])
+			r.handleServerRelayFrame(origin, buf[12:rn])
+			continue
+		}
 		if buf[0] == proto.Magic0 && buf[1] == proto.Magic1 && buf[2] == proto.Version {
 			n.rxPkts.Add(1)
 			// 同步处理完成后才复用 buf，不必再为每个报文复制一份。
@@ -1744,12 +1770,60 @@ func (n *Node) sendInner(p *Peer, typ byte, inner []byte) error {
 	if typ == proto.TypeData && len(inner) > 0 &&
 		(inner[0] == proto.InnerIP || inner[0] == proto.InnerStream) {
 		if via, ok := n.relayFor(p.ID); ok {
+			if via == serverRelayID {
+				return n.sendViaServer(p, inner)
+			}
 			if rp := n.peerByID(via); rp != nil && rp != p {
 				return n.sendInnerDirect(rp, proto.TypeData, proto.EncodeRelayRequest(p.ID, n.ID, inner))
 			}
 		}
 	}
 	return n.sendInnerDirect(p, typ, inner)
+}
+
+// sendViaServer encapsulates a real data frame for server relaying. The frame
+// is sealed with the normal end-to-end session to the target (so neither the
+// server nor any observer can read it), then wrapped in a cleartext 'L' 'Y' 'R'
+// envelope carrying the target, origin and auth token, and sent to the server
+// UDP port. The server forwards it unchanged to the target's observed address.
+func (n *Node) sendViaServer(p *Peer, inner []byte) error {
+	saddr, ok := n.serverUDP.Load().(netip.AddrPort)
+	if !ok || !saddr.IsValid() {
+		return fmt.Errorf("lynet: 服务器中继地址不可用")
+	}
+	token, _ := n.token.Load().(string)
+	if token == "" {
+		return fmt.Errorf("lynet: 服务器中继缺少令牌")
+	}
+	n.mu.RLock()
+	sess := p.sess
+	n.mu.RUnlock()
+	if sess == nil {
+		var err error
+		if sess, err = n.session(p); err != nil {
+			return err
+		}
+	}
+	// Always use the standard full-encryption frame for relaying, even if the
+	// peers once negotiated fast/raw mode on a now-broken direct path. This keeps
+	// all three clients interoperable and avoids sending plaintext via raw mode.
+	// The target opens it with the same session via proto.OpenInto.
+	frame, err := sess.SealInto(nil, proto.TypeData, n.ID, p.ID, inner)
+	if err != nil {
+		return err
+	}
+	tok := []byte(token)
+	if len(tok) > 255 {
+		tok = tok[:255]
+	}
+	env := make([]byte, 0, proto.RelayUpHeadLen+len(tok)+len(frame))
+	env = append(env, proto.RelayUp0, proto.RelayUp1, proto.RelayUp2, proto.RelayEnvVer)
+	env = append(env, p.ID[:]...)
+	env = append(env, n.ID[:]...)
+	env = append(env, byte(len(tok)))
+	env = append(env, tok...)
+	env = append(env, frame...)
+	return n.udpWrite(env, saddr)
 }
 
 // sendInnerDirect is the raw send path without relay routing.
@@ -1846,6 +1920,34 @@ func (n *Node) punchBurst(p *Peer) {
 		case <-time.After(120 * time.Millisecond):
 		}
 	}
+}
+
+// handleServerRelayFrame processes a downstream frame delivered by the server.
+// The payload is a normal end-to-end encrypted LY frame from origin. We open it
+// with origin's session, learn a reverse relay route, and dispatch the inner
+// payload — but we deliberately skip all direct-path bookkeeping (candidates,
+// active address, confirmedRx), because the source of truth here is the server,
+// not a direct connection to origin.
+func (n *nodeReader) handleServerRelayFrame(origin [8]byte, pkt []byte) {
+	if origin == n.ID || len(pkt) < proto.RawHeaderLen+1 {
+		return
+	}
+	p := n.peerByID(origin)
+	if p == nil {
+		return
+	}
+	sess, err := n.session(p)
+	if err != nil {
+		return
+	}
+	_, inner, err := proto.OpenInto(n.decBuf[:0], pkt, sess)
+	if err != nil {
+		return
+	}
+	// Remember that origin is reachable via the server so our replies go through
+	// it too. This route applies only until a confirmed direct path takes over.
+	n.noteRelayVia(origin, serverRelayID)
+	n.handleInnerPayload(p, inner, netip.AddrPort{})
 }
 
 func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
