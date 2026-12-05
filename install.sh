@@ -17,7 +17,7 @@ DL_BASE="https://github.com/${REPO}/releases/latest/download"
 PREFIX=/usr/local/bin
 ETC=/etc/lynet
 LIB=/var/lib/lynet
-DEFAULT_SERVER="203.0.113.100"
+DEFAULT_SERVER="47.108.48.69"
 DEFAULT_PORT=7788
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
