@@ -18,7 +18,7 @@
 >
 > Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.29.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.29)。
 
-lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
+lynet is a **direct-first virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers prefer direct UDP connections. When direct fails, a client or server relay can be selected in the admin page; end-to-end encryption always applies.
 
 By default the public server is only a **signaling / heartbeat server**: node registration, virtual IP allocation, address exchange, NAT hole-punching and relay configuration delivery — it **never touches your traffic**. When punching fails, the administrator can select a client relay or a server relay in the Web admin page. Even with a server relay, the server only **blindly forwards `LYR`/`LYF` envelopes without decrypting them**; end-to-end AES-256-GCM stays between the peers, so the server sees no plaintext.
 
@@ -31,7 +31,7 @@ By default the public server is only a **signaling / heartbeat server**: node re
 - **Self-hosted server supported** — use the author's public heartbeat server out of the box (only a server address is required and the network secret is fetched automatically), or deploy your own private server as described in section 3.
 - **End-to-end encryption** — X25519 static keypair, HKDF-SHA256 session keys, AES-256-GCM packet authentication; optional full-encryption mode.
 - **Automatic NAT hole-punching** — LAN addresses preferred for peers behind the same NAT, reflexive addresses for the rest; keepalives and automatic re-punching.
-- **Web admin UI** (self-hosted server) — rename nodes, change IPs, multi-select batch-release leases, disable/delete nodes; metadata only, no traffic capability.
+- **Web admin UI** (self-hosted server) — rename nodes, change IPs, release leases, disable/delete nodes and select relays; metadata only, cannot decrypt traffic.
 - **Cross-platform** — Linux (amd64 / arm64), Windows (C++ build / headless Go build).
 - **Single-binary deployment** — no third-party runtime dependencies.
 - **Process watchdog** — the Windows one-click package registers boot autostart plus a watchdog task every 5 minutes, so an unexpectedly exited process is restarted automatically; on Linux, systemd's `Restart=always` handles it.
@@ -187,7 +187,7 @@ sudo bash install.sh client -s <ip> -k <secret>        # when open_join is off
 1. **Registration** — the client registers with the network secret and receives a virtual IP; identity is an X25519 static keypair in `identity.json`.
 2. **Heartbeat** — the client periodically syncs the peer list and candidate addresses; the server records each node's public `IP:port` (NAT mapping).
 3. **Hole-punching** — both sides send encrypted punch packets to each other's candidates; a decryptable reply confirms a direct link, followed by periodic keepalives.
-4. **No relay** — if punching fails, peers stay disconnected (`lynet peers` shows "no"). There is no forwarding path in the server.
+4. **Relay fallback** — if punching fails, traffic uses the configured client or server relay (`lynet peers` shows the relay); with no relay configured, peers stay disconnected. The server never decrypts.
 5. **Data plane** — kernel TUN (Linux) / Wintun (Windows) exchanges raw IP packets; headers carry magic / version / type / node IDs / nonce.
 6. **Encryption** — session key = X25519(local private, peer public) → HKDF-SHA256; full AES-256-GCM by default; `raw_mode` / `fast_mode` trade encryption for lower CPU (see section 5).
 
@@ -213,7 +213,7 @@ sudo bash install.sh client -s <ip> -k <secret>        # when open_join is off
 Yes — that's the design goal. Clients connect out to the heartbeat server and punch through to peers; no inbound port needs to be opened.
 
 **Q: Can the server see my traffic or act as a jump host?**
-No. There is no forwarding path in the server code; it only handles registration, heartbeat and address exchange. Failed punching means no connection.
+It cannot see plaintext. By default the server only handles registration, heartbeat and address exchange; if the admin explicitly selects a server relay, the server only forwards encrypted envelopes and cannot decrypt. Failed punching with no relay means no connection.
 
 **Q: `lynet peers` always says "no"?**
 Symmetric NAT on both ends (some 4G/5G or corporate egress) cannot be punched — an inherent limit of pure P2P. For peers behind the same NAT, check whether your router supports NAT hairpinning.
