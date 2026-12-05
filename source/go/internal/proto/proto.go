@@ -52,6 +52,32 @@ const (
 	RelayForward = 2 // relay -> target: carry origin ID and original inner frame
 )
 
+// Server-relay envelope magic. Unlike peer relays (which terminate an end-to-end
+// session and can therefore read plaintext), the server is a pure forwarder: it
+// never decrypts. A client wraps an already-encrypted LY frame in RelayUp and
+// sends it to the server UDP port; the server relays it as RelayDown to the
+// target's observed public address. End-to-end encryption is preserved.
+//
+// RelayUp   : 'L' 'Y' 'R' 1 | target(8) | origin(8) | toklen(1) | token(N) | encrypted LY frame
+// RelayDown : 'L' 'Y' 'F' 1 | origin(8) | encrypted LY frame
+// The token lets the server authenticate the origin (same credential as LYS
+// registration) so an arbitrary host cannot inject relayed frames.
+const (
+	RelayUp0         = 0x4c // 'L'
+	RelayUp1         = 0x59 // 'Y'
+	RelayUp2         = 0x52 // 'R'
+	RelayDown0       = 0x4c // 'L'
+	RelayDown1       = 0x59 // 'Y'
+	RelayDown2       = 0x46 // 'F'
+	RelayEnvVer      = 1
+	RelayUpHeadLen   = 4 + 8 + 8 + 1 // header before token bytes
+	RelayDownHeadLen = 4 + 8         // header before encrypted frame
+)
+
+// ServerRelayIDHex is the reserved node ID meaning "relay through the server".
+// It can never collide with a real node ID (which is random 8 bytes).
+const ServerRelayIDHex = "ffffffffffffffff"
+
 // ErrShort 表示报文长度不足。
 var ErrShort = errors.New("lynet: packet too short")
 
