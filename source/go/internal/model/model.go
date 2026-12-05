@@ -26,7 +26,10 @@ type RegisterResp struct {
 	CIDR      string         `json:"cidr"`
 	ServerUDP string         `json:"server_udp"`
 	Migration *MigrationInfo `json:"migration,omitempty"`
-	Error     string         `json:"error"`
+	// DefaultServerRelay mirrors SyncResp; delivered at registration so the
+	// setting also applies before the first heartbeat.
+	DefaultServerRelay bool   `json:"default_server_relay,omitempty"`
+	Error              string `json:"error"`
 }
 
 // SyncReq 心跳/同步请求。
@@ -83,7 +86,11 @@ type SyncResp struct {
 	PunchHints []PunchHint `json:"punch_hints,omitempty"`
 	// Relays maps target node ID (hex) to the node ID (hex) chosen by the
 	// administrator as its relay. Clients use it only when direct is unavailable.
+	// A value of ServerRelayIDHex means relay through the coordination server.
 	Relays map[string]string `json:"relays,omitempty"`
+	// DefaultServerRelay, when enabled, makes the server relay traffic for any
+	// node pair that has no direct path and no explicit client relay configured.
+	DefaultServerRelay bool `json:"default_server_relay,omitempty"`
 	// Migration is the administrator-configured heartbeat server switch.
 	Migration *MigrationInfo `json:"migration,omitempty"`
 	Error     string         `json:"error"`
