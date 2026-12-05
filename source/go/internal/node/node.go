@@ -34,7 +34,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.30"
+const Version = "1.0.34"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -66,6 +66,11 @@ type Peer struct {
 	active      netip.AddrPort
 	hasActive   bool
 	activeScore int
+	// publicEP is the server-observed endpoint whose port equals the peer's
+	// listening port (public IP, no NAT port rewrite). Such a peer is directly
+	// reachable without hole punching, so it outranks every other candidate.
+	// Protected by n.mu.
+	publicEP netip.AddrPort
 	// candStat 记录每个候选地址的"我们发过探测 / 它回过包"时间，
 	// 用于把长期零回包的私网候选降级（受 n.mu 保护）。
 	candStat map[netip.AddrPort]*candProbe
@@ -171,8 +176,12 @@ type Node struct {
 	// the reverse route learned from forwarded packets. Both are consulted only
 	// when a direct path to the target has not been confirmed.
 	relayRoutes atomic.Value // map[[8]byte][8]byte
+	relayDirect atomic.Value // map[[8]byte]bool: explicit direct-only targets (all-zero sentinel)
 	relayViaMu  sync.Mutex
 	relayVia    map[[8]byte]relayRoute
+	// relayEpoch is the last relay configuration generation seen from the
+	// server. A change invalidates all learned relayVia routes immediately.
+	relayEpoch atomic.Int64
 	// defaultServerRelay is the server-side toggle; when set, node pairs with
 	// no confirmed direct path and no explicit client relay are relayed by the
 	// coordination server (pure forward, end-to-end encryption preserved).
@@ -716,6 +725,7 @@ func (n *Node) register() error {
 	n.token.Store(resp.Token)
 	n.saveToken(resp.Token)
 	n.defaultServerRelay.Store(resp.DefaultServerRelay)
+	n.applyRelayEpoch(resp.RelayEpoch)
 	n.applyNet(resp.IP, resp.CIDR)
 	if resp.ServerUDP != "" {
 		if ap, err := resolveUDP(resp.ServerUDP); err == nil {
@@ -798,6 +808,7 @@ func (n *Node) sync() error {
 		go n.punchDirected(resp.RendezvousAt)
 	}
 	n.defaultServerRelay.Store(resp.DefaultServerRelay)
+	n.applyRelayEpoch(resp.RelayEpoch)
 	n.applyRelayRoutes(resp.Relays)
 	n.applySync(resp.Peers)
 	return nil
@@ -884,9 +895,14 @@ func (n *Node) prflxReports() []string {
 	return out
 }
 
-// applyRelayRoutes stores the relay map delivered by the server.
+// applyRelayRoutes stores the relay map delivered by the server. The reserved
+// all-zero relay ID is an explicit "direct only" instruction: it is kept in a
+// dedicated set so it can override both learned routes and the global default
+// relay fallback.
 func (n *Node) applyRelayRoutes(routes map[string]string) {
 	out := make(map[[8]byte][8]byte, len(routes))
+	direct := make(map[[8]byte]bool, len(routes))
+	var zero [8]byte
 	for targetHex, relayHex := range routes {
 		tb, err1 := hex.DecodeString(targetHex)
 		rb, err2 := hex.DecodeString(relayHex)
@@ -896,12 +912,40 @@ func (n *Node) applyRelayRoutes(routes map[string]string) {
 		var target, relay [8]byte
 		copy(target[:], tb)
 		copy(relay[:], rb)
-		if target == n.ID || relay == n.ID || target == relay {
+		if target == n.ID {
+			continue
+		}
+		if relay == zero {
+			// Explicit direct: never relay traffic to this target.
+			direct[target] = true
+			delete(out, target)
+			continue
+		}
+		if relay == n.ID || target == relay {
 			continue
 		}
 		out[target] = relay
 	}
 	n.relayRoutes.Store(out)
+	n.relayDirect.Store(direct)
+}
+
+// applyRelayEpoch clears learned relay routes when the server reports a newer
+// relay configuration generation. This makes an admin edit take effect on the
+// next heartbeat instead of waiting out the 5-minute relayRouteTTL.
+func (n *Node) applyRelayEpoch(epoch int64) {
+	if epoch <= 0 || n.relayEpoch.Load() == epoch {
+		return
+	}
+	n.relayEpoch.Store(epoch)
+	n.clearLearnedRelays()
+}
+
+// clearLearnedRelays drops all locally learned reverse relay routes.
+func (n *Node) clearLearnedRelays() {
+	n.relayViaMu.Lock()
+	n.relayVia = make(map[[8]byte]relayRoute)
+	n.relayViaMu.Unlock()
 }
 
 // noteRelayVia records a reverse route learned from a forwarded packet.
@@ -931,6 +975,11 @@ func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
 		if direct && confirmed != 0 && time.Since(time.Unix(0, confirmed)) < confirmedRxTTL {
 			return zero, false
 		}
+	}
+	// Explicit direct wins over every other relay decision, including the
+	// global default switch and any learned reverse route.
+	if direct, _ := n.relayDirect.Load().(map[[8]byte]bool); direct != nil && direct[id] {
+		return zero, false
 	}
 	if routes, _ := n.relayRoutes.Load().(map[[8]byte][8]byte); routes != nil {
 		if via, ok := routes[id]; ok && via != id && via != n.ID {
@@ -1006,6 +1055,20 @@ func (n *Node) applySync(list []model.PeerInfo) {
 		p.IP = ip
 		p.Pub = pub
 		p.online = pi.Online
+		// 公网直连端点：服务端确认该节点的观测端口等于其监听端口（未被 NAT
+		// 改写），任何节点都能直接发包过去。记下来用于打分时最高优先，
+		// 避免私网黑洞候选抢占 active 导致"有公网 IP 却显示非直连"。
+		if pi.PublicEP != "" {
+			if ap, err := netip.ParseAddrPort(pi.PublicEP); err == nil && ap.IsValid() && ap.Port() != 0 && !n.isExcludedIP(ap.Addr()) {
+				p.publicEP = ap
+				// 服务端通常也把它放进 Endpoints，这里兜底保证一定在候选里。
+				if n.addCandidateLocked(p, ap) {
+					burst = append(burst, p)
+				}
+			}
+		} else {
+			p.publicEP = netip.AddrPort{}
+		}
 		// 只采纳在线节点下发的地址。服务端会为已离线但仍保留的节点返回历史
 		// local_endpoints，这些地址往往是黑洞；它们的私网分数又高于公网观测
 		// 地址，一旦成为 active 就会导致"有虚拟 IP 但谁也 ping 不通"。
@@ -1233,6 +1296,13 @@ func (n *Node) noteAliveLocked(p *Peer, ap netip.AddrPort, now time.Time) {
 // scoreForLocked 是带降级的候选打分：已被判定为黑洞的私网候选返回 0，
 // 低于任何公网地址（1 分），从而让位给公网路径。调用方必须持有 n.mu。
 func (n *Node) scoreForLocked(p *Peer, ap netip.AddrPort, now time.Time) int {
+	// 服务端确认的公网直连端点（端口未被 NAT 改写）优先级最高：
+	// 它能被任意节点直接回连，无需打洞。给它 5 分（高于 lanNets 的 4），
+	// 保证 PONG 一到就接管 active，而不是被同样高分但单向可达的私网地址
+	// 长期霸占，造成"对方有公网 IP 却一直显示非直连"。
+	if p.publicEP.IsValid() && ap == p.publicEP {
+		return 5
+	}
 	s := n.endpointScore(ap)
 	if s < 2 {
 		return s
@@ -1585,8 +1655,16 @@ func (n *Node) punchDirected(at int64) {
 			continue
 		}
 		// 服务端下发的地址也要过一遍 exclusion，防止把 overlay 地址当公网端点。
+		// 同时限制数量：服务端每个观测地址展开 ±8 共 17 个候选，再叠加 prflx
+		// 与 v4/v6 多个来源可能达到数十个。地址数 × 轮次 × 每轮包数是发包量的
+		// 乘积，必须两头都卡。h.Endpoints 顺序为 exact,+1,-1,...，取前 N 个
+		// 即保留最可能的端口。
+		const maxDirectedEPS = 24
 		var eps []netip.AddrPort
 		for _, e := range h.Endpoints {
+			if len(eps) >= maxDirectedEPS {
+				break
+			}
 			ap, err := netip.ParseAddrPort(e)
 			if err != nil || !ap.IsValid() || ap.Port() == 0 {
 				continue
@@ -1599,10 +1677,12 @@ func (n *Node) punchDirected(at int64) {
 		if len(eps) == 0 {
 			continue
 		}
-		// 持续窗口而非瞬时突发：双方 sync 相位、会合 ticker 相位都不同，
-		// 卡在精确 at 秒会互相错过。持续 3 秒低频发包，双方的窗口必然重叠，
-		// 对称 NAT 下只要有一瞬间同时在线即可撞开映射。
-		const rounds = 15
+		// 分散的短窗口而非长轰击：双方 sync 相位、会合 ticker 相位都不同，
+		// 需要几轮覆盖相位差。但轮次过多会把收发比推到 15:1，海量无效包反而
+		// 冲垮 NAT 映射窗口，让固定公网 IP 的对端回包进不来（表现为有公网 IP
+		// 却长期显示非直连）。4 轮 × 200ms = 800ms 覆盖相位差，配合收敛后的
+		// 候选数，发包量较原先（129 地址 × 15 轮）下降约 95%。
+		const rounds = 4
 		for i := 0; i < rounds; i++ {
 			for _, ep := range eps {
 				_ = n.udpWrite(pkt, ep)
