@@ -60,7 +60,7 @@ Node A ──server relay────── Node B          (symmetric NAT / CGN
 1. Download `lynet-client-windows-go-headless.zip` from the Release and extract it anywhere.
 2. Edit the top of `install.bat` if you need a different server:
    ```bat
-   set "SERVER=203.0.113.100:7788"
+   set "SERVER=47.108.48.69:7788"
    ```
 3. **Right-click `install.bat` → Run as administrator**.
 
@@ -87,7 +87,7 @@ Download `lynet-client-linux-amd64.tar.gz` or `lynet-client-linux-arm64.tar.gz` 
 
 ```bash
 cd lynet-client-linux-*
-sudo bash install.sh client -s 203.0.113.100:7788
+sudo bash install.sh client -s 47.108.48.69:7788
 ```
 
 For a self-hosted server with `open_join` disabled, pass the secret:
