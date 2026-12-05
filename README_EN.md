@@ -8,6 +8,10 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
+| Detailed user manual | 中文 | English | Русский | 日本語 | Français |
+| --- | --- | --- | --- | --- | --- |
+| [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
+
 > ## 🆕 What's new in v1.0.34: complete relay system + bidirectional matchmaking
 >
 > - **Four connectivity modes**: direct by default; when blocked, pick a "client relay" (any online peer forwards) or "★ Server relay" (the server blindly forwards envelopes) in the admin page, or enable the global "Default server relay" switch as a fallback. Priority: direct > explicit client relay > explicit server relay > default switch.
