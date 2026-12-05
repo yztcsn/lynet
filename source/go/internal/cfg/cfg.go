@@ -17,7 +17,12 @@ import (
 
 // Config 是客户端配置。
 type Config struct {
-	Server   string   `json:"server"`   // 公网服务器地址 host:port（TCP/UDP 同端口）
+	Server string `json:"server"` // 公网服务器地址 host:port（TCP/UDP 同端口）
+	// SegmentName 是服务端创建网段时设置的加入名称。留空表示申请服务端默认网段。
+	// 名称不会由服务端下发给客户端，只会保存在本链路配置里。
+	SegmentName string `json:"segment_name,omitempty"`
+	// LinkID 标识本机的一条服务器/网段链路。多链路并存时每条配置独立保存。
+	LinkID   string   `json:"link_id,omitempty"`
 	Secret   string   `json:"secret"`   // 网络加入密钥，需与服务端一致
 	NodeID   string   `json:"node_id"`  // 16 位十六进制节点 ID
 	Name     string   `json:"name"`     // 节点名称
