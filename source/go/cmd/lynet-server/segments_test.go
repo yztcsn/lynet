@@ -114,6 +114,27 @@ func TestMoveSegmentKeepsIPSuffix(t *testing.T) {
 	}
 }
 
+// 管理端可指定中间段号，重复或越界应被拒绝。
+func TestCreateSegmentWithChosenMid(t *testing.T) {
+	s := newTestServer()
+	s.mu.Lock()
+	err := s.applyActionLocked("createsegment", "", `{"name":"office-sh","mid":77}`)
+	seg := s.st.Segments["77"]
+	_, dupMid := s.createSegmentLockedAt("other", 77)
+	_, dupName := s.createSegmentLockedAt("office-sh", 78)
+	_, outOfRange := s.createSegmentLockedAt("other", 255)
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seg == nil || seg.CIDR != "10.77.0.0/16" || seg.Name != "office-sh" {
+		t.Fatalf("指定段号创建失败: %#v", seg)
+	}
+	if dupMid == nil || dupName == nil || outOfRange == nil {
+		t.Fatalf("重复/越界段号未拒绝: mid=%v name=%v range=%v", dupMid, dupName, outOfRange)
+	}
+}
+
 // 被管理员删除的客户端不能再用同一 ID 申请网段。
 func TestDeletedClientCannotRejoin(t *testing.T) {
 	s := newTestServer()
@@ -134,5 +155,15 @@ func TestDeletedClientCannotRejoin(t *testing.T) {
 	syncResp := callSync(t, s, model.SyncReq{ID: "aaaaaaaaaaaaaaaa", Token: first.Token, Name: "A"})
 	if !strings.Contains(syncResp.Error, "LYNET_DELETED") {
 		t.Fatalf("删除后心跳未被拒绝: %s", syncResp.Error)
+	}
+	s.mu.Lock()
+	err = s.applyActionLocked("deletedenied", "", `["aaaaaaaaaaaaaaaa"]`)
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again = callRegister(t, s, model.RegisterReq{ID: "aaaaaaaaaaaaaaaa", Name: "A", PubKey: "key-a"})
+	if again.Error != "" {
+		t.Fatalf("删除记录后仍无法重新加入: %s", again.Error)
 	}
 }
