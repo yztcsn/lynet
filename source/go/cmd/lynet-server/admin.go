@@ -860,6 +860,15 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
 .log-note{color:#6ea8c4;margin-left:8px}
 .linkbtn{border:0;background:transparent;padding:0;color:#7df9ff;text-shadow:0 0 8px rgba(34,211,238,.45);text-align:left;font-size:12px}
 .linkbtn:hover{background:transparent;box-shadow:none;text-decoration:underline}
+/* Keep the rightmost 操作 column visible even when the table scrolls
+   horizontally, so the action buttons are never clipped at the viewport edge. */
+table.node-table th:last-child,table.node-table td:last-child{
+  position:sticky;right:0;z-index:2;
+  background:linear-gradient(180deg,rgba(11,20,34,.99),rgba(7,13,25,.99));
+  box-shadow:-1px 0 0 rgba(34,211,238,.28)}
+table.node-table thead th:last-child{z-index:3;background:#0b1622}
+/* Center the account setup / login / migration re-auth cards. */
+#setup,#login,#mgLock{max-width:420px;margin-left:auto;margin-right:auto;margin-top:48px}
 .footer{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;justify-content:center;margin:22px 0 8px;padding-top:12px;border-top:1px solid rgba(34,211,238,.15);color:#5c8199;font-size:11px;line-height:1.6}
 .footer a{color:#6ea8c4;text-decoration:none}
 .footer a:hover{text-decoration:underline}
@@ -932,8 +941,8 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
         </div>
         <div class="bar-actions hide" id="segFilterBar" style="margin:4px 0 8px"><span class="tag">当前只看网段：<b id="segFilterName"></b></span><button class="ghost small" onclick="clearSegmentFilter()">显示全部网段</button></div>
         <div class="table-wrap">
-        <table>
-          <thead><tr><th style="width:36px"></th><th class="sortable" onclick="sortBy('status')" title="点击按状态排序">状态<span class="arrow" id="arrowStatus"></span></th><th class="sortable" onclick="sortBy('name')" title="点击按名称排序">名称<span class="arrow" id="arrowName"></span></th><th class="sortable" onclick="sortBy('ip')" title="点击按虚拟 IP 排序">虚拟 IP<span class="arrow" id="arrowIp"></span></th><th class="sortable" onclick="sortBy('segment')" title="点击按网段排序">网段<span class="arrow" id="arrowSegment"></span></th><th class="sortable" onclick="sortBy('platform')" title="点击按平台排序">平台<span class="arrow" id="arrowPlatform"></span></th><th class="sortable" onclick="sortBy('version')" title="点击按版本排序">版本<span class="arrow" id="arrowVersion"></span></th><th class="sortable" onclick="sortBy('observed')" title="点击按公网地址排序">公网地址<span class="arrow" id="arrowObserved"></span></th><th class="sortable" onclick="sortBy('createdAt')" title="点击按加入时间排序">加入时间<span class="arrow" id="arrowCreatedAt"></span></th><th class="sortable" onclick="sortBy('lastSeen')" title="点击按最近在线排序">最近在线<span class="arrow" id="arrowLastSeen"></span></th><th class="sortable" onclick="sortBy('relay')" title="点击按中继配置排序">中继<span class="arrow" id="arrowRelay"></span></th><th style="width:210px">操作</th></tr></thead>
+        <table class="node-table">
+          <thead><tr><th style="width:36px"></th><th class="sortable" onclick="sortBy('status')" title="点击按状态排序">状态<span class="arrow" id="arrowStatus"></span></th><th class="sortable" onclick="sortBy('name')" title="点击按名称排序">名称<span class="arrow" id="arrowName"></span></th><th class="sortable" onclick="sortBy('ip')" title="点击按虚拟 IP 排序">虚拟 IP<span class="arrow" id="arrowIp"></span></th><th class="sortable" onclick="sortBy('segment')" title="点击按网段排序">网段<span class="arrow" id="arrowSegment"></span></th><th class="sortable" onclick="sortBy('platform')" title="点击按平台排序">平台<span class="arrow" id="arrowPlatform"></span></th><th class="sortable" onclick="sortBy('version')" title="点击按版本排序">版本<span class="arrow" id="arrowVersion"></span></th><th class="sortable" onclick="sortBy('observed')" title="点击按公网地址排序">公网地址<span class="arrow" id="arrowObserved"></span></th><th class="sortable" onclick="sortBy('createdAt')" title="点击按加入时间排序">加入时间<span class="arrow" id="arrowCreatedAt"></span></th><th class="sortable" onclick="sortBy('lastSeen')" title="点击按最近在线排序">最近在线<span class="arrow" id="arrowLastSeen"></span></th><th class="sortable" onclick="sortBy('relay')" title="点击按中继配置排序">中继<span class="arrow" id="arrowRelay"></span></th><th style="width:240px">操作</th></tr></thead>
           <tbody id="tb"></tbody>
         </table>
         </div>
