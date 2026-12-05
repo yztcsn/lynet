@@ -826,6 +826,16 @@ button:disabled{opacity:.35;cursor:default;box-shadow:none;background:rgba(34,21
 button.ghost{background:rgba(124,150,170,.08);border-color:#27465a;color:#9fc4d6}
 button.danger{border-color:#ff4d6d;background:rgba(255,77,109,.14);color:#ff8fa3}
 button.small{padding:3px 6px;font-size:11px;line-height:1.3;white-space:nowrap}
+.relay-pick{max-width:106px;padding:2px 7px;font-size:11px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.relay-mask{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(2,6,14,.72)}
+.relay-dialog{width:min(460px,100%);max-height:80vh;display:flex;flex-direction:column;background:linear-gradient(180deg,rgba(11,20,34,.99),rgba(7,13,25,.99));border:1px solid #22d3ee;border-radius:5px;box-shadow:0 0 30px rgba(34,211,238,.2)}
+.relay-dialog-head{padding:12px 14px;border-bottom:1px solid rgba(34,211,238,.18)}
+.relay-dialog-head h2{margin:0 0 4px;font-size:14px;color:#7df9ff;text-shadow:0 0 8px rgba(34,211,238,.5)}
+.relay-dialog-head div{font-size:11px;color:#6ea8c4;line-height:1.5}
+.relay-options{display:flex;flex-direction:column;gap:5px;padding:8px;overflow:auto}
+.relay-opt{width:100%;text-align:left;padding:7px 10px;font-size:12px;background:transparent;border:1px solid transparent;color:#b8dceb;white-space:normal;line-height:1.5}
+.relay-opt:hover,.relay-opt.sel{background:rgba(34,211,238,.14);border-color:#22d3ee;color:#7df9ff}
+.relay-dialog-foot{display:flex;justify-content:flex-end;padding:8px 12px;border-top:1px solid rgba(34,211,238,.18)}
 .msg{margin-top:8px;font-size:12px;color:#ff6b6b;min-height:16px}
 table{width:100%;min-width:1200px;border-collapse:collapse;font-size:12px}
 .table-wrap{overflow-x:auto;scrollbar-width:none;-ms-overflow-style:none}
@@ -1029,7 +1039,7 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
         <h1 style="font-size:15px">心跳服务器迁移</h1>
         <div class="sub" id="mgCurrent">当前未设置迁移目标</div>
         <label>新的心跳服务器（IP 或域名 + 端口；留端口则使用默认端口）</label>
-        <input id="mgServer" placeholder="例如 47.108.48.69:7788">
+        <input id="mgServer" placeholder="例如 203.0.113.100:7788">
         <div class="msg" id="mgMsg"></div>
         <div class="row" style="margin-top:8px">
           <button onclick="saveMgServer()">下发迁移指令</button>
@@ -1040,6 +1050,16 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
           若客户端暂时连不上原服务器，会自动访问 https://example.invalid/discovery1 获取可用的心跳服务器地址并完成同样的初始化流程。
         </div>
       </div>
+    </div>
+  </div>
+  <div id="relayModal" class="relay-mask hide">
+    <div class="relay-dialog" role="dialog" aria-modal="true" aria-labelledby="relayModalTitle">
+      <div class="relay-dialog-head">
+        <h2 id="relayModalTitle">设置中继</h2>
+        <div>其它节点与该节点无法直连时由谁转发</div>
+      </div>
+      <div class="relay-options" id="relayOptions"></div>
+      <div class="relay-dialog-foot"><button class="ghost small" onclick="closeRelayPicker()">取消</button></div>
     </div>
   </div>
   <div class="footer">
@@ -1073,7 +1093,7 @@ function loadMigration(){
     $('mgLock').classList.add('hide');$('mgPanel').classList.remove('hide');
     $('mgCurrent').textContent=d.server?('迁移目标 '+d.server+'（序号 '+d.seq+'）'):'当前未设置迁移目标，客户端继续使用自身配置的心跳服务器';
     if(d.server)$('mgServer').value=d.server;
-    else $('mgServer').placeholder='例如 47.108.48.69:'+(d.default_port||7788)
+    else $('mgServer').placeholder='例如 203.0.113.100:'+(d.default_port||7788)
   })
 }
 function doMgReauth(){
@@ -1340,29 +1360,18 @@ function renderRows(){
         '<td class="actions"></td>';
       var relayCell=tr.querySelector('.relay-cell');
       if(n.hasNode){
-        var sel=document.createElement('select');
-        sel.title='其它节点与该节点无法直连时由谁转发';
         var directId=window._directRelayId||'0000000000000000';
         var srvId=window._serverRelayId||'ffffffffffffffff';
-        var direct=document.createElement('option');direct.value=directId;direct.textContent='直连（禁用中继）';
-        if(n.relay===directId)direct.selected=true;sel.appendChild(direct);
-        var follow=document.createElement('option');follow.value='';follow.textContent='跟随默认';sel.appendChild(follow);
-        var srv=document.createElement('option');srv.value=srvId;srv.textContent='★ 服务器中继';sel.appendChild(srv);
-        (window._allNodes||[]).forEach(function(m){
-          if(m.id===n.id)return;
-          var o=document.createElement('option');o.value=m.id;o.textContent=m.name+' ('+m.ip+')';
-          sel.appendChild(o)
-        });
         var chosen=n.relay||'';
-        if(chosen===directId)sel.value=directId;
-        else if(chosen===srvId)sel.value=srvId;
-        else if(chosen&&(window._allNodes||[]).some(function(m){return m.id===chosen}))sel.value=chosen;
-        else sel.value='';
-        sel.onchange=function(){
-          if(sel.value==='')act('clearrelay',n.id,'');
-          else act('setrelay',n.id,sel.value)
-        };
-        relayCell.appendChild(sel)
+        if(chosen&&chosen!==directId&&chosen!==srvId&&
+           !(window._allNodes||[]).some(function(m){return m.id===chosen}))chosen='';
+        var pick=document.createElement('button');
+        pick.type='button';
+        pick.className='small ghost relay-pick';
+        pick.title=relayLabel(n,chosen);
+        pick.textContent=relayLabel(n,chosen)+' ▾';
+        pick.onclick=function(){openRelayPicker(n,chosen)};
+        relayCell.appendChild(pick)
       }else{relayCell.textContent='-'}
       var td=tr.lastElementChild;
       if(n.hasNode){
@@ -1510,6 +1519,52 @@ function deleteOffline(){
     alert('已清理 '+d.removed+' 台离线主机');load()
   })
 }
+function relayLabel(n,chosen){
+  var directId=window._directRelayId||'0000000000000000';
+  var srvId=window._serverRelayId||'ffffffffffffffff';
+  if(chosen===directId)return '直连（禁用中继）';
+  if(chosen===srvId)return '★ 服务器中继';
+  if(!chosen)return '跟随默认';
+  var peer=(window._allNodes||[]).filter(function(m){return m.id===chosen})[0];
+  return peer?(peer.name+' ('+peer.ip+')'):'指定节点'
+}
+function openRelayPicker(n,chosen){
+  var modal=$('relayModal');if(!modal)return;
+  $('relayModalTitle').textContent='设置 '+n.name+' 的中继';
+  var box=$('relayOptions');box.innerHTML='';
+  var directId=window._directRelayId||'0000000000000000';
+  var srvId=window._serverRelayId||'ffffffffffffffff';
+  var opts=[
+    {value:directId,label:'直连（禁用中继）'},
+    {value:'',label:'跟随默认'},
+    {value:srvId,label:'★ 服务器中继'}
+  ];
+  (window._allNodes||[]).forEach(function(m){
+    if(m.id!==n.id)opts.push({value:m.id,label:m.name+' ('+m.ip+')'})
+  });
+  opts.forEach(function(o){
+    var b=document.createElement('button');
+    b.type='button';
+    b.className='relay-opt small'+(o.value===chosen?' sel':'');
+    b.textContent=o.label;
+    b.onclick=function(){
+      closeRelayPicker();
+      if(o.value==='')act('clearrelay',n.id,'');
+      else act('setrelay',n.id,o.value)
+    };
+    box.appendChild(b)
+  });
+  modal.classList.remove('hide')
+}
+function closeRelayPicker(){
+  var modal=$('relayModal');if(modal)modal.classList.add('hide')
+}
+$('relayModal').addEventListener('click',function(e){
+  if(e.target===this)closeRelayPicker()
+});
+document.addEventListener('keydown',function(e){
+  if(e.key==='Escape')closeRelayPicker()
+});
 function btn(text,fn,cls){
   var b=document.createElement('button');
   b.className='small '+(cls||'ghost');b.textContent=text;
@@ -1524,7 +1579,7 @@ function act(action,id,value){
 boot()
 // Auto refresh: node state turns offline within 30s after uninstall/disconnect.
 // Never rebuild the table while the user is operating a control, otherwise an
-// open relay dropdown or a half-finished button click is lost mid-action.
+// open relay picker or a half-finished button click is lost mid-action.
 var loading=false,uiBusy=false;
 function isFormControl(el){return !!(el&&/^(SELECT|INPUT|BUTTON|TEXTAREA)$/.test(el.tagName))}
 document.addEventListener('mousedown',function(e){
@@ -1543,6 +1598,8 @@ document.addEventListener('focusout',function(e){
 });
 setInterval(function(){
   if(document.hidden||loading||uiBusy)return;
+  var modal=$('relayModal');
+  if(modal&&!modal.classList.contains('hide'))return;
   if(isFormControl(document.activeElement))return;
   if(!$('app')||$('app').classList.contains('hide'))return;
   loading=true;
