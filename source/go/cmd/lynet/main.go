@@ -329,18 +329,22 @@ func liveStatuses(path string) []node.Status {
 	if list, err := cli.Statuses(); err == nil && len(list) > 0 {
 		return list
 	}
-	if st, err := cli.Status(); err == nil && st != nil && st.VirtualIP != "" {
-		return []node.Status{*st}
-	}
+	// Control channel unavailable (e.g. legacy single-node process, or a
+	// crashed/restarting control listener): scan every on-disk status file so
+	// ALL joined links are represented, not just the primary one.
 	c := loadCfg(path)
 	dir := cfg.DefaultDataDir()
 	if c != nil {
 		dir = c.DataDir
 	}
 	var out []node.Status
-	paths := []string{filepath.Join(dir, "status.json")}
-	matches, _ := filepath.Glob(filepath.Join(dir, "links", "*", "status.json"))
-	paths = append(paths, matches...)
+	// Multi-link layout: each joined link has its own status file under links/.
+	// Only fall back to the legacy single-link data_dir/status.json when there
+	// are no per-link files — otherwise that stale file shows a duplicate link.
+	paths, _ := filepath.Glob(filepath.Join(dir, "links", "*", "status.json"))
+	if len(paths) == 0 {
+		paths = []string{filepath.Join(dir, "status.json")}
+	}
 	for _, p := range paths {
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -350,6 +354,13 @@ func liveStatuses(path string) []node.Status {
 		if json.Unmarshal(b, &st) == nil && (st.VirtualIP != "" || st.Name != "") {
 			out = append(out, st)
 		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	// Last resort: legacy single-node control endpoint only.
+	if st, err := cli.Status(); err == nil && st != nil && st.VirtualIP != "" {
+		return []node.Status{*st}
 	}
 	return out
 }
@@ -411,22 +422,31 @@ func printPeers(path string) {
 }
 
 func printIP(path string) {
-	st := liveStatus(path)
-	if st == nil || st.VirtualIP == "" {
-		c := loadCfg(path)
-		if c != nil {
-			if b, err := os.ReadFile(filepath.Join(c.DataDir, "status.json")); err == nil {
-				var s node.Status
-				if json.Unmarshal(b, &s) == nil && s.VirtualIP != "" {
-					fmt.Println(s.VirtualIP)
-					return
+	// Every joined link has its own virtual IP. Print all of them (deduplicated),
+	// one per line; single-link installs keep the original one-line output.
+	list := liveStatuses(path)
+	var ips []string
+	for _, st := range list {
+		if st.VirtualIP != "" {
+			dup := false
+			for _, x := range ips {
+				if x == st.VirtualIP {
+					dup = true
+					break
 				}
 			}
+			if !dup {
+				ips = append(ips, st.VirtualIP)
+			}
 		}
+	}
+	if len(ips) == 0 {
 		fmt.Fprintln(os.Stderr, "暂无虚拟 IP（节点未启动或尚未注册）")
 		os.Exit(1)
 	}
-	fmt.Println(st.VirtualIP)
+	for _, ip := range ips {
+		fmt.Println(ip)
+	}
 }
 
 // askReplace 在遇到本地重复网段时询问用户：退出冲突网段，还是更换名称。
