@@ -15,7 +15,6 @@
 
 | 项目 | 架构与控制面 | 业务数据是否经过服务器 | 加密方式 | 自建服务端 | 支持平台 | 免费额度 / 授权 | 更适合 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **lynet** | 中心化心跳服务端 + P2P 数据面；服务端仅交换地址与打洞信令 | **否**。打洞失败即不通，无中继兜底 | 可选 AES-GCM / fast 模式；`raw_mode` 下为明文（性能优先） | 支持，提供 Linux amd64/arm64 一键安装包 | Linux、Windows（C++ / Go 无界面） | 源码公开；README 按「现状」提供，仓库未见明确 LICENSE | 想完全掌控控制面、只接受直连、脚本一键装机 |
 | **Tailscale** | 控制面 + DERP 信令/中继，数据面为 WireGuard | 直连优先；直连不可用时可降级为 **DERP 中继**（流量仍为 WireGuard 加密，服务端无法解密） | WireGuard 端到端 | 官方为 SaaS；自建控制面通常借助 Headscale 等第三方项目 | Windows/macOS/Linux/iOS/Android 等 | 个人版免费（约 6 用户）；Standard 约 $8/用户/月、Premium 约 $18/用户/月 | 账号体系、ACL、跨云、移动客户端、需要中继兜底 |
 | **ZeroTier** | 全球根服务器 + 网络控制器，偏 SD-WAN | 端到端加密；根服务器负责发现与认证 | 256 位端到端加密 | 支持自托管根服务器（偏企业 / 高合规场景） | Windows/macOS/Linux/iOS/Android 等 | 个人版免费 10 设备 / 1 网络（非商用），商用按设备计费 | 多虚拟网络、SD-WAN、移动端接入 |
 | **WireGuard** | 只是 VPN 协议与内核实现，**没有控制面** | 不经过任何中心服务器；端点需自行配置 | WireGuard 加密 | 本身无需服务端，但密钥分发、端点发现、NAT 打洞都要自己解决 | Linux/Windows/macOS/Android/iOS | 内核组件 GPLv2，其他组件 MIT / BSD / Apache 2.0 / GPL | 追求极致性能与可控性、愿意手写配置 |
@@ -61,7 +60,6 @@ lynet 支持 AES-GCM 与 fast 模式，但当 `raw_mode` 开启且双方协商�
 
 ### 4. 平台覆盖
 
-lynet 目前只覆盖 **Linux（amd64/arm64）与 Windows（C++/Go 无界面版）**，没有 macOS、Android、iOS 客户端。如果你需要手机接入，Tailscale、ZeroTier、WireGuard、EasyTier 更合适（EasyTier 可通过 WireGuard 网关让移动端接入）。
 
 ### 5. 运维与可观测性
 
