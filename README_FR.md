@@ -16,7 +16,7 @@
 > - **Surveillance du processus** : le package Windows utilise « au démarrage + toutes les 5 minutes » avec `IgnoreNew`, récupération en 5 minutes ; Linux systemd `Restart=always`.
 > - **Appariement bidirectionnel** : les deux côtés percent en même temps, extrémités prflx de type ICE, prédiction ±64, canal IPv6 ; le « journal d'appariement » montre le chemin de chaque paire.
 >
-> Téléchargements : `client/` (Windows C++ / Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.29.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.29).
+> Téléchargements : `client/` (Windows Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.29.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.29).
 
 lynet est un outil de **réseau local virtuel inter-sites avec priorité au direct**. Il utilise une carte TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds privilégient les connexions UDP directes. En cas d'échec, un relais client ou serveur peut être choisi dans l'administration ; le chiffrement de bout en bout s'applique toujours.
 
@@ -32,7 +32,7 @@ Par défaut, le serveur public joue le rôle de « serveur de heartbeat / coordi
 - **Chiffrement de bout en bout** : paire de clés statiques X25519 + clés de session HKDF-SHA256 + authentification des paquets AES-256-GCM ; mode de chiffrement intégral optionnel.
 - **Perçage NAT automatique** : les adresses privées sont privilégiées pour les nœuds derrière le même NAT, avec reconnexion via les adresses publiques, maintien en vie bidirectionnel et re-perçage automatique en cas d'échec.
 - **Interface d'administration Web** (serveur auto-hébergé) : renommer les nœuds, modifier les IP, désactiver/supprimer des nœuds et choisir le relais ; métadonnées uniquement, impossible de déchiffrer le trafic.
-- **Multiplateforme** : Linux (amd64 / arm64), Windows (version C++ / version Go sans interface).
+- **Multiplateforme** : Linux (amd64 / arm64), Windows (version Go sans interface).
 - **Déploiement en un seul fichier** : le serveur et le client sont des exécutables uniques, sans dépendance d'exécution tierce.
 - **Surveillance du processus** : le paquet Windows enregistre le démarrage au boot ainsi qu'une tâche de surveillance toutes les 5 minutes ; si le processus se termine de façon inattendue, il est relancé automatiquement. Sous Linux, c'est `Restart=always` de systemd qui s'en charge.
 
@@ -46,7 +46,6 @@ Par défaut, le serveur public joue le rôle de « serveur de heartbeat / coordi
 
 Installez le client sur chaque machine à interconnecter (les méthodes d'installation pour Windows et Linux sont décrites dans cette section) :
 
-1. Téléchargez l'intégralité du répertoire `client/windows-go-headless/` (version sans interface), `client/windows-cpp/` (version C++) ou `client/linux/` (Linux) depuis ce dépôt ;
 2. Faites un clic droit sur `install.bat` → **Exécuter en tant qu'administrateur** ;
 3. L'adresse du serveur `47.108.48.69:7788` est intégrée au script ; celui-ci récupère automatiquement le secret réseau auprès du serveur, génère la configuration du nœud, crée une carte réseau virtuelle nommée `lynet`, lui attribue une adresse `10.88.x.y`, puis enregistre un démarrage automatique au boot.
 
@@ -78,14 +77,13 @@ Lorsque la colonne « Connexion directe » de `peers` indique « oui », le tunn
 
 ### Client Windows
 
-Ce dépôt fournit deux versions préconfigurées ; **pour les deux, il suffit de modifier la ligne SERVER dans `install.bat`, puis de double-cliquer pour installer** :
+Ce dépôt fournit une version préconfigurée ; **il suffit de modifier la ligne SERVER dans `install.bat`, puis de double-cliquer pour installer** :
 
 | Répertoire | Version | Démarrage automatique | Interface |
 | --- | --- | --- | --- |
 | `client/windows-go-headless/` | Go, sans interface (recommandé pour les déploiements de masse) | Tâche planifiée SYSTEM au démarrage (session 0) | Aucune fenêtre, aucune icône dans la barre des tâches |
-| `client/windows-cpp/` | C++, consommation CPU réduite | Tâche planifiée SYSTEM au démarrage | Aucune icône dans la barre des tâches |
 
-Les deux versions :
+Cette version :
 - récupèrent automatiquement le secret réseau depuis `http://<SERVER>/api/join` (si `open_join` est désactivé sur le serveur, indiquez-le avec `-Secret` dans `install.ps1`) ;
 - utilisent le nom de l'ordinateur comme nom de nœud, créent une carte réseau virtuelle `lynet` (Wintun, MTU 1400) ;
 - autorisent le programme / UDP 7789 / ICMP en entrée et classent la carte comme réseau privé ;
@@ -233,7 +231,7 @@ Les connexions directes déjà établies ne sont pas affectées (les données ne
 github_release/
 ├── README.md / README_EN.md / README_RU.md / README_JA.md / README_FR.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # 同类软件对比
-├── source/                         # 完整源码（C++ / Go，已去除公网服务器 IP）
+├── source/                         # code source complet (Go, IP du serveur supprimée)
 ├── server/linux/                   # 自建服务端（可选）
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64
@@ -241,7 +239,6 @@ github_release/
 │   └── uninstall.sh
 └── client/
     ├── linux/                      # Linux 客户端（amd64 / arm64 + 安装脚本）
-    ├── windows-cpp/                # C++ 客户端（预配置 SERVER）
     └── windows-go-headless/        # Go 无界面客户端（预配置 SERVER）
 ```
 
