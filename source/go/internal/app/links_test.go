@@ -1,7 +1,9 @@
 package app
 
 import (
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"lynet/internal/cfg"
@@ -43,5 +45,41 @@ func TestDerivedIdentity(t *testing.T) {
 func TestSanitizeID(t *testing.T) {
 	if got := sanitizeID("ab:/cd_12"); got != "ab__cd_12" {
 		t.Fatalf("unexpected sanitized id: %s", got)
+	}
+}
+
+func TestFindJoinTargetAcrossServers(t *testing.T) {
+	m := &Manager{}
+	links := []Link{
+		{Server: "1.1.1.1:7788", Secret: "s1"},
+		{Server: "1.1.1.1:7788", Secret: "s1"},
+		{Server: "2.2.2.2:7788", Secret: "s2"},
+	}
+	calls := 0
+	target, err := m.findJoinTarget(links, "office", func(server, secret, name string) (string, error) {
+		calls++
+		if server == "1.1.1.1:7788" {
+			return "", errors.New("网段名称不存在")
+		}
+		if server != "2.2.2.2:7788" || secret != "s2" || name != "office" {
+			t.Fatalf("unexpected resolve args: %s %s %s", server, secret, name)
+		}
+		return "10.77.0.0/16", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.Server != "2.2.2.2:7788" || target.Secret != "s2" || target.CIDR != "10.77.0.0/16" {
+		t.Fatalf("wrong target: %#v", target)
+	}
+	if calls != 2 {
+		t.Fatalf("同一服务器应只查询一次，实际 %d 次", calls)
+	}
+
+	_, err = m.findJoinTarget(links, "missing", func(server, secret, name string) (string, error) {
+		return "", errors.New("网段名称不存在")
+	})
+	if err == nil || !strings.Contains(err.Error(), "所有心跳服务器") {
+		t.Fatalf("找不到网段时应汇总错误: %v", err)
 	}
 }
