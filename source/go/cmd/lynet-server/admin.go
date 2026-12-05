@@ -666,6 +666,22 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		}
 		delete(s.st.Denied, id)
 		s.lg.Printf("管理端：恢复客户端 %s 的入网资格", id)
+	case "deletedenied":
+		var ids []string
+		if err := json.Unmarshal([]byte(value), &ids); err != nil || len(ids) == 0 {
+			return fmt.Errorf("批量删除记录参数错误")
+		}
+		removed := 0
+		for _, deniedID := range ids {
+			if _, ok := s.st.Denied[deniedID]; ok {
+				delete(s.st.Denied, deniedID)
+				removed++
+			}
+		}
+		if removed == 0 {
+			return fmt.Errorf("所选记录不存在")
+		}
+		s.lg.Printf("管理端：批量删除 %d 条拒绝记录", removed)
 	case "releaseip":
 		// 显式释放租约；节点若在线，下一次心跳会重新分配地址。
 		// 节点可能已被删除（孤儿租约），ns 为 nil 时不能取 ns.Name。
@@ -719,7 +735,18 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		s.bumpRelayEpochLocked()
 		s.lg.Printf("管理端：默认服务器中继 = %v", s.st.DefaultServerRelay)
 	case "createsegment":
-		seg, err := s.createSegmentLocked(value)
+		name, mid := value, -1
+		if strings.HasPrefix(strings.TrimSpace(value), "{") {
+			var spec struct {
+				Name string `json:"name"`
+				Mid  int    `json:"mid"`
+			}
+			if err := json.Unmarshal([]byte(value), &spec); err != nil {
+				return fmt.Errorf("创建网段参数错误：%w", err)
+			}
+			name, mid = spec.Name, spec.Mid
+		}
+		seg, err := s.createSegmentLockedAt(name, mid)
 		if err != nil {
 			return err
 		}
@@ -801,7 +828,8 @@ button.danger{border-color:#ff4d6d;background:rgba(255,77,109,.14);color:#ff8fa3
 button.small{padding:3px 6px;font-size:11px;line-height:1.3;white-space:nowrap}
 .msg{margin-top:8px;font-size:12px;color:#ff6b6b;min-height:16px}
 table{width:100%;min-width:1200px;border-collapse:collapse;font-size:12px}
-.table-wrap{overflow-x:auto}
+.table-wrap{overflow-x:auto;scrollbar-width:none;-ms-overflow-style:none}
+.table-wrap::-webkit-scrollbar{display:none}
 th,td{text-align:left;padding:5px 6px;border-bottom:1px solid rgba(34,211,238,.12);vertical-align:middle;white-space:nowrap}
 th{color:#6ea8c4;font-weight:500;font-size:11px;letter-spacing:.5px;background:rgba(34,211,238,.04)}
 tbody tr:hover{background:rgba(34,211,238,.06)}
@@ -815,7 +843,7 @@ th.sortable .arrow{color:#c89bff;margin-left:3px;text-shadow:0 0 8px rgba(168,85
 .bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
 .row{display:flex;gap:6px;flex-wrap:nowrap}
 .mono{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#79c9dd}
-.hide{display:none}
+.hide{display:none!important}
 input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
 .section-title{font-size:13px;color:#7df9ff;margin:14px 0 8px;font-weight:500;text-shadow:0 0 8px rgba(34,211,238,.4)}
 .count{color:#22d3ee}
@@ -832,6 +860,20 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
 .log-note{color:#6ea8c4;margin-left:8px}
 .linkbtn{border:0;background:transparent;padding:0;color:#7df9ff;text-shadow:0 0 8px rgba(34,211,238,.45);text-align:left;font-size:12px}
 .linkbtn:hover{background:transparent;box-shadow:none;text-decoration:underline}
+.seg-grid{display:grid;grid-template-columns:minmax(280px,340px) minmax(0,860px);gap:10px;align-items:start;justify-content:start}
+.seg-side{display:flex;flex-direction:column;gap:10px;min-width:0}
+.seg-table-card{padding:10px 12px;min-width:0}
+.seg-table-card table{min-width:620px}
+.seg-table-card th:nth-child(1),.seg-table-card td:nth-child(1){width:52px}
+.seg-table-card th:nth-child(2),.seg-table-card td:nth-child(2){width:118px}
+.seg-table-card th:nth-child(4),.seg-table-card td:nth-child(4){width:86px}
+.seg-table-card th:nth-child(5),.seg-table-card td:nth-child(5){width:58px}
+.seg-table-card th:nth-child(6),.seg-table-card td:nth-child(6){width:180px}
+.seg-table-card td:nth-child(3){white-space:normal;word-break:break-word;min-width:110px}
+.seg-table-card .actions{flex-wrap:nowrap;white-space:nowrap;gap:3px}
+.seg-table-card .seg-head{display:flex;align-items:center;gap:8px;margin:0 0 8px;flex-wrap:wrap}
+.seg-table-card .seg-head h1{margin:0}
+@media(max-width:900px){.seg-grid{grid-template-columns:1fr}.seg-side{order:2}}
 </style></head>
 <body>
 <div class="wrap">
@@ -872,7 +914,7 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
       <button class="tab" id="tabBtnMigration" onclick="switchTab('migration')">服务器迁移</button>
     </div>
     <div id="viewNodes">
-      <div class="card table-wrap" style="padding:6px 10px">
+      <div class="card" style="padding:6px 10px">
         <div class="bar-actions" style="margin:4px 0;flex-wrap:wrap;row-gap:6px">
           <label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allNode" onchange="toggleAll(this.checked)"> 全选本页</label>
           <button class="danger small" onclick="releaseSelected()">批量释放选中 IP</button>
@@ -886,10 +928,12 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
           <span class="sub" style="margin:0" id="defaultRelayHint">开启后，无法直连且未单独指定客户端中继的节点对将经服务器转发</span>
         </div>
         <div class="bar-actions hide" id="segFilterBar" style="margin:4px 0 8px"><span class="tag">当前只看网段：<b id="segFilterName"></b></span><button class="ghost small" onclick="clearSegmentFilter()">显示全部网段</button></div>
+        <div class="table-wrap">
         <table>
           <thead><tr><th style="width:36px"></th><th class="sortable" onclick="sortBy('status')" title="点击按状态排序">状态<span class="arrow" id="arrowStatus"></span></th><th class="sortable" onclick="sortBy('name')" title="点击按名称排序">名称<span class="arrow" id="arrowName"></span></th><th class="sortable" onclick="sortBy('ip')" title="点击按虚拟 IP 排序">虚拟 IP<span class="arrow" id="arrowIp"></span></th><th class="sortable" onclick="sortBy('segment')" title="点击按网段排序">网段<span class="arrow" id="arrowSegment"></span></th><th class="sortable" onclick="sortBy('platform')" title="点击按平台排序">平台<span class="arrow" id="arrowPlatform"></span></th><th class="sortable" onclick="sortBy('version')" title="点击按版本排序">版本<span class="arrow" id="arrowVersion"></span></th><th class="sortable" onclick="sortBy('observed')" title="点击按公网地址排序">公网地址<span class="arrow" id="arrowObserved"></span></th><th class="sortable" onclick="sortBy('createdAt')" title="点击按加入时间排序">加入时间<span class="arrow" id="arrowCreatedAt"></span></th><th class="sortable" onclick="sortBy('lastSeen')" title="点击按最近在线排序">最近在线<span class="arrow" id="arrowLastSeen"></span></th><th class="sortable" onclick="sortBy('relay')" title="点击按中继配置排序">中继<span class="arrow" id="arrowRelay"></span></th><th style="width:210px">操作</th></tr></thead>
           <tbody id="tb"></tbody>
         </table>
+        </div>
         <div class="bar-actions" id="pager" style="justify-content:flex-end;margin-top:8px;gap:6px">
           <button class="ghost small" id="pageFirst" onclick="gotoPage(1)">首页</button>
           <button class="ghost small" id="pagePrev" onclick="gotoPage((window._page||1)-1)">上一页</button>
@@ -903,25 +947,33 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
       服务器侧的转发授权每个数据包都重新检查，所以「取消中继 / 设为直连」对尚未升级的旧客户端也能<b>立即生效</b>；客户端侧还会收到中继配置版本号，下一次心跳（约 10 秒）清掉旧的中继学习缓存。</div>
     </div>
     <div id="viewSegments" class="hide">
-      <div class="card" style="max-width:760px">
-        <h1 style="font-size:15px">创建网段</h1>
-        <div class="sub">最多创建 255 个 10.0.0.0/16 ~ 10.254.0.0/16 网段，各网段互不相通。创建时必须输入网段名称，名称仅管理员可见，客户端需知道名称才能使用 lynet join 加入。点击下表中的「加入名称」可只查看该网段下的主机。</div>
-        <label>网段名称（客户端加入时需要输入）</label>
-        <input id="segNewName" placeholder="例如 office-shanghai" maxlength="64">
-        <div class="msg" id="segMsg"></div>
-        <div class="row" style="margin-top:8px"><button onclick="createSegment()">创建网段</button></div>
-      </div>
-      <div class="card table-wrap" style="padding:6px 10px;margin-top:10px">
-        <div class="bar-actions" style="margin:4px 0"><span class="tag" id="segCount">0 个网段</span><button class="ghost small" onclick="loadSegments()">刷新</button></div>
-        <table>
-          <thead><tr><th>ID</th><th>虚拟网段</th><th>加入名称</th><th>在线客户端</th><th>默认</th><th style="width:180px">操作</th></tr></thead>
-          <tbody id="segRows"></tbody>
-        </table>
-      </div>
-      <div class="card" style="margin-top:10px;max-width:760px">
-        <h1 style="font-size:15px">已删除的客户端</h1>
-        <div class="sub">被删除的客户端不再允许申请网段。恢复后可按原身份重新加入。</div>
-        <div id="deniedRows" class="sub">暂无</div>
+      <div class="seg-grid">
+        <div class="seg-side">
+          <div class="card">
+            <h1 style="font-size:15px">创建网段</h1>
+            <div class="sub">最多 255 个 10.0.0.0/16 ~ 10.254.0.0/16 网段，彼此隔离。可指定中间段号（0-254），留空则自动分配；客户端需知道加入名称才能用 lynet join 加入。</div>
+            <label>网段号（10.x.0.0/16 中的 x，0-254，留空自动分配）</label>
+            <input id="segNewMid" type="number" min="0" max="254" step="1" placeholder="留空自动分配，例如 88">
+            <label>网段名称（客户端加入时需要输入）</label>
+            <input id="segNewName" placeholder="例如 office-shanghai" maxlength="64">
+            <div class="msg" id="segMsg"></div>
+            <div class="row" style="margin-top:8px"><button onclick="createSegment()">创建网段</button></div>
+          </div>
+          <div class="card">
+            <h1 style="font-size:15px">已删除的客户端</h1>
+            <div class="sub">被删除的客户端不再允许申请网段。恢复后可按原身份重新加入。</div>
+            <div class="bar-actions" style="margin:6px 0"><label style="margin:0;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="allDenied" onchange="toggleDenied(this.checked)"> 全选</label><button class="danger small" onclick="deleteDeniedSelected()">批量删除记录</button></div>
+            <div id="deniedRows" class="sub">暂无</div>
+          </div>
+        </div>
+        <div class="card table-wrap seg-table-card">
+          <div class="seg-head"><h1 style="font-size:15px">网段列表</h1><span class="tag" id="segCount">0 个网段</span><button class="ghost small" onclick="loadSegments()">刷新</button></div>
+          <div class="sub">点击「加入名称」可只查看该网段下的主机。</div>
+          <table>
+            <thead><tr><th>ID</th><th>虚拟网段</th><th>加入名称</th><th>在线客户端</th><th>默认</th><th>操作</th></tr></thead>
+            <tbody id="segRows"></tbody>
+          </table>
+        </div>
       </div>
     </div>
     <div id="viewPunch" class="hide">
@@ -1233,6 +1285,7 @@ function renderRows(){
     var all=visibleRows(),total=all.length,pages=Math.max(1,Math.ceil(total/PAGE_SIZE));
     window._pages=pages;
     window._page=Math.max(1,Math.min(pages,window._page||1));
+    if($('pager'))$('pager').classList.toggle('hide',pages<=1);
     if($('pageInfo'))$('pageInfo').textContent=total+' 台 · 第 '+window._page+'/'+pages+' 页（每页 '+PAGE_SIZE+' 台）';
     ['pageFirst','pagePrev'].forEach(function(id){var b=$(id);if(b)b.disabled=window._page<=1});
     ['pageNext','pageLast'].forEach(function(id){var b=$(id);if(b)b.disabled=window._page>=pages});
@@ -1370,8 +1423,9 @@ function loadSegments(){
       tb.appendChild(tr)
     });
     var box=$('deniedRows'),list=d.denied||[];
+    if($('allDenied'))$('allDenied').checked=false;
     box.innerHTML=list.length?list.map(function(x){
-      return '<div class="log-line"><span class="mono">'+esc(x.id)+'</span> <span class="log-note">'+esc(x.at)+'</span> '+
+      return '<div class="log-line"><input type="checkbox" class="denied-chk" value="'+esc(x.id)+'"> <span class="mono">'+esc(x.id)+'</span> <span class="log-note">'+esc(x.at)+'</span> '+
         '<button class="small ghost" onclick="restoreNode(\''+esc(x.id)+'\')">恢复入网</button></div>'
     }).join(''):'暂无'
   })
@@ -1381,13 +1435,27 @@ function restoreNode(id){
     if(d.error){alert(d.error);return}loadSegments();load()
   })
 }
+function toggleDenied(checked){document.querySelectorAll('.denied-chk').forEach(function(c){c.checked=checked})}
+function deleteDeniedSelected(){
+  var ids=[];document.querySelectorAll('.denied-chk').forEach(function(c){if(c.checked)ids.push(c.value)});
+  if(!ids.length){alert('请先勾选要删除的记录');return}
+  if(!confirm('确认删除选中的 '+ids.length+' 条记录？被删除的客户端将可以重新申请网段。'))return;
+  api('/api/admin/action',{action:'deletedenied',value:JSON.stringify(ids)}).then(function(d){
+    if(d.error){alert(d.error);return}loadSegments()
+  })
+}
 function createSegment(){
-  var v=$('segNewName').value.trim();
+  var v=$('segNewName').value.trim(), raw=$('segNewMid').value.trim();
   $('segMsg').style.color='';$('segMsg').textContent='';
   if(!v){$('segMsg').textContent='请输入网段名称';return}
-  api('/api/admin/action',{action:'createsegment',value:v}).then(function(d){
+  var mid=-1;
+  if(raw!==''){
+    mid=Number(raw);
+    if(!Number.isInteger(mid)||mid<0||mid>254){$('segMsg').textContent='网段号必须是 0-254 的整数';return}
+  }
+  api('/api/admin/action',{action:'createsegment',value:JSON.stringify({name:v,mid:mid})}).then(function(d){
     if(d.error){$('segMsg').style.color='#ff6b6b';$('segMsg').textContent=d.error;return}
-    $('segNewName').value='';$('segMsg').style.color='#31c48d';$('segMsg').textContent='网段已创建';
+    $('segNewName').value='';$('segNewMid').value='';$('segMsg').style.color='#31c48d';$('segMsg').textContent='网段已创建';
     loadSegments();load()
   })
 }
