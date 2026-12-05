@@ -8,6 +8,10 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
+| 详细使用手册 | 中文 | English | Русский | 日本語 | Français |
+| --- | --- | --- | --- | --- | --- |
+| [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
+
 > ## 🆕 最新版本 v1.0.34：完整中继体系 + 双向撮合
 >
 > - **四种连通方式**：默认直连；打不通时在管理页选「客户端中继」（任意在线节点转发）或「★ 服务器中继」（服务端纯转发信封，不解密）；也可打开全局「默认服务器中继」开关自动兜底。优先级：直连 > 显式客户端中继 > 显式服务器中继 > 默认开关。
