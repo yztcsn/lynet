@@ -1,5 +1,7 @@
 # lynet 虚拟局域网组 异地组网
 
+> 🏠 **软件主页**：[https://lynet.1yz.me](https://lynet.1yz.me) · **GitHub**：[github.com/yztcsn/lynet](https://github.com/yztcsn/lynet) · **作者**：yztcsn
+>
 > 支持自行部署服务端（也可用作者心跳服务器即装即用）、无需配置端口映射 —— 装好客户端就能像在同一个机房一样互相 `ping` / `ssh` / 访问任意端口。连通方式：默认直连，打不通时可选客户端中继 / 服务器中继 / 默认服务器中继兜底。
 >
 > English: [README_EN.md](README_EN.md) · Русский: [README_RU.md](README_RU.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
@@ -12,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 链接 | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 最新版本 v1.0.39：完整中继体系 + 双向撮合
+> ## 🆕 最新版本 v1.0.40：完整中继体系 + 双向撮合
 >
 > - **四种连通方式**：默认直连；打不通时在管理页选「客户端中继」（任意在线节点转发）或「★ 服务器中继」（服务端纯转发信封，不解密）；也可打开全局「默认服务器中继」开关自动兜底。优先级：直连 > 显式客户端中继 > 显式服务器中继 > 默认开关。
 > - **取消即断**：管理页把中继改回「直连」后，服务端立即丢弃残留中继包，不再依赖客户端心跳或缓存过期（服务端逻辑）。
@@ -20,7 +22,7 @@
 > - **进程守护**：Windows 一键包「开机启动 + 每 5 分钟重复」双触发 + `IgnoreNew`，异常退出最多 5 分钟自动恢复；Linux systemd `Restart=always`。
 > - **双向撮合**：双方同时打洞、ICE 式 prflx 端点回传、端口预测 ±64、IPv6 辅助直连，管理页「双向撮合日志」可查看每对节点的打通路径。
 >
-> 下载：`client/`（Windows Go-headless、Linux）、`installers/`（一键包）、`lynet-android-v1.0.39.apk`（已签名）。详见 [Release 说明](https://github.com/yztcsn/lynet/releases/tag/v1.0.39)。
+> 下载：`client/`（Windows Go-headless、Linux）、`installers/`（一键包）、`lynet-android-v1.0.40.apk`（已签名）。详见 [Release 说明](https://github.com/yztcsn/lynet/releases/tag/v1.0.40)。
 
 lynet 是一个**直连优先的异地虚拟局域网**工具。它用 TUN 虚拟网卡把分散在各处的机器放进同一个网段（`10.88.0.0/16`），节点之间优先直接建立 UDP 连接；直连不通时可在管理页选择客户端中继或服务器中继，端到端加密始终有效。
 
@@ -169,7 +171,7 @@ Web 管理后台可以重命名节点、改虚拟 IP、禁用/删除节点，并
 3. **★ 服务器中继**：两端都是对称 NAT / CGNAT、找不到可用客户端中继时选用。服务端按 `LYR`/`LYF` 信封纯转发，不解密，端到端 AES-256-GCM 保持。
 4. **默认服务器中继**：全局开关，直连失败且无显式中继时自动兜底。
 
-把中继改回「直连」后，服务端**立即**丢弃残留中继包（v1.0.39+），不再依赖客户端心跳或缓存过期。
+把中继改回「直连」后，服务端**立即**丢弃残留中继包（v1.0.40+），不再依赖客户端心跳或缓存过期。
 
 ### 让客户端连你的服务器
 
