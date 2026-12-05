@@ -2,7 +2,7 @@
 
 > 🏠 **Homepage**: [https://lynet.1yz.me](https://lynet.1yz.me) · **GitHub**: [github.com/yztcsn/lynet](https://github.com/yztcsn/lynet) · **Author**: yztcsn
 >
-> Self-hosted server supported (or use the author's heartbeat server out of the box). No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack. Connectivity: direct by default; when blocked, choose a client relay / server relay / default server relay fallback in the admin page.
+> Self-hosted server supported (or the author's heartbeat server, ready out of the box), no port forwarding needed - install the client and machines `ping` / `ssh` / reach any port as if in the same rack. **Three core strengths**: engineering-grade NAT traversal (parallel candidates + simultaneous punching + ±64 port prediction, high direct-connect rate across common NATs), multi-tier relay fallback (only when needed, never decrypted), and multiple heartbeat servers + 255 isolated segments (any topology, join by name).
 >
 > 中文: [README.md](README.md) · Русский: [README_RU.md](README_RU.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
 
@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- |
 | Links | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 What's new in v1.0.43: complete relay system + bidirectional matchmaking
+> ## 🆕 What's new in v1.0.43: NAT traversal engine + relay fallback + multi-server & multi-segment
 >
 > - **Four connectivity modes**: direct by default; when blocked, pick a "client relay" (any online peer forwards) or "★ Server relay" (the server blindly forwards envelopes) in the admin page, or enable the global "Default server relay" switch as a fallback. Priority: direct > explicit client relay > explicit server relay > default switch.
 > - **Cut off immediately**: once "Direct" is selected in the admin page, the server drops leftover relay packets at once — no waiting for client heartbeats or cache expiry (server logic).
@@ -27,6 +27,38 @@
 lynet is a **direct-first virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers prefer direct UDP connections. When direct fails, a client or server relay can be selected in the admin page; end-to-end encryption always applies.
 
 By default the public server is only a **signaling / heartbeat server**: node registration, virtual IP allocation, address exchange, NAT hole-punching and relay configuration delivery — it **never touches your traffic**. When punching fails, the administrator can select a client relay or a server relay in the Web admin page. Even with a server relay, the server only **blindly forwards `LYR`/`LYF` envelopes without decrypting them**; end-to-end AES-256-GCM stays between the peers, so the server sees no plaintext.
+
+## Three Core Strengths
+
+lynet's edge comes down to three things: **it punches through** (P2P direct), **it falls back safely** (relay), and **it fits any topology** (multiple servers + multiple segments).
+
+### 1. Engineering-grade NAT traversal - direct first, high success rate
+
+- **Parallel candidates**: local interface addresses, the server's STUN-style observed public address, and peer-reflexive addresses reported back by peers - no single-address dependency.
+- **Simultaneous bidirectional punching**: both sides send UDP packets to each other's candidates at the same time (ICE-style symmetric open), covering home routers and enterprise NATs.
+- **±64 port prediction**: guesses incrementing / decrementing mappings of symmetric NATs, greatly widening the range of punchable NAT combinations.
+- **Endpoint scoring**: candidates are ranked by real packet RTT and success rate; the active path is only taken over by real data / PONG. Dead candidates are downgraded after a 6s timeout with a 30s cooldown.
+- **Re-punch on staleness**: if the active path sees no reply for 3s, packets fan out to all candidates again.
+- **Public nodes skip punching**: nodes with a public IP are flagged by the server and go straight to top priority; a same-port IPv6 UDP auxiliary channel runs alongside IPv4 and degrades silently when IPv6 is unavailable.
+- **Result**: the vast majority of common NAT combinations connect directly, with no traffic through the server. The admin "matchmaking log" shows which endpoint each pair used.
+
+### 2. Relay fallback - only when needed, never decrypted
+
+- **Four-tier connectivity**: direct > designated client relay > ★ server relay > global default server relay, falling back in order.
+- **Blind forwarding**: the server only forwards `LYR` / `LYF` ciphertext envelopes; end-to-end X25519 + AES-256-GCM stays between the peers, so relays and the admin UI never see plaintext.
+- **Cut off immediately**: switching a relay back to "Direct" bumps RelayEpoch and makes the server drop leftover relay packets at once - no heartbeat or cache-expiry wait.
+- **Same-segment only**: relay authorization checks both sides' `segment_id`, so cross-segment nodes cannot bypass isolation via a relay.
+
+### 3. Multiple heartbeat servers + 255 isolated segments - any topology
+
+- **Concurrent links**: one client can connect to several heartbeat servers at once; each link = one server + one segment + its own TUN / UDP / identity, fully independent.
+- **255 /16 segments**: a single server can host `10.0.0.0/16` through `10.254.0.0/16` - 255 segments, 65,534 usable IPs each, about 16.71 million clients in total.
+- **Join by name**: every segment has a unique join name; no name, no entry.
+- **Isolated end to end**: heartbeat delivery, punch matchmaking, relay authorization and packet forwarding all filter on `segment_id` - cross-segment nodes are invisible and cannot ping each other.
+- **Bulk operations**: migrate in bulk while keeping IP suffixes, bulk delete, restore deleted clients, bulk-remove denied entries.
+
+---
+
 
 ## Key Features
 
@@ -53,11 +85,11 @@ By default the public server is only a **signaling / heartbeat server**: node re
 Install the client on every machine (both Windows and Linux are covered in this section):
 
 2. Right-click `install.bat` → **Run as administrator**;
-3. The server address `203.0.113.100:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
+3. The server address `47.108.48.69:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
 
 > Want a different server? Edit one line at the top of `install.bat`:
 > ```bat
-> set "SERVER=203.0.113.100:7788"
+> set "SERVER=47.108.48.69:7788"
 > ```
 
 ### 2. Verify
@@ -119,7 +151,7 @@ lynet restart    # restart the client
 
 ```bash
 cd client/linux
-sudo bash install.sh client -s 203.0.113.100:7788   # author's heartbeat server by default; secret fetched automatically
+sudo bash install.sh client -s 47.108.48.69:7788   # author's heartbeat server by default; secret fetched automatically
 # self-hosted server with open_join disabled:
 sudo bash install.sh client -s <your-server-ip> -k <secret>
 ```
