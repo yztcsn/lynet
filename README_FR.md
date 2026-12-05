@@ -1,6 +1,6 @@
 # lynet — Réseau local virtuel · Interconnexion de sites distants
 
-> Prise en charge de l'auto-hébergement du serveur (ou utilisation du serveur de heartbeat de l'auteur, prêt à l'emploi), aucun relais par défaut (un relais entre nœuds peut être défini manuellement dans la page d'administration), aucune redirection de port à configurer — une fois le client installé, les machines peuvent se `ping`, se connecter en `ssh` et accéder à n'importe quel port comme si elles étaient dans la même salle serveur.
+> Prise en charge de l'auto-hébergement du serveur (ou utilisation du serveur de heartbeat de l'auteur, prêt à l'emploi), aucune redirection de port à configurer — une fois le client installé, les machines peuvent se `ping`, se connecter en `ssh` et accéder à n'importe quel port comme si elles étaient dans la même salle serveur. Connectivité : direct par défaut ; en cas d'échec, relais client / relais serveur / relais serveur par défaut dans la page d'administration.
 >
 > 中文: [README.md](README.md) · English: [README_EN.md](README_EN.md) · Русский: [README_RU.md](README_RU.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
 
@@ -8,22 +8,25 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 Dernière version v1.0.25 : surveillance du processus et redémarrage automatique
+> ## 🆕 Dernière version v1.0.29 : système de relais complet + appariement bidirectionnel
 >
-> - **Surveillance sous Windows** : le script d'installation enregistre une tâche avec deux déclencheurs — au démarrage et toutes les 5 minutes — associés à `IgnoreNew`. Si le processus client est tué, plante ou se termine anormalement, il est relancé automatiquement en 5 minutes maximum ; une instance déjà active n'est jamais redémarrée. Le script de désinstallation supprime toujours la même tâche.
-> - **Surveillance sous Linux** : l'unité systemd conserve `Restart=always` ; le système relance immédiatement le service après la sortie du processus.
-> - **Versions précédentes** : migration du serveur de heartbeat et repli sur la page de découverte, colonne version des clients dans l'administration, relais manuel entre nœuds et routes inverses automatiques, protection contre le rafraîchissement automatique, renvoi d'extrémités prflx de type ICE, prédiction de port ±64, perçage NAT bidirectionnel ciblé, persistance du jeton + récupération de clé publique, connexion directe auxiliaire IPv6.
+> - **Quatre modes de connexion** : direct par défaut ; en cas d'échec, choisissez un « relais client » (n'importe quel nœud en ligne) ou le « ★ Relais serveur » (le serveur transmet les enveloppes sans les déchiffrer), ou activez l'interrupteur global « Relais serveur par défaut ». Priorité : direct > relais client explicite > relais serveur explicite > interrupteur par défaut.
+> - **Arrêt immédiat** : dès que « Direct » est sélectionné, le serveur rejette immédiatement les paquets de relais résiduels — sans attendre un heartbeat ni l'expiration d'un cache (logique serveur v1.0.29/v1.0.29).
+> - **Administration** : colonne « Date d'adhésion » triable à trois états, trois derniers nœuds en rouge / vert / bleu, menu de relais avec option serveur et interrupteur par défaut.
+> - **Surveillance du processus** : le package Windows utilise « au démarrage + toutes les 5 minutes » avec `IgnoreNew`, récupération en 5 minutes ; Linux systemd `Restart=always`.
+> - **Appariement bidirectionnel** : les deux côtés percent en même temps, extrémités prflx de type ICE, prédiction ±64, canal IPv6 ; le « journal d'appariement » montre le chemin de chaque paire.
 >
-> Téléchargements : `client/` (Windows C++ / Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.25.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.25).
+> Téléchargements : `client/` (Windows C++ / Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.29.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.29).
 
 lynet est un outil de **réseau local virtuel inter-sites en pur P2P**. Il utilise une carte réseau virtuelle TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds établissent des connexions UDP directes entre eux, et le trafic **ne passe par aucun serveur de relais**.
 
-Le serveur public ne joue ici que le rôle de « serveur de heartbeat / serveur de coordination » : enregistrement des nœuds, attribution d'adresses IP virtuelles, échange d'adresses, signalisation du perçage NAT et diffusion de la configuration de relais. Il **ne comporte aucun chemin de code pour le transfert de données** ; même si le serveur est compromis, un attaquant ne peut ni voir ni relayer le moindre trafic vous concernant. Si le perçage échoue, la connexion reste indisponible par défaut ; pour l'établir, l'administrateur doit **désigner manuellement un nœud comme relais pour un autre** dans la page d'administration. Les données circulent uniquement entre les nœuds : il n'existe aucun « repli automatique vers un relais côté serveur ».
+Par défaut, le serveur public joue le rôle de « serveur de heartbeat / coordination » : enregistrement, attribution d'IP virtuelles, échange d'adresses, signalisation NAT et diffusion de la configuration de relais — il **ne touche jamais à votre trafic**. Si le perçage échoue, l'administrateur choisit un relais client ou un relais serveur dans la page d'administration. Même avec un relais serveur, celui-ci ne fait que **transmettre les enveloppes `LYR`/`LYF` sans les déchiffrer** ; le chiffrement de bout en bout AES-256-GCM reste entre les pairs et le serveur ne voit aucun texte clair.
 
 ## Fonctionnalités clés
 
-- **Pur P2P, aucun relais côté serveur** : le serveur ne gère que l'enregistrement, la heartbeat, l'échange d'adresses, la signalisation du perçage et la diffusion de la configuration de relais ; le plan de données n'existe qu'entre les clients.
-- **Relais manuel optionnel** : la page d'administration permet de choisir un nœud relais pour un nœud donné ; il n'est activé que lorsque ce nœud ne peut pas joindre directement sa cible, et les données sont relayées par le nœud relais, sans que le serveur ne touche au trafic.
+- **Direct en priorité** : par défaut en pur P2P ; le serveur gère uniquement l'enregistrement, la heartbeat, l'échange d'adresses, la signalisation de perçage et la diffusion de la configuration de relais.
+- **Quatre modes de connexion** : direct > relais client > relais serveur > relais serveur par défaut. Le relais client est un autre nœud ; le relais serveur transmet les enveloppes sans déchiffrer. Le chiffrement de bout en bout s'applique dans les deux cas.
+- **Arrêt immédiat** : repasser en « Direct » fait rejeter immédiatement les paquets de relais résiduels, sans heartbeat ni expiration de cache.
 - **Vraie carte réseau virtuelle** : Wintun sous Windows, TUN noyau sous Linux. Après installation, `ping 10.88.x.y`, `ssh` et l'accès via un navigateur fonctionnent directement, sans proxy SOCKS5 ni redirection de port.
 - **Auto-hébergement du serveur possible** : vous pouvez utiliser le serveur de heartbeat public de l'auteur (il suffit d'indiquer une adresse de serveur, le secret est récupéré automatiquement) ou déployer votre propre serveur privé comme décrit dans la section 3.
 - **Chiffrement de bout en bout** : paire de clés statiques X25519 + clés de session HKDF-SHA256 + authentification des paquets AES-256-GCM ; mode de chiffrement intégral optionnel.
@@ -152,13 +155,18 @@ lynet-server logs 100    # 最近 100 行日志
 lynet-server version
 ```
 
-La console d'administration Web permet de renommer les nœuds, de modifier les IP virtuelles, de désactiver/supprimer des nœuds et de **libérer plusieurs IP en lot par sélection multiple** directement dans le tableau des nœuds (mise à jour à chaud chez les clients en 10 secondes). Les IP sont attribuées aléatoirement par blocs /24 ; les baux ne sont plus permanents : supprimer un nœud libère son adresse, et les nœuds hors ligne depuis plus de 7 jours sont supprimés avec leur bail. La console **ne voit que les métadonnées des nœuds et n'a aucune capacité de transfert de trafic**.
+La console d'administration Web permet de renommer les nœuds, de modifier les IP virtuelles, de désactiver/supprimer des nœuds et de **libérer plusieurs IP en lot par sélection multiple** directement dans le tableau des nœuds (mise à jour à chaud chez les clients en 10 secondes). Les IP sont attribuées aléatoirement par blocs /24 ; les baux ne sont plus permanents : supprimer un nœud libère son adresse, et les nœuds hors ligne depuis plus de 7 jours sont supprimés avec leur bail. La console **ne voit que les métadonnées des nœuds et ne peut déchiffrer aucun trafic** ; même avec un relais serveur, celui-ci transmet les enveloppes sans les déchiffrer.
 
-### Désigner manuellement un relais pour les clients
+### Relais et appariement bidirectionnel
 
-Dans la colonne « Relais » du tableau des nœuds, choisissez un nœud relais pour le nœud cible (ou conservez « Connexion directe »). Cas typique : A peut joindre directement B, B peut joindre directement C, mais A ne peut pas joindre directement C — une fois le relais de C défini sur B, le trafic A→C est transféré par B et le chemin retour est appris automatiquement. La configuration est diffusée aux clients lors de la prochaine heartbeat, soit environ 10 secondes plus tard.
+La colonne « Relais » du tableau des nœuds propose quatre modes, appliqués par priorité :
 
-Attention : le nœud relais et le nœud source doivent tous deux être mis à jour vers **v1.0.18 ou une version supérieure** ; les anciens clients ne comprennent pas les paquets de relais. Le nœud relais doit pouvoir joindre directement la source et la cible. Le serveur ne fait que diffuser la configuration de relais et ne transfère aucun trafic applicatif.
+1. **Direct (par défaut)** — le serveur n'échange que les adresses et les signaux de perçage. Les deux côtés percent en même temps (extrémités prflx ICE + prédiction ±64 + canal IPv6) ; le « journal d'appariement » indique quelle extrémité chaque paire a utilisée et à quelle ronde elle s'est connectée.
+2. **Relais client** — choisissez un nœud en ligne pour la cible. Le chemin retour est appris automatiquement ; le relais doit atteindre les deux extrémités, qui doivent être en **v1.0.18+**.
+3. **★ Relais serveur** — pour les paires en NAT symétrique / CGNAT sans relais client utilisable. Le serveur transmet `LYR`/`LYF` sans déchiffrer ; AES-256-GCM est préservé.
+4. **Relais serveur par défaut** — interrupteur global : repli automatique si le direct échoue et qu'aucun relais explicite n'est défini.
+
+Repasser en « Direct » fait **immédiatement** rejeter les paquets de relais résiduels par le serveur (v1.0.29+).
 
 ### Connecter les clients à votre serveur
 
