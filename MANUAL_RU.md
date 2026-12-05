@@ -58,7 +58,7 @@ lynet — это ** виртуальная локальная сеть (VPN) с 
 1. Скачайте `lynet-client-windows-go-headless.zip` из Release и распакуйте.
 2. При необходимости измените верхнюю строку `install.bat`:
    ```bat
-   set "SERVER=47.108.48.69:7788"
+   set "SERVER=203.0.113.100:7788"
    ```
 3. **Правый клик по `install.bat` → Запуск от имени администратора**.
 
@@ -85,7 +85,7 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1 -RemoveConfig
 
 ```bash
 cd lynet-client-linux-*
-sudo bash install.sh client -s 47.108.48.69:7788
+sudo bash install.sh client -s 203.0.113.100:7788
 ```
 
 Для собственного сервера с отключённым `open_join` укажите секрет:
