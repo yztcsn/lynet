@@ -34,7 +34,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.34"
+const Version = "1.0.35"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -701,6 +701,8 @@ func (n *Node) register() error {
 		PubKey:   base64.StdEncoding.EncodeToString(n.pub),
 		UDPPort:  int(n.localPort.Load()),
 		Version:  Version,
+		// 网段名称只在加入时发送；服务端不会把它下发给任何客户端。
+		SegmentName: n.Cfg.SegmentName,
 	}
 	var resp model.RegisterResp
 	if err := n.httpDo("/api/register", &req, &resp); err != nil {
