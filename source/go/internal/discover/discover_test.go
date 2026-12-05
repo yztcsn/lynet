@@ -4,8 +4,8 @@ import "testing"
 
 func TestNormalizeServer(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"203.0.113.100", "203.0.113.100:7788"},
-		{"203.0.113.100:9999", "203.0.113.100:9999"},
+		{"47.108.48.69", "47.108.48.69:7788"},
+		{"47.108.48.69:9999", "47.108.48.69:9999"},
 		{"http://lynet.example.com:8080/", "lynet.example.com:8080"},
 	}
 	for _, c := range cases {
@@ -23,8 +23,8 @@ func TestNormalizeServer(t *testing.T) {
 
 func TestParsePage(t *testing.T) {
 	cases := []struct{ body, want string }{
-		{`<html><body>心跳服务器：<code>203.0.113.100:7788</code></body></html>`, "203.0.113.100:7788"},
-		{`<script>var cfg={"server":"203.0.113.100:7788"}</script>`, "203.0.113.100:7788"},
+		{`<html><body>心跳服务器：<code>47.108.48.69:7788</code></body></html>`, "47.108.48.69:7788"},
+		{`<script>var cfg={"server":"47.108.48.69:7788"}</script>`, "47.108.48.69:7788"},
 		{`<a href="https://example.invalid/discovery1">discovery</a><p>server: 110.42.45.160</p>`, "110.42.45.160:7788"},
 	}
 	for _, c := range cases {
