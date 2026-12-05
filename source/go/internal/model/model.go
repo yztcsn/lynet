@@ -28,8 +28,12 @@ type RegisterResp struct {
 	Migration *MigrationInfo `json:"migration,omitempty"`
 	// DefaultServerRelay mirrors SyncResp; delivered at registration so the
 	// setting also applies before the first heartbeat.
-	DefaultServerRelay bool   `json:"default_server_relay,omitempty"`
-	Error              string `json:"error"`
+	DefaultServerRelay bool `json:"default_server_relay,omitempty"`
+	// RelayEpoch is bumped by the server whenever any relay configuration
+	// changes. Clients drop learned relayVia routes when it changes so a
+	// cleared relay cannot survive in a local cache.
+	RelayEpoch int64  `json:"relay_epoch,omitempty"`
+	Error      string `json:"error"`
 }
 
 // SyncReq 心跳/同步请求。
@@ -69,6 +73,13 @@ type PeerInfo struct {
 	Endpoints []string `json:"endpoints"`
 	Online    bool     `json:"online"`
 	LastSeen  int64    `json:"last_seen"`
+	// PublicEP is the peer's server-observed public endpoint whose port equals
+	// the peer's own listening port (i.e. its port was NOT rewritten by NAT).
+	// Such a node is directly reachable from anywhere on the Internet, so other
+	// clients may connect to it immediately without any hole-punching.
+	// Empty when the node is not publicly reachable or is behind a NAT that
+	// rewrites the port. Older clients simply ignore this field.
+	PublicEP string `json:"public_ep,omitempty"`
 }
 
 // SyncResp 同步应答。
@@ -91,6 +102,9 @@ type SyncResp struct {
 	// DefaultServerRelay, when enabled, makes the server relay traffic for any
 	// node pair that has no direct path and no explicit client relay configured.
 	DefaultServerRelay bool `json:"default_server_relay,omitempty"`
+	// RelayEpoch changes on every relay configuration edit. Clients clear their
+	// learned relayVia cache when it differs from the value they last saw.
+	RelayEpoch int64 `json:"relay_epoch,omitempty"`
 	// Migration is the administrator-configured heartbeat server switch.
 	Migration *MigrationInfo `json:"migration,omitempty"`
 	Error     string         `json:"error"`
