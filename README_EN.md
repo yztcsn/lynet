@@ -1,6 +1,6 @@
 # lynet Virtual LAN — Site-to-Site Networking
 
-> Self-hosted server supported (or use the author's heartbeat server out of the box). No relay by default (a peer relay can be selected manually in the admin page). No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack.
+> Self-hosted server supported (or use the author's heartbeat server out of the box). No port forwarding. Install the client and machines can `ping` / `ssh` / reach any port as if they were in the same rack. Connectivity: direct by default; when blocked, choose a client relay / server relay / default server relay fallback in the admin page.
 >
 > 中文: [README.md](README.md) · Русский: [README_RU.md](README_RU.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
 
@@ -8,22 +8,25 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 What's new in v1.0.25: process watchdog, automatic restart after an unexpected exit
+> ## 🆕 What's new in v1.0.29: complete relay system + bidirectional matchmaking
 >
-> - **Windows watchdog**: the one-click installer registers a scheduled task with two triggers — at startup plus a repeat every 5 minutes — combined with `IgnoreNew`. If the client process is killed, crashes or exits abnormally, it is brought back automatically within 5 minutes; a still-running instance is never started twice. The uninstaller still removes the same task.
-> - **Linux watchdog**: the systemd unit keeps `Restart=always`, so the service is restarted immediately by the system.
-> - **Carried over**: heartbeat-server migration and discovery fallback, client version column in the admin page, manual peer relays with automatic reverse routes, admin auto-refresh protection, ICE-style peer-reflexive endpoints, ±64 port prediction, directed bidirectional hole-punching, persistent token + public-key reclaim and IPv6 auxiliary direct channel.
+> - **Four connectivity modes**: direct by default; when blocked, pick a "client relay" (any online peer forwards) or "★ Server relay" (the server blindly forwards envelopes) in the admin page, or enable the global "Default server relay" switch as a fallback. Priority: direct > explicit client relay > explicit server relay > default switch.
+> - **Cut off immediately**: once "Direct" is selected in the admin page, the server drops leftover relay packets at once — no waiting for client heartbeats or cache expiry (server logic).
+> - **Admin page**: the "Join time" column is sortable (tri-state); the last three joined nodes are highlighted red / green / blue; the relay dropdown offers server relay and a default switch.
+> - **Process watchdog**: Windows one-click package uses a "startup + every 5 minutes" dual trigger with `IgnoreNew`, recovering from a crash in at most 5 minutes; Linux systemd keeps `Restart=always`.
+> - **Bidirectional matchmaking**: both sides punch simultaneously, ICE-style prflx endpoint feedback, ±64 port prediction, IPv6 auxiliary channel; the Web admin "matchmaking log" shows how each pair connected.
 >
-> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.25.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.25).
+> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.29.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.29)。
 
 lynet is a **pure peer-to-peer virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers establish direct UDP connections. Traffic **never passes through a server**.
 
-The public server is only a **signaling / heartbeat server**: node registration, virtual IP allocation, address exchange, NAT hole-punching and relay configuration delivery. It contains **no data-forwarding code path** — even a fully compromised server cannot see or relay your traffic. If hole-punching fails, peers stay disconnected by default; the administrator may **manually assign a peer relay** in the Web admin page. Data flows only between nodes, never through the server, and there is no automatic relay fallback.
+By default the public server is only a **signaling / heartbeat server**: node registration, virtual IP allocation, address exchange, NAT hole-punching and relay configuration delivery — it **never touches your traffic**. When punching fails, the administrator can select a client relay or a server relay in the Web admin page. Even with a server relay, the server only **blindly forwards `LYR`/`LYF` envelopes without decrypting them**; end-to-end AES-256-GCM stays between the peers, so the server sees no plaintext.
 
 ## Key Features
 
-- **Pure P2P, zero server-side relay** — the server only handles registration, heartbeat, address exchange, punch signaling and relay configuration delivery.
-- **Optional manual relay** — select a relay node for a target in the admin page; it is used only when no direct path exists, and the server never touches the traffic.
+- **Direct-first** — by default pure P2P; the server only handles registration, heartbeat, address exchange, punch signaling and relay configuration delivery.
+- **Four connectivity modes** — direct > client relay > server relay > default server relay fallback. A client relay is another node; a server relay is the server blindly forwarding envelopes. End-to-end encryption holds for both.
+- **Cut off immediately** — switching a relay back to "Direct" makes the server drop leftover relay packets at once, with no heartbeat or cache-expiry delay.
 - **Real virtual adapter** — Wintun on Windows, kernel TUN on Linux. Just `ping 10.88.x.y`, `ssh`, or browse `http://10.88.x.y:port`; no SOCKS5 proxy or port mapping needed.
 - **Self-hosted server supported** — use the author's public heartbeat server out of the box (only a server address is required and the network secret is fetched automatically), or deploy your own private server as described in section 3.
 - **End-to-end encryption** — X25519 static keypair, HKDF-SHA256 session keys, AES-256-GCM packet authentication; optional full-encryption mode.
@@ -152,13 +155,18 @@ lynet-server logs 100    # last 100 log lines
 lynet-server version
 ```
 
-The web panel can rename nodes, change IPs, disable/delete nodes, and supports **multi-select batch IP release** right in the node table (hot-applied within 10 seconds). IPs are assigned randomly within packed /24 blocks; leases are no longer permanent — deleting a node frees the address, and nodes offline for over 7 days are cleaned up together with their leases. It **only exposes metadata and has no traffic-forwarding capability**.
+The web panel can rename nodes, change IPs, disable/delete nodes, and supports **multi-select batch IP release** right in the node table (hot-applied within 10 seconds). IPs are assigned randomly within packed /24 blocks; leases are no longer permanent — deleting a node frees the address, and nodes offline for over 7 days are cleaned up together with their leases. It **only exposes metadata and cannot decrypt any traffic**; even with a server relay, the server just forwards envelopes without decrypting.
 
-### Selecting a manual peer relay
+### Relay and bidirectional matchmaking
 
-Use the **Relay** column in the node table to choose a relay node for a target (or keep "Direct"). Typical case: A↔B and B↔C work but A↔C does not — set C's relay to B, and A→C traffic is forwarded by B with the return path learned automatically. The setting is delivered on the next heartbeat (about 10 seconds).
+The **Relay** column in the node table offers four connectivity modes, applied in priority order:
 
-Both the source and the relay node must run **v1.0.18 or newer**; older clients ignore relay packets. The relay node must be able to reach both ends. The server only delivers the configuration and never forwards traffic.
+1. **Direct (default)** — the server only exchanges addresses and punch signaling. Both sides punch simultaneously (ICE-style prflx endpoint feedback + ±64 port prediction + IPv6 auxiliary channel); the "matchmaking log" shows which endpoint each pair used and in which round it connected.
+2. **Client relay** — pick an online node to forward for a target. Typical case: A↔B and B↔C work but A↔C does not; the return path is learned automatically. The relay node must reach both ends and both nodes must run **v1.0.18 or newer**.
+3. **★ Server relay** — for symmetric NAT / CGNAT pairs with no usable client relay. The server blindly forwards `LYR`/`LYF` envelopes; end-to-end AES-256-GCM is preserved.
+4. **Default server relay** — a global switch that falls back to the server when direct fails and no explicit relay is set.
+
+Switching a relay back to "Direct" makes the server **immediately** drop leftover relay packets (v1.0.29+), with no heartbeat or cache-expiry delay.
 
 ### Pointing clients at your server
 
