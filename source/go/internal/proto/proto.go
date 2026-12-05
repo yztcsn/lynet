@@ -78,6 +78,13 @@ const (
 // It can never collide with a real node ID (which is random 8 bytes).
 const ServerRelayIDHex = "ffffffffffffffff"
 
+// DirectRelayIDHex is the reserved node ID meaning "explicitly direct only":
+// the administrator deliberately disabled relaying for this node. It must be
+// kept distinct from an absent entry (which means "follow the default relay
+// fallback"), otherwise clearing a relay falls back to the global switch and
+// traffic keeps flowing through a relay.
+const DirectRelayIDHex = "0000000000000000"
+
 // ErrShort 表示报文长度不足。
 var ErrShort = errors.New("lynet: packet too short")
 
