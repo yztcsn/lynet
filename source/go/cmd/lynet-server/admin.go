@@ -860,6 +860,9 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
 .log-note{color:#6ea8c4;margin-left:8px}
 .linkbtn{border:0;background:transparent;padding:0;color:#7df9ff;text-shadow:0 0 8px rgba(34,211,238,.45);text-align:left;font-size:12px}
 .linkbtn:hover{background:transparent;box-shadow:none;text-decoration:underline}
+.footer{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;justify-content:center;margin:22px 0 8px;padding-top:12px;border-top:1px solid rgba(34,211,238,.15);color:#5c8199;font-size:11px;line-height:1.6}
+.footer a{color:#6ea8c4;text-decoration:none}
+.footer a:hover{text-decoration:underline}
 .seg-grid{display:grid;grid-template-columns:minmax(280px,340px) minmax(0,860px);gap:10px;align-items:start;justify-content:start}
 .seg-side{display:flex;flex-direction:column;gap:10px;min-width:0}
 .seg-table-card{padding:10px 12px;min-width:0}
@@ -1017,6 +1020,12 @@ input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
         </div>
       </div>
     </div>
+  </div>
+  <div class="footer">
+    <span>lynet 管理控制台 · 开源虚拟局域网 / 异地组网 / SD-WAN</span>
+    <span>软件主页：<a href="https://lynet.1yz.me" target="_blank" rel="noopener">https://lynet.1yz.me</a></span>
+    <span>GitHub：<a href="https://github.com/yztcsn/lynet" target="_blank" rel="noopener">github.com/yztcsn/lynet</a></span>
+    <span>作者：yztcsn</span>
   </div>
 </div>
 <script>
