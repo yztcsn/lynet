@@ -10,7 +10,7 @@
 
 | 详细使用手册 | 中文 | English | Русский | 日本語 | Français |
 | --- | --- | --- | --- | --- | --- |
-| [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
+| 链接 | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
 > ## 🆕 最新版本 v1.0.34：完整中继体系 + 双向撮合
 >
