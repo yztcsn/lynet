@@ -2,7 +2,7 @@
 
 > 🏠 **Site officiel** : [https://lynet.1yz.me](https://lynet.1yz.me) · **GitHub** : [github.com/yztcsn/lynet](https://github.com/yztcsn/lynet) · **Auteur** : yztcsn
 >
-> Prise en charge de l'auto-hébergement du serveur (ou utilisation du serveur de heartbeat de l'auteur, prêt à l'emploi), aucune redirection de port à configurer — une fois le client installé, les machines peuvent se `ping`, se connecter en `ssh` et accéder à n'importe quel port comme si elles étaient dans la même salle serveur. Connectivité : direct par défaut ; en cas d'échec, relais client / relais serveur / relais serveur par défaut dans la page d'administration.
+> Serveur auto-hébergé pris en charge (ou serveur de heartbeat de l'auteur, prêt à l'emploi), aucune redirection de port - une fois le client installé, les machines se `ping`, se connectent en `ssh` et accèdent à n'importe quel port comme dans la même salle serveur. **Trois atouts majeurs** : perçage NAT de niveau ingénierie (candidats parallèles + perçage bidirectionnel + prédiction ±64, taux élevé de connexion directe sur les NAT courants), relais multi-niveaux (uniquement en cas d'échec, sans déchiffrement) et serveurs de heartbeat multiples + 255 segments isolés (toute topologie, connexion par nom).
 >
 > 中文: [README.md](README.md) · English: [README_EN.md](README_EN.md) · Русский: [README_RU.md](README_RU.md) · 日本語: [README_JA.md](README_JA.md) · Français: [README_FR.md](README_FR.md)
 
@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- |
 | Liens | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 Dernière version v1.0.43 : système de relais complet + appariement bidirectionnel
+> ## 🆕 Dernière version v1.0.43 : perçage NAT + relais + serveurs et segments multiples
 >
 > - **Quatre modes de connexion** : direct par défaut ; en cas d'échec, choisissez un « relais client » (n'importe quel nœud en ligne) ou le « ★ Relais serveur » (le serveur transmet les enveloppes sans les déchiffrer), ou activez l'interrupteur global « Relais serveur par défaut ». Priorité : direct > relais client explicite > relais serveur explicite > interrupteur par défaut.
 > - **Arrêt immédiat** : dès que « Direct » est sélectionné, le serveur rejette immédiatement les paquets de relais résiduels — sans attendre un heartbeat ni l'expiration d'un cache (logique serveur v1.0.43/v1.0.43).
@@ -27,6 +27,38 @@
 lynet est un outil de **réseau local virtuel inter-sites avec priorité au direct**. Il utilise une carte TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds privilégient les connexions UDP directes. En cas d'échec, un relais client ou serveur peut être choisi dans l'administration ; le chiffrement de bout en bout s'applique toujours.
 
 Par défaut, le serveur public joue le rôle de « serveur de heartbeat / coordination » : enregistrement, attribution d'IP virtuelles, échange d'adresses, signalisation NAT et diffusion de la configuration de relais — il **ne touche jamais à votre trafic**. Si le perçage échoue, l'administrateur choisit un relais client ou un relais serveur dans la page d'administration. Même avec un relais serveur, celui-ci ne fait que **transmettre les enveloppes `LYR`/`LYF` sans les déchiffrer** ; le chiffrement de bout en bout AES-256-GCM reste entre les pairs et le serveur ne voit aucun texte clair.
+
+## Trois atouts majeurs
+
+La force de lynet tient en trois points : **percer le NAT** (P2P direct), **rester fiable** (relais) et **s'adapter à toute topologie** (serveurs multiples + segments multiples).
+
+### 1. Perçage NAT de niveau ingénierie - direct en priorité, taux de réussite élevé
+
+- **Candidats parallèles** : adresses des interfaces locales, adresse publique observée par le serveur (façon STUN) et adresses peer-reflexive renvoyées par les pairs - sans dépendance à une adresse unique.
+- **Perçage bidirectionnel simultané** : les deux côtés envoient des paquets UDP aux candidats adverses en même temps (ouverture symétrique de type ICE), couvrant les routeurs domestiques et les NAT d'entreprise.
+- **Prédiction de port ±64** : devine les mappings croissants / décroissants des NAT symétriques, élargissant nettement les combinaisons perçables.
+- **Notation des points d'extrémité** : les candidats sont classés par RTT et taux de réussite réels ; le chemin actif n'est repris que par les données / PONG. Un candidat mort est rétrogradé après 6 s sans réponse, avec 30 s de refroidissement.
+- **Nouveau perçage** : si le chemin actif reste 3 s sans réponse, les paquets sont à nouveau envoyés à tous les candidats.
+- **Nœuds publics sans perçage** : les nœuds disposant d'une IP publique sont marqués par le serveur et passent en priorité maximale ; un canal UDP IPv6 auxiliaire sur le même port fonctionne en parallèle et se désactive silencieusement sans IPv6.
+- **Résultat** : la grande majorité des combinaisons NAT courantes se connectent directement, sans passer par le serveur. Le « journal d'appariement » de l'administration montre le point d'extrémité utilisé par chaque paire.
+
+### 2. Relais de secours - uniquement en cas d'échec, sans déchiffrement
+
+- **Quatre niveaux de connectivité** : direct > relais client désigné > ★ relais serveur > relais serveur par défaut, avec repli dans cet ordre.
+- **Transfert aveugle** : le serveur ne fait que transmettre les enveloppes chiffrées `LYR` / `LYF` ; le chiffrement de bout en bout X25519 + AES-256-GCM reste entre les pairs - ni le relais ni l'administration ne voient le texte clair.
+- **Arrêt immédiat** : repasser en « Direct » incrémente RelayEpoch et le serveur rejette aussitôt les paquets résiduels, sans attendre heartbeat ni expiration de cache.
+- **Même segment uniquement** : l'autorisation du relais vérifie le `segment_id` des deux côtés ; les nœuds de segments différents ne peuvent pas contourner l'isolation via un relais.
+
+### 3. Serveurs de heartbeat multiples + 255 segments isolés - toute topologie
+
+- **Liens concurrents** : un client peut se connecter à plusieurs serveurs de heartbeat à la fois ; chaque lien = un serveur + un segment + une identité TUN / UDP propres, sans interaction entre eux.
+- **255 segments /16** : un seul serveur peut créer `10.0.0.0/16` à `10.254.0.0/16` - 255 segments, 65 534 IP utilisables chacun, soit environ 16,71 millions de clients.
+- **Connexion par nom** : chaque segment possède un nom d'adhésion unique ; sans ce nom, impossible d'entrer.
+- **Isolation de bout en bout** : distribution des heartbeats, appariement du perçage, autorisation du relais et transfert des paquets filtrent tous sur `segment_id` - les nœuds de segments différents sont invisibles entre eux.
+- **Opérations en masse** : migration groupée en conservant le suffixe IP, suppression groupée, restauration des nœuds supprimés, suppression groupée de la liste des refusés.
+
+---
+
 
 ## Fonctionnalités clés
 
@@ -53,11 +85,11 @@ Par défaut, le serveur public joue le rôle de « serveur de heartbeat / coordi
 Installez le client sur chaque machine à interconnecter (les méthodes d'installation pour Windows et Linux sont décrites dans cette section) :
 
 2. Faites un clic droit sur `install.bat` → **Exécuter en tant qu'administrateur** ;
-3. L'adresse du serveur `203.0.113.100:7788` est intégrée au script ; celui-ci récupère automatiquement le secret réseau auprès du serveur, génère la configuration du nœud, crée une carte réseau virtuelle nommée `lynet`, lui attribue une adresse `10.88.x.y`, puis enregistre un démarrage automatique au boot.
+3. L'adresse du serveur `47.108.48.69:7788` est intégrée au script ; celui-ci récupère automatiquement le secret réseau auprès du serveur, génère la configuration du nœud, crée une carte réseau virtuelle nommée `lynet`, lui attribue une adresse `10.88.x.y`, puis enregistre un démarrage automatique au boot.
 
 > Vous souhaitez changer de serveur ? Modifiez simplement cette ligne en tête de `install.bat` :
 > ```bat
-> set "SERVER=203.0.113.100:7788"
+> set "SERVER=47.108.48.69:7788"
 > ```
 
 ### 2. Vérification
@@ -119,7 +151,7 @@ lynet restart    # 重启客户端
 
 ```bash
 cd client/linux
-sudo bash install.sh client -s 203.0.113.100:7788   # 默认作者心跳服务器，密钥自动领取
+sudo bash install.sh client -s 47.108.48.69:7788   # 默认作者心跳服务器，密钥自动领取
 # 自建服务端且关闭 open_join 时：
 sudo bash install.sh client -s <你的服务器IP> -k <密钥>
 ```
