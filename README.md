@@ -16,7 +16,7 @@
 > - **进程守护**：Windows 一键包「开机启动 + 每 5 分钟重复」双触发 + `IgnoreNew`，异常退出最多 5 分钟自动恢复；Linux systemd `Restart=always`。
 > - **双向撮合**：双方同时打洞、ICE 式 prflx 端点回传、端口预测 ±64、IPv6 辅助直连，管理页「双向撮合日志」可查看每对节点的打通路径。
 >
-> 下载：`client/`（Windows C++ / Go-headless、Linux）、`installers/`（一键包）、`lynet-android-v1.0.29.apk`（已签名）。详见 [Release 说明](https://github.com/yztcsn/lynet/releases/tag/v1.0.29)。
+> 下载：`client/`（Windows Go-headless、Linux）、`installers/`（一键包）、`lynet-android-v1.0.29.apk`（已签名）。详见 [Release 说明](https://github.com/yztcsn/lynet/releases/tag/v1.0.29)。
 
 lynet 是一个**直连优先的异地虚拟局域网**工具。它用 TUN 虚拟网卡把分散在各处的机器放进同一个网段（`10.88.0.0/16`），节点之间优先直接建立 UDP 连接；直连不通时可在管理页选择客户端中继或服务器中继，端到端加密始终有效。
 
@@ -32,7 +32,7 @@ lynet 是一个**直连优先的异地虚拟局域网**工具。它用 TUN 虚�
 - **端到端加密**：X25519 静态密钥对 + HKDF-SHA256 会话密钥 + AES-256-GCM 报文认证；可选全加密模式。
 - **自动 NAT 打洞**：同一 NAT 下优先走内网地址，公网地址做回连，双向保活、失效自动重打洞。
 - **Web 管理界面**（自建服务端时）：重命名节点、改虚拟 IP、禁用/删除节点、选择中继；只看元数据，无法解密流量。
-- **多平台**：Linux（amd64 / arm64）、Windows（C++ 版 / Go 无界面版）。
+- **多平台**：Linux（amd64 / arm64）、Windows（Go 无界面版）。
 - **单文件部署**：服务端和客户端都是单一二进制，无第三方运行时依赖。
 - **进程守护**：Windows 一键包注册开机自启 + 每 5 分钟守护任务，进程意外退出后会自动拉起；Linux 由 systemd 的 `Restart=always` 守护。
 
@@ -46,7 +46,7 @@ lynet 是一个**直连优先的异地虚拟局域网**工具。它用 TUN 虚�
 
 在每一台需要组网的机器上安装客户端（Windows 与 Linux 的安装方式都在本节）：
 
-1. 下载本仓库 `client/windows-go-headless/`（无界面版）、`client/windows-cpp/`（C++ 版）或 `client/linux/`（Linux）整个目录；
+1. 下载本仓库 `client/windows-go-headless/`（无界面版）或 `client/linux/`（Linux）整个目录；
 2. 右键 `install.bat` → **以管理员身份运行**；
 3. 脚本内置服务器地址 `47.108.48.69:7788`，会自动向服务端领取网络密钥、生成节点配置、创建名为 `lynet` 的虚拟网卡并分配 `10.88.x.y`，然后注册开机自启。
 
@@ -78,14 +78,13 @@ ping 10.88.0.6  # 队友的虚拟 IP
 
 ### Windows 客户端
 
-本仓库提供两个预配置版本，**都只需改 `install.bat` 里的 SERVER 一行，双击即装**：
+本仓库提供一个预配置版本，**只需改 `install.bat` 里的 SERVER 一行，双击即装**：
 
 | 目录 | 版本 | 自启方式 | 界面 |
 | --- | --- | --- | --- |
 | `client/windows-go-headless/` | Go 语言、无界面（推荐批量部署） | SYSTEM 计划任务，开机自启（session 0） | 无窗口、无托盘 |
-| `client/windows-cpp/` | C++ 版、更低 CPU 占用 | SYSTEM 计划任务，开机自启 | 无托盘 |
 
-两个版本都会：
+这个版本会：
 - 自动从 `http://<SERVER>/api/join` 领取网络密钥（服务端关闭 `open_join` 时可在 `install.ps1` 用 `-Secret` 指定）；
 - 节点名取计算机名，创建 `lynet` 虚拟网卡（Wintun，MTU 1400）；
 - 放行程序 / UDP 7789 / ICMP 入站，并把网卡归类为专用网络；
@@ -233,7 +232,7 @@ sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手�
 github_release/
 ├── README.md / README_EN.md / README_RU.md / README_JA.md / README_FR.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # 同类软件对比
-├── source/                         # 完整源码（C++ / Go，已去除公网服务器 IP）
+├── source/                         # 完整源码（Go，已去除公网服务器 IP）
 ├── server/linux/                   # 自建服务端（可选）
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64
@@ -241,7 +240,6 @@ github_release/
 │   └── uninstall.sh
 └── client/
     ├── linux/                      # Linux 客户端（amd64 / arm64 + 安装脚本）
-    ├── windows-cpp/                # C++ 客户端（预配置 SERVER）
     └── windows-go-headless/        # Go 无界面客户端（预配置 SERVER）
 ```
 
