@@ -29,10 +29,11 @@ import (
 	"time"
 
 	"lynet/internal/model"
+	"lynet/internal/proto"
 )
 
 // Version 服务端版本。
-const Version = "1.0.25"
+const Version = "1.0.29"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -99,6 +100,9 @@ type state struct {
 	// Migration is pushed to every client on the next heartbeat. Clients that
 	// apply it re-join the target server as if starting for the first time.
 	Migration *model.MigrationInfo `json:"migration,omitempty"`
+	// DefaultServerRelay makes the server relay traffic for node pairs that
+	// cannot connect directly and have no explicit client relay configured.
+	DefaultServerRelay bool `json:"default_server_relay,omitempty"`
 }
 
 type server struct {
@@ -401,7 +405,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 	s.mu.Unlock()
 	s.save()
 
-	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Migration: migration})
+	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Migration: migration, DefaultServerRelay: s.st.DefaultServerRelay})
 }
 
 func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -447,7 +451,7 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	// 全局会合时隙：下一个 10 秒整点。所有在线节点按同一批时刻同时发包，
 	// 让对称 NAT 两端几乎同时打开映射，提高纯 P2P 打洞命中率。
 	rendezvousAt := (now/10 + 1) * 10
-	resp := model.SyncResp{IP: ns.IP, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Now: now, RendezvousAt: rendezvousAt}
+	resp := model.SyncResp{IP: ns.IP, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Now: now, RendezvousAt: rendezvousAt, DefaultServerRelay: s.st.DefaultServerRelay}
 	// 记录本节点上报的"未直连对端"，并清理过期请求（TTL 40 秒，约两个同步周期）。
 	if s.wantPunch == nil {
 		s.wantPunch = map[string]map[string]int64{}
@@ -949,6 +953,13 @@ func (s *server) serveUDP(conn *net.UDPConn, isV6 bool) {
 		if n < 12 {
 			continue
 		}
+		// Server-relay upstream: 'L' 'Y' 'R' 1 | target(8) | origin(8) |
+		// toklen(1) | token(N) | encrypted LY frame. Pure forward: the server
+		// never decrypts the payload, preserving end-to-end encryption.
+		if buf[0] == proto.RelayUp0 && buf[1] == proto.RelayUp1 && buf[2] == proto.RelayUp2 && buf[3] == proto.RelayEnvVer {
+			s.forwardRelay(conn, buf[:n], isV6)
+			continue
+		}
 		if buf[0] == 'L' && buf[1] == 'Y' && buf[2] == 'S' && buf[3] == 1 {
 			id := hex.EncodeToString(buf[4:12])
 			if !validNodeID(id) {
@@ -978,6 +989,101 @@ func (s *server) serveUDP(conn *net.UDPConn, isV6 bool) {
 			_, _ = conn.WriteToUDPAddrPort(reply, addr)
 		}
 	}
+}
+
+// forwardRelay forwards an authenticated server-relay upstream frame to the
+// target node's observed public address. Layout of pkt:
+//
+//	'L' 'Y' 'R' 1 | target(8) | origin(8) | toklen(1) | token(N) | LY frame
+//
+// The forwarded downstream frame is:
+//
+//	'L' 'Y' 'F' 1 | origin(8) | LY frame
+//
+// The LY frame is already end-to-end encrypted between origin and target; the
+// server only authenticates the origin token and routes by target ID. A frame
+// is forwarded only while the current admin configuration still authorizes
+// server relaying for that target, so clearing the relay takes effect on the
+// very next packet even if a client still has a cached learned route.
+func (s *server) forwardRelay(conn *net.UDPConn, pkt []byte, isV6 bool) {
+	if len(pkt) < proto.RelayUpHeadLen+1 {
+		return
+	}
+	targetID := hex.EncodeToString(pkt[4:12])
+	originID := hex.EncodeToString(pkt[12:20])
+	tokLen := int(pkt[20])
+	if tokLen <= 0 || len(pkt) < proto.RelayUpHeadLen+tokLen+1 {
+		return
+	}
+	token := string(pkt[21 : 21+tokLen])
+	frame := pkt[21+tokLen:]
+	if len(frame) < 1 {
+		return
+	}
+	now := time.Now().Unix()
+	s.mu.Lock()
+	origin := s.st.Nodes[originID]
+	target := s.st.Nodes[targetID]
+	if origin == nil || target == nil || origin.Banned || target.Banned ||
+		origin.Token != token || !nodeOnline(origin, now) || !nodeOnline(target, now) {
+		s.mu.Unlock()
+		return
+	}
+	// Server relaying is authorized by the current admin configuration. Both
+	// directions are checked because clients learn a reverse server route from
+	// the first relayed packet: if either endpoint's row selects the reserved
+	// server relay, traffic between that endpoint and its peers may be forwarded.
+	// An explicit client relay always wins, and the global default switch only
+	// applies when neither endpoint has an explicit relay. Checking here (not
+	// only when delivering config) makes "直连" immediate: stale client-side
+	// relayVia caches can no longer keep packets flowing through the server.
+	relayTarget := s.st.Relays[targetID]
+	relayOrigin := s.st.Relays[originID]
+	allowed := false
+	switch {
+	case relayTarget == proto.ServerRelayIDHex:
+		allowed = true
+	case relayTarget != "":
+		allowed = false // explicit client relay for the target wins
+	case relayOrigin == proto.ServerRelayIDHex:
+		allowed = true // reverse route learned from origin's server relay
+	case relayOrigin != "":
+		allowed = false // explicit client relay for the origin wins
+	default:
+		allowed = s.st.DefaultServerRelay
+	}
+	if !allowed {
+		s.mu.Unlock()
+		return
+	}
+	// Choose the observed address matching this socket family. On the IPv4
+	// socket prefer Observed (v4); on the IPv6 socket prefer ObservedV6.
+	obs := target.Observed
+	if isV6 && target.ObservedV6 != "" {
+		obs = target.ObservedV6
+	}
+	s.mu.Unlock()
+	if obs == "" {
+		return
+	}
+	dst, err := netip.ParseAddrPort(obs)
+	if err != nil {
+		return
+	}
+	// Skip family mismatches: an IPv6 target address cannot be written to the
+	// IPv4 socket and vice versa.
+	if isV6 != dst.Addr().Is6() {
+		return
+	}
+	down := make([]byte, 0, proto.RelayDownHeadLen+len(frame))
+	down = append(down, proto.RelayDown0, proto.RelayDown1, proto.RelayDown2, proto.RelayEnvVer)
+	raw, _ := hex.DecodeString(originID)
+	for len(raw) < 8 {
+		raw = append(raw, 0)
+	}
+	down = append(down, raw[:8]...)
+	down = append(down, frame...)
+	_, _ = conn.WriteToUDPAddrPort(down, dst)
 }
 
 // observe 返回对端可被其它节点回连的地址（同机/回环地址改写为公网地址）。
