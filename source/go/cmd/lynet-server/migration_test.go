@@ -11,8 +11,8 @@ func TestNormalizeHeartbeatServer(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"203.0.113.100", "203.0.113.100:7788"},
-		{"203.0.113.100:9999", "203.0.113.100:9999"},
+		{"47.108.48.69", "47.108.48.69:7788"},
+		{"47.108.48.69:9999", "47.108.48.69:9999"},
 		{"http://example.invalid:8080/", "example.invalid:8080"},
 		{"  example.invalid  ", "example.invalid:7788"},
 	}
@@ -25,7 +25,7 @@ func TestNormalizeHeartbeatServer(t *testing.T) {
 			t.Fatalf("normalize(%q)=%q, want %q", c.in, got, c.want)
 		}
 	}
-	for _, bad := range []string{"", "203.0.113.100:0", "203.0.113.100:70000", "203.0.113.100:abc", "203.0.113.100/x"} {
+	for _, bad := range []string{"", "47.108.48.69:0", "47.108.48.69:70000", "47.108.48.69:abc", "47.108.48.69/x"} {
 		if _, err := s.normalizeHeartbeatServer(bad); err == nil {
 			t.Fatalf("normalize(%q) must fail", bad)
 		}
@@ -35,11 +35,11 @@ func TestNormalizeHeartbeatServer(t *testing.T) {
 func TestSetMigrationSequenceAndClear(t *testing.T) {
 	s := newTestServer()
 	s.cfg.StatePath = filepath.Join(t.TempDir(), "state.json")
-	if err := s.setMigration("203.0.113.100"); err != nil {
+	if err := s.setMigration("47.108.48.69"); err != nil {
 		t.Fatalf("setMigration failed: %v", err)
 	}
 	first := s.migrationLocked()
-	if first == nil || first.Server != "203.0.113.100:7788" || first.Seq == 0 {
+	if first == nil || first.Server != "47.108.48.69:7788" || first.Seq == 0 {
 		t.Fatalf("unexpected migration: %+v", first)
 	}
 	if err := s.setMigration("110.42.45.160:9000"); err != nil {
