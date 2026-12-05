@@ -351,7 +351,7 @@ type ErrDuplicateSegment struct {
 }
 
 func (e *ErrDuplicateSegment) Error() string {
-	return fmt.Sprintf("LYNET_DUP:本地链路 %s 已加入网段 %s，请更换网段名称或退出当前网段后重试", e.LinkID, e.CIDR)
+	return fmt.Sprintf("LYNET_DUP:IP 网段冲突：本地链路 %s 已加入 %s，请更换网段名称或退出当前网段后重试", e.LinkID, e.CIDR)
 }
 
 // localDuplicate 检查本地是否已有同 CIDR 的链路。
@@ -395,7 +395,40 @@ func (m *Manager) nextIDs() (string, string, int) {
 	return hex.EncodeToString(sum[:6]), iface, port
 }
 
-// Join 按网段名称加入一条新链路。replace=true 时先退出冲突的本地链路。
+// joinTarget 是查到的入网目标：网段位于哪台心跳服务器、对应密钥与 CIDR。
+type joinTarget struct {
+	Server string
+	Secret string
+	CIDR   string
+}
+
+// findJoinTarget 在所有已连接的心跳服务器上按名称查找网段。
+// 同一服务器/密钥只查一次；找不到时汇总最后一次错误，便于用户判断。
+func (m *Manager) findJoinTarget(links []Link, name string, resolve func(server, secret, name string) (string, error)) (joinTarget, error) {
+	seen := map[string]bool{}
+	var lastErr error
+	for _, l := range links {
+		key := strings.ToLower(l.Server) + "|" + l.Secret
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		cidr, err := resolve(l.Server, l.Secret, name)
+		if err == nil && cidr != "" {
+			return joinTarget{Server: l.Server, Secret: l.Secret, CIDR: cidr}, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return joinTarget{}, fmt.Errorf("在所有心跳服务器上都找不到网段 %q（最后错误：%v）", name, lastErr)
+	}
+	return joinTarget{}, fmt.Errorf("所有心跳服务器均未返回网段 %q 的信息", name)
+}
+
+// Join 按网段名称加入一条新链路：遍历全部心跳服务器，找到含该网段的服务器后加入。
+// replace=true 时先退出与本地 CIDR 冲突的链路。
 func (m *Manager) Join(name string, replace bool) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -405,11 +438,11 @@ func (m *Manager) Join(name string, replace bool) error {
 	if len(links) == 0 {
 		return errors.New("本机没有可用链路，请先启动 lynet")
 	}
-	base := links[0]
-	cidr, err := m.resolveSegment(base.Server, base.Secret, name)
+	target, err := m.findJoinTarget(links, name, m.resolveSegment)
 	if err != nil {
 		return err
 	}
+	cidr := target.CIDR
 	if dup := m.localDuplicate(cidr); dup != nil {
 		if !replace {
 			return dup
@@ -420,7 +453,7 @@ func (m *Manager) Join(name string, replace bool) error {
 		}
 	}
 	id, iface, port := m.nextIDs()
-	l := Link{ID: id, Server: base.Server, Secret: base.Secret, Name: base.Name,
+	l := Link{ID: id, Server: target.Server, Secret: target.Secret, Name: m.base.Name,
 		SegmentName: name, Iface: iface, Listen: port, CIDR: cidr}
 	if err := m.store.add(l); err != nil {
 		return err
@@ -429,6 +462,7 @@ func (m *Manager) Join(name string, replace bool) error {
 		_, _ = m.store.remove(id)
 		return err
 	}
+	m.lg.Printf("已加入心跳服务器 %s 的网段 %s（%s）", target.Server, name, cidr)
 	return nil
 }
 
