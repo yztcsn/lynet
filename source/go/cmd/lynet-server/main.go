@@ -33,7 +33,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.44"
+const Version = "1.0.45"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
