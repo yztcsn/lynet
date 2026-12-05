@@ -18,25 +18,24 @@ import (
 // Run 启动常驻进程（前台），由 systemd / 计划任务 / lynet start 拉起。
 func Run(cfgPath string, lg *log.Logger) error {
 	tuneWindows()
+	m, err := NewManager(cfgPath, lg)
+	if err != nil {
+		return err
+	}
 	c, err := cfg.Load(cfgPath)
 	if err != nil {
 		return err
 	}
-	id, priv, err := cfg.LoadOrCreateIdentity(c.DataDir)
-	if err != nil {
-		return fmt.Errorf("加载身份失败: %w", err)
-	}
-	lg.Printf("lynet %s 启动，节点 %s (%s)，模式 %s，服务器 %s", node.Version, c.Name, id.ID, c.Mode, c.Server)
+	lg.Printf("lynet %s 启动，节点 %s，链路 %d 条，服务器 %s", node.Version,
+		m.ident.ID, len(m.snapshotLinks()), c.Server)
 
-	n, err := node.New(c, id, priv, lg)
-	if err != nil {
-		return err
-	}
-	if err := n.Start(); err != nil {
+	if err := m.Start(); err != nil {
 		return err
 	}
 	if c.Mode == "proxy" {
-		proxy.Start(n, c.Socks, c.Forwards, lg)
+		if n := m.FirstNode(); n != nil {
+			proxy.Start(n, c.Socks, c.Forwards, lg)
+		}
 	}
 
 	done := make(chan struct{}, 1)
@@ -47,7 +46,7 @@ func Run(cfgPath string, lg *log.Logger) error {
 		}
 	}
 	if c.Control != "" {
-		ctlSrv, err := ctl.Serve(c.Control, n, shutdown)
+		ctlSrv, err := ctl.Serve(c.Control, m, shutdown)
 		if err != nil {
 			lg.Printf("本地控制接口不可用（%s）: %v", c.Control, err)
 		} else {
@@ -55,7 +54,9 @@ func Run(cfgPath string, lg *log.Logger) error {
 		}
 	}
 	if !c.NoTray {
-		startTray(n, shutdown, lg.Printf)
+		if n := m.FirstNode(); n != nil {
+			startTray(n, shutdown, lg.Printf)
+		}
 	}
 
 	ch := make(chan os.Signal, 1)
@@ -65,7 +66,7 @@ func Run(cfgPath string, lg *log.Logger) error {
 	case <-done:
 	}
 	lg.Printf("正在退出")
-	n.Stop()
+	m.Stop()
 	time.Sleep(100 * time.Millisecond)
 	return nil
 }
