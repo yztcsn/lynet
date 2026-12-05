@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"lynet/internal/proto"
 )
 
 // ---------------------------------------------------------------- 管理员账户
@@ -325,11 +327,17 @@ func (s *server) relayMapLocked() map[string]string {
 		if target == "" || relay == "" || target == relay {
 			continue
 		}
-		t, r := s.st.Nodes[target], s.st.Nodes[relay]
-		if t == nil || r == nil || t.Banned || r.Banned {
+		t := s.st.Nodes[target]
+		if t == nil || t.Banned || !nodeOnline(t, now) {
 			continue
 		}
-		if !nodeOnline(t, now) || !nodeOnline(r, now) {
+		// "Server relay" is a reserved ID, not a real node; deliver it as-is.
+		if relay == proto.ServerRelayIDHex {
+			out[target] = relay
+			continue
+		}
+		r := s.st.Nodes[relay]
+		if r == nil || r.Banned || !nodeOnline(r, now) {
 			continue
 		}
 		out[target] = relay
@@ -346,10 +354,16 @@ func (s *server) validateRelayLocked(target, relay string) error {
 	if target == relay {
 		return fmt.Errorf("节点不能给自己做中继")
 	}
-	t, r := s.st.Nodes[target], s.st.Nodes[relay]
+	t := s.st.Nodes[target]
 	if t == nil {
 		return fmt.Errorf("目标节点不存在")
 	}
+	// "Server relay" is a reserved sentinel, always valid and never part of a
+	// client-side relay chain.
+	if relay == proto.ServerRelayIDHex {
+		return nil
+	}
+	r := s.st.Nodes[relay]
 	if r == nil {
 		return fmt.Errorf("中继节点不存在")
 	}
@@ -415,7 +429,8 @@ func (s *server) adminNodes() map[string]any {
 		b, _ := netip.ParseAddr(list[j].IP)
 		return a.Less(b)
 	})
-	return map[string]any{"ok": true, "cidr": s.cfg.CIDR, "nodes": list}
+	return map[string]any{"ok": true, "cidr": s.cfg.CIDR, "nodes": list,
+		"default_server_relay": s.st.DefaultServerRelay, "server_relay_id": proto.ServerRelayIDHex}
 }
 
 // adminLease 是管理端看到的租约条目。即使节点已被删除，租约仍会出现在这里。
@@ -621,7 +636,14 @@ func (s *server) applyActionLocked(action, id, value string) error {
 			s.st.Relays = map[string]string{}
 		}
 		s.st.Relays[id] = relay
-		s.lg.Printf("管理端：节点 %s (%s) 的流量指定由 %s 中继", ns.Name, id, relay)
+		label := relay
+		if relay == proto.ServerRelayIDHex {
+			label = "服务器中继"
+		}
+		s.lg.Printf("管理端：节点 %s (%s) 的流量指定由 %s 中继", ns.Name, id, label)
+	case "setdefaultrelay":
+		s.st.DefaultServerRelay = value == "1"
+		s.lg.Printf("管理端：默认服务器中继 = %v", s.st.DefaultServerRelay)
 	case "clearrelay":
 		if s.st.Relays == nil {
 			s.st.Relays = map[string]string{}
@@ -681,6 +703,9 @@ table{width:100%;min-width:1200px;border-collapse:collapse;font-size:12px}
 .table-wrap{overflow-x:auto}
 th,td{text-align:left;padding:5px 6px;border-bottom:1px solid #222c42;vertical-align:middle;white-space:nowrap}
 th{color:#8b98ad;font-weight:500;font-size:11px}
+th.sortable{cursor:pointer;user-select:none}
+th.sortable:hover{color:#c8d4e6}
+th.sortable .arrow{color:#6ea8fe;margin-left:3px}
 .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
 .on{background:#31c48d}.off{background:#5b6478}
 .tag{font-size:10px;padding:1px 5px;border-radius:4px;background:#25314a;color:#9fb0c9}
@@ -748,14 +773,15 @@ input[type=checkbox]{width:auto;cursor:pointer}
           <label style="margin:0 0 0 6px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="offlineOnly" onchange="renderRows()"> 只看离线</label>
           <span class="tag" id="offlineCount">离线 0</span>
           <button class="danger small" onclick="deleteOffline()">一键删除离线主机</button>
-          <span class="sub" style="margin:0">勾选后批量释放 IP；「一键删除离线主机」只清理离线节点（30 秒宽限内视为在线），并释放其 IP。</span>
+          <label style="margin:0 0 0 12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="defaultRelay" onchange="toggleDefaultRelay(this.checked)"> 默认服务器中继</label>
+          <span class="sub" style="margin:0" id="defaultRelayHint">开启后，无法直连且未单独指定客户端中继的节点对将经服务器转发</span>
         </div>
         <table>
-          <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>版本</th><th>公网地址</th><th>加入时间</th><th>最近在线</th><th style="width:160px">中继</th><th style="width:210px">操作</th></tr></thead>
+          <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>版本</th><th>公网地址</th><th class="sortable" onclick="sortByCreated()" title="点击按加入时间排序">加入时间<span class="arrow" id="joinArrow"></span></th><th>最近在线</th><th style="width:160px">中继</th><th style="width:210px">操作</th></tr></thead>
           <tbody id="tb"></tbody>
         </table>
       </div>
-      <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。「中继」列可为某台节点指定转发节点：当它与目标无法直连时，数据会经所选节点转发；直连恢复后自动优先直连。设置约 10 秒后由下一次心跳下发。</div>
+      <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。「中继」列可为某台节点指定转发节点：当其它节点与它无法直连时，数据会经所选客户端转发，也可直接选「服务器中继」由服务器转发；直连恢复后自动优先直连。「默认服务器中继」是兜底开关：优先级为 直连 > 已选客户端中继 > 已选服务器中继 > 默认开关；仅对既无法直连、又未单独指定中继的节点对生效。设置约 10 秒后由下一次心跳下发。</div>
     </div>
     <div id="viewPunch" class="hide">
       <div class="card table-wrap" style="padding:6px 10px">
@@ -903,6 +929,35 @@ function doLogin(){
 }
 function doLogout(){api('/api/admin/logout',{}).then(function(){show('login')})}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+// 排序模式：0=默认按虚拟IP，1=加入时间降序(最新在前)，2=加入时间升序(最早在前)
+function applySort(rows){
+  var mode=window._joinSort||0;
+  if(mode===1||mode===2){rows.sort(function(a,b){
+    var x=a.createdAt||'',y=b.createdAt||'';
+    if(!x&&!y)return 0;
+    if(!x)return 1;
+    if(!y)return -1;
+    var c=x.localeCompare(y);
+    return mode===1?-c:c;
+  })}
+  else{rows.sort(function(a,b){
+    var x=a.ip.split('.').map(Number),y=b.ip.split('.').map(Number);
+    for(var i=0;i<4;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)-(y[i]||0)}
+    return 0
+  })}
+  var arrow=$('joinArrow');
+  if(arrow)arrow.textContent=mode===1?' ↓':(mode===2?' ↑':'');
+}
+function sortByCreated(){
+  window._joinSort=((window._joinSort||0)+1)%3;
+  applySort(window._rows||[]);
+  renderRows();
+}
+function toggleDefaultRelay(on){
+  api('/api/admin/action',{action:'setdefaultrelay',value:on?'1':'0'}).then(function(d){
+    if(d.error){alert(d.error);if($('defaultRelay'))$('defaultRelay').checked=!on;return}
+  })
+}
 function load(){
   var scrollY=window.scrollY||0;
   Promise.all([api('/api/admin/nodes'),api('/api/admin/leases')]).then(function(arr){
@@ -929,11 +984,18 @@ function load(){
       }
     });
     $('cidr').textContent='虚拟网段 '+d.cidr+' · 共 '+d.nodes.length+' 个节点 · '+rows.length+' 条租约';
-    rows.sort(function(a,b){
-      var x=a.ip.split('.').map(Number),y=b.ip.split('.').map(Number);
-      for(var i=0;i<4;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)-(y[i]||0)}
-      return 0
+    // 最后加入的三台：按加入时间倒序取前三，名称分别红/绿/蓝高亮（与排序方式无关）。
+    var colorMap={};
+    var timed=rows.filter(function(n){return !!n.createdAt}).slice().sort(function(a,b){
+      return String(b.createdAt).localeCompare(String(a.createdAt))
     });
+    if(timed[0])colorMap[timed[0].id]='#ff5c5c';
+    if(timed[1])colorMap[timed[1].id]='#2ecc71';
+    if(timed[2])colorMap[timed[2].id]='#5b9cff';
+    window._nameColors=colorMap;
+    window._serverRelayId=d.server_relay_id||'ffffffffffffffff';
+    if($('defaultRelay'))$('defaultRelay').checked=!!d.default_server_relay;
+    applySort(rows);
     window._rows=rows;window._cidr=d.cidr;window._allNodes=d.nodes||[];
     $('offlineCount').textContent='离线 '+rows.filter(function(n){return n.hasNode&&!n.online}).length;
     renderRows();
@@ -952,7 +1014,7 @@ function renderRows(){
       var state=!n.hasNode?'<span class="tag">节点已删除</span>':('<span class="dot '+(n.online?'on':'off')+'"></span>'+(n.online?'在线':'离线'));
       tr.innerHTML='<td><input type="checkbox" class="node-chk" value="'+esc(n.id)+'"></td>'+
         '<td>'+state+'</td>'+
-        '<td>'+esc(n.name)+(n.banned?' <span class="tag">已禁用</span>':'')+'</td>'+
+        '<td>'+(function(){var c=(window._nameColors||{})[n.id];return c?'<span style="color:'+c+';font-weight:600">'+esc(n.name)+'</span>':esc(n.name)})()+(n.banned?' <span class="tag">已禁用</span>':'')+'</td>'+
         '<td class="mono">'+esc(n.ip)+'</td>'+
         '<td>'+esc(n.platform||'-')+'</td>'+
         '<td class="mono">'+esc(n.version||'-')+'</td>'+
@@ -964,8 +1026,10 @@ function renderRows(){
       var relayCell=tr.querySelector('.relay-cell');
       if(n.hasNode){
         var sel=document.createElement('select');
-        sel.title='该节点无法直连时由哪个节点转发';
+        sel.title='其它节点与该节点无法直连时由谁转发';
         var none=document.createElement('option');none.value='';none.textContent='直连';sel.appendChild(none);
+        var srv=document.createElement('option');srv.value=window._serverRelayId||'ffffffffffffffff';srv.textContent='★ 服务器中继';
+        if(n.relay===srv.value)srv.selected=true;sel.appendChild(srv);
         (window._allNodes||[]).forEach(function(m){
           if(m.id===n.id)return;
           var o=document.createElement('option');o.value=m.id;o.textContent=m.name+' ('+m.ip+')';
