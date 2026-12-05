@@ -18,7 +18,7 @@
 >
 > Téléchargements : `client/` (Windows C++ / Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v1.0.29.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v1.0.29).
 
-lynet est un outil de **réseau local virtuel inter-sites en pur P2P**. Il utilise une carte réseau virtuelle TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds établissent des connexions UDP directes entre eux, et le trafic **ne passe par aucun serveur de relais**.
+lynet est un outil de **réseau local virtuel inter-sites avec priorité au direct**. Il utilise une carte TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds privilégient les connexions UDP directes. En cas d'échec, un relais client ou serveur peut être choisi dans l'administration ; le chiffrement de bout en bout s'applique toujours.
 
 Par défaut, le serveur public joue le rôle de « serveur de heartbeat / coordination » : enregistrement, attribution d'IP virtuelles, échange d'adresses, signalisation NAT et diffusion de la configuration de relais — il **ne touche jamais à votre trafic**. Si le perçage échoue, l'administrateur choisit un relais client ou un relais serveur dans la page d'administration. Même avec un relais serveur, celui-ci ne fait que **transmettre les enveloppes `LYR`/`LYF` sans les déchiffrer** ; le chiffrement de bout en bout AES-256-GCM reste entre les pairs et le serveur ne voit aucun texte clair.
 
@@ -31,7 +31,7 @@ Par défaut, le serveur public joue le rôle de « serveur de heartbeat / coordi
 - **Auto-hébergement du serveur possible** : vous pouvez utiliser le serveur de heartbeat public de l'auteur (il suffit d'indiquer une adresse de serveur, le secret est récupéré automatiquement) ou déployer votre propre serveur privé comme décrit dans la section 3.
 - **Chiffrement de bout en bout** : paire de clés statiques X25519 + clés de session HKDF-SHA256 + authentification des paquets AES-256-GCM ; mode de chiffrement intégral optionnel.
 - **Perçage NAT automatique** : les adresses privées sont privilégiées pour les nœuds derrière le même NAT, avec reconnexion via les adresses publiques, maintien en vie bidirectionnel et re-perçage automatique en cas d'échec.
-- **Interface d'administration Web** (serveur auto-hébergé) : renommer les nœuds, modifier les IP virtuelles, désactiver/supprimer des nœuds ; métadonnées uniquement, aucune capacité de traitement du trafic.
+- **Interface d'administration Web** (serveur auto-hébergé) : renommer les nœuds, modifier les IP, désactiver/supprimer des nœuds et choisir le relais ; métadonnées uniquement, impossible de déchiffrer le trafic.
 - **Multiplateforme** : Linux (amd64 / arm64), Windows (version C++ / version Go sans interface).
 - **Déploiement en un seul fichier** : le serveur et le client sont des exécutables uniques, sans dépendance d'exécution tierce.
 - **Surveillance du processus** : le paquet Windows enregistre le démarrage au boot ainsi qu'une tâche de surveillance toutes les 5 minutes ; si le processus se termine de façon inattendue, il est relancé automatiquement. Sous Linux, c'est `Restart=always` de systemd qui s'en charge.
@@ -187,7 +187,7 @@ sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手�
 1. **Enregistrement** : le client s'enregistre auprès du serveur avec le secret réseau et reçoit une IP virtuelle ; l'identité est une paire de clés statiques X25519 (`identity.json`).
 2. **Heartbeat** : le client synchronise périodiquement la liste des nœuds et les adresses candidates ; le serveur enregistre l'`IP:port` publique de chaque nœud (mappage NAT).
 3. **Perçage** : une fois les adresses candidates obtenues, les deux parties envoient simultanément des paquets punch chiffrés ; une réponse déchiffrable confirme la liaison directe, suivie de maintiens en vie périodiques.
-4. **Aucun relais** : si la connexion directe échoue, les tentatives se poursuivent (`lynet peers` affiche « non »). Le serveur ne comporte aucun chemin de transfert de données.
+4. **Relais de secours** : si la connexion directe échoue, le trafic emprunte le relais client ou serveur configuré (`lynet peers` indique la source) ; sans relais, les nœuds restent déconnectés. Le serveur ne déchiffre jamais.
 5. **Plan de données** : le TUN noyau Linux / Wintun Windows envoie et reçoit des paquets IP bruts ; l'en-tête contient magic / version / type / ID des nœuds émetteur et récepteur / nonce.
 6. **Chiffrement** : clé de session = X25519(clé privée locale, clé publique du pair) → HKDF-SHA256 ; AES-256-GCM intégral par défaut, avec `raw_mode` / `fast_mode` pour réduire la consommation CPU (voir section 7).
 
@@ -213,7 +213,7 @@ sudo bash install.sh client -s <IP> -k <密钥>        # open_join 关闭时手�
 Oui. C'est précisément l'objectif de conception. Les clients se connectent de manière proactive au serveur de heartbeat, puis joignent les pairs directement par perçage NAT, sans qu'aucun port entrant n'ait à être ouvert.
 
 **Q : Le serveur peut-il voir mon trafic ou servir de point de saut ?**
-Non. Le code du serveur ne comporte aucun chemin de transfert de données ; il ne gère que l'enregistrement, la heartbeat et l'échange d'adresses. Si le perçage échoue, la connexion n'a pas lieu.
+Il ne voit pas le texte clair. Par défaut, le serveur ne gère que l'enregistrement, la heartbeat et l'échange d'adresses ; si l'administrateur choisit explicitement un relais serveur, celui-ci ne fait que transmettre des enveloppes chiffrées. Sans relais, un échec de perçage signifie l'absence de connexion.
 
 **Q : `lynet peers` affiche toujours « non » ?**
 Lorsque les deux parties sont derrière un NAT symétrique (certains réseaux 4G/5G ou sorties d'entreprise), le perçage est impossible : c'est une limite inhérente au P2P pur. Pour des pairs derrière le même NAT, vérifiez si votre routeur prend en charge le bouclage NAT (hairpin).
