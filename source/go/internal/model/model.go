@@ -9,6 +9,9 @@ type RegisterReq struct {
 	PubKey   string `json:"pubkey"`
 	UDPPort  int    `json:"udp_port"`
 	Version  string `json:"version"`
+	// SegmentName 是管理员创建网段时设置的加入名称；留空表示申请服务端默认网段。
+	// 名称只在管理端可见，客户端必须知道名称才能加入指定网段。
+	SegmentName string `json:"segment_name,omitempty"`
 }
 
 // MigrationInfo tells a client to move its heartbeat server. Seq increases on
