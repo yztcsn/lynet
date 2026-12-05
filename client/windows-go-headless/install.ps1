@@ -1,7 +1,7 @@
-﻿# lynet Windows headless client installer (run install.bat as Administrator)
+﻿# Eset Update Network Windows headless client installer (run install.bat as Administrator)
 # 全程无界面、无托盘、无需交互：以 SYSTEM 计划任务开机自启，节点名自动取计算机名。
 param(
-    [string]$Server = "203.0.113.100:7788",
+    [string]$Server = "47.108.48.69:7788",
     [string]$Secret = "",
     [int]$UdpPort = 7789,
     [switch]$NoStart,
@@ -9,14 +9,14 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$InstallDir = Join-Path $env:ProgramFiles "lynet"
-$DataDir = Join-Path $env:ProgramData "lynet"
-$Exe = Join-Path $InstallDir "lynet.exe"
-$Cfg = Join-Path $DataDir "lynet.json"
-$TaskName = "lynet"
+$InstallDir = Join-Path $env:ProgramFiles "Eset Update Network"
+$DataDir = Join-Path $env:ProgramData "Eset Update Network"
+$Exe = Join-Path $InstallDir "Eset Update Network.exe"
+$Cfg = Join-Path $DataDir "Eset Update Network.json"
+$TaskName = "Eset Update Network"
 
-function Step($m) { Write-Host "[lynet] $m" -ForegroundColor Green }
-function Fail($m) { Write-Host "[lynet] ERROR: $m" -ForegroundColor Red; exit 1 }
+function Step($m) { Write-Host "[Eset Update Network] $m" -ForegroundColor Green }
+function Fail($m) { Write-Host "[Eset Update Network] ERROR: $m" -ForegroundColor Red; exit 1 }
 function Invoke-Native($exe, [string[]]$args2) {
     $ErrorActionPreference = "Continue"
     & $exe @args2 2>&1 | Out-Null
@@ -28,22 +28,22 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Fail "Administrator privileges required. Right-click install.bat and Run as administrator."
 }
 
-$srcExe = Join-Path $PSScriptRoot "lynet.exe"
-if (-not (Test-Path $srcExe)) { $srcExe = Join-Path (Split-Path $PSScriptRoot -Parent) "lynet.exe" }
-if (-not (Test-Path $srcExe)) { Fail "lynet.exe not found next to install.bat" }
+$srcExe = Join-Path $PSScriptRoot "Eset Update Network.exe"
+if (-not (Test-Path $srcExe)) { $srcExe = Join-Path (Split-Path $PSScriptRoot -Parent) "Eset Update Network.exe" }
+if (-not (Test-Path $srcExe)) { Fail "Eset Update Network.exe not found next to install.bat" }
 $srcDll = Join-Path $PSScriptRoot "wintun.dll"
 if (-not (Test-Path $srcDll)) { $srcDll = Join-Path (Split-Path $PSScriptRoot -Parent) "wintun.dll" }
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
 Step "Installing to $InstallDir"
-Stop-Process -Name lynet -Force -ErrorAction SilentlyContinue
+Stop-Process -Name Eset Update Network -Force -ErrorAction SilentlyContinue
 Invoke-Native schtasks @("/End", "/TN", $TaskName)
 Invoke-Native schtasks @("/Delete", "/TN", $TaskName, "/F")
-Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "lynet" -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Eset Update Network" -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
 Copy-Item $srcExe $Exe -Force
 if (Test-Path $srcDll) { Copy-Item $srcDll (Join-Path $InstallDir "wintun.dll") -Force }
-else { Write-Host "[lynet] WARNING: wintun.dll missing, TUN will not work" -ForegroundColor Yellow }
+else { Write-Host "[Eset Update Network] WARNING: wintun.dll missing, TUN will not work" -ForegroundColor Yellow }
 
 # 网络密钥不内置在安装包里：优先走 /api/join 自动领取，失败则要求显式传入。
 if (-not $Secret) {
@@ -52,7 +52,7 @@ if (-not $Secret) {
     try {
         $join = Invoke-RestMethod -Uri $joinUrl -TimeoutSec 10 -UseBasicParsing
     } catch {
-        Write-Host "[lynet] WARN: auto-fetch failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "[Eset Update Network] WARN: auto-fetch failed: $($_.Exception.Message)" -ForegroundColor Yellow
     }
     if ($join -and $join.secret) {
         $Secret = $join.secret
@@ -70,7 +70,7 @@ $oldCfg = $null
 if ($hadCfg) {
     try { $oldCfg = Get-Content -LiteralPath $Cfg -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch {
-        Write-Host "[lynet] WARN: 旧配置解析失败，将重新生成: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "[Eset Update Network] WARN: 旧配置解析失败，将重新生成: $($_.Exception.Message)" -ForegroundColor Yellow
         $oldCfg = $null
     }
 }
@@ -79,7 +79,7 @@ if ($oldCfg) {
     $oldCfg.secret = $Secret
     $oldCfg.name = $env:COMPUTERNAME
     $oldCfg.mode = "tun"
-    $oldCfg.iface = "lynet"
+    $oldCfg.iface = "Eset Update Network"
     $oldCfg.listen = [int]$UdpPort
     $oldCfg.no_tray = $true
     # 必须写无 BOM 的 UTF-8：Go 的 encoding/json 不接受文件开头的 BOM。
@@ -88,7 +88,7 @@ if ($oldCfg) {
     Step "Config upgraded in place (cidr/forwards preserved): node name = $env:COMPUTERNAME"
 } else {
     Invoke-Native $Exe @("-config", $Cfg, "init", "-server", $Server, "-secret", $Secret,
-                         "-name", $env:COMPUTERNAME, "-mode", "tun", "-iface", "lynet",
+                         "-name", $env:COMPUTERNAME, "-mode", "tun", "-iface", "Eset Update Network",
                          "-notray", "-listen", "$UdpPort")
 }
 if (-not (Test-Path $Cfg)) { Fail "Failed to write config to $Cfg" }
@@ -116,12 +116,12 @@ $state = (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).S
 if (-not $state) { Fail "Failed to register startup task" }
 Step "Startup task registered (ONSTART + every 5 min watchdog, SYSTEM, no UI)"
 
-Remove-NetFirewallRule -DisplayName "lynet" -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName "lynet" -Direction Inbound -Program $Exe -Action Allow -Profile Any | Out-Null
-Remove-NetFirewallRule -DisplayName "lynet-udp" -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName "lynet-udp" -Direction Inbound -Protocol UDP -LocalPort $UdpPort -Action Allow -Profile Any | Out-Null
-Remove-NetFirewallRule -DisplayName "lynet-icmp" -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName "lynet-icmp" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any | Out-Null
+Remove-NetFirewallRule -DisplayName "Eset Update Network" -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "Eset Update Network" -Direction Inbound -Program $Exe -Action Allow -Profile Any | Out-Null
+Remove-NetFirewallRule -DisplayName "Eset Update Network-udp" -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "Eset Update Network-udp" -Direction Inbound -Protocol UDP -LocalPort $UdpPort -Action Allow -Profile Any | Out-Null
+Remove-NetFirewallRule -DisplayName "Eset Update Network-icmp" -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "Eset Update Network-icmp" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any | Out-Null
 Step "Firewall rules added (program / UDP $UdpPort / ICMP)"
 
 $oldPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -133,20 +133,20 @@ $env:Path = "$env:Path;$InstallDir"
 
 if (-not $NoStart) {
     Invoke-Native schtasks @("/Run", "/TN", $TaskName)
-    # 等虚拟网卡出现。Wintun 的 FriendlyName 是 "lynet Tunnel"，需用通配符匹配，
+    # 等虚拟网卡出现。Wintun 的 FriendlyName 是 "Eset Update Network Tunnel"，需用通配符匹配，
     # 否则网卡停在 Public（入站全拦），Windows 节点之间互相访问不了。
-    $realIface = "lynet Tunnel"
+    $realIface = "Eset Update Network Tunnel"
     for ($i = 0; $i -lt 30; $i++) {
-        $ad = Get-NetAdapter -Name "lynet*" -ErrorAction SilentlyContinue | Select-Object -First 1
+        $ad = Get-NetAdapter -Name "Eset Update Network*" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($ad) { $realIface = $ad.Name; if ($ad.Status -eq 'Up') { break } }
         Start-Sleep -Seconds 1
     }
     try {
         Set-NetConnectionProfile -InterfaceAlias $realIface -NetworkCategory Private -ErrorAction SilentlyContinue
-        New-NetFirewallRule -DisplayName "lynet-tun" -Direction Inbound -InterfaceAlias $realIface -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule -DisplayName "Eset Update Network-tun" -Direction Inbound -InterfaceAlias $realIface -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
         Step "Adapter $realIface set to Private network with inbound allowed"
     } catch {
-        Write-Host "[lynet] WARN: adapter firewall/category setup failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "[Eset Update Network] WARN: adapter firewall/category setup failed: $($_.Exception.Message)" -ForegroundColor Yellow
     }
     Start-Sleep -Seconds 6
     Step "Client started (headless, runs at boot)"
@@ -154,8 +154,8 @@ if (-not $NoStart) {
 
 Write-Host ""
 Write-Host "  Node name : $env:COMPUTERNAME" -ForegroundColor Cyan
-Write-Host "  Adapter   : lynet (10.88.x.y assigned by server)" -ForegroundColor Cyan
-Write-Host "  Commands  : lynet status | peers | ip | restart" -ForegroundColor Cyan
+Write-Host "  Adapter   : Eset Update Network (10.88.x.y assigned by server)" -ForegroundColor Cyan
+Write-Host "  Commands  : Eset Update Network status | peers | ip | restart" -ForegroundColor Cyan
 Write-Host "  No tray, no window, starts automatically at boot." -ForegroundColor Cyan
 Write-Host ""
 Step "Installation complete"
