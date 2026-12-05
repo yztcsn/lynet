@@ -10,7 +10,7 @@
 
 | 詳細ユーザーマニュアル | 中文 | English | Русский | 日本語 | Français |
 | --- | --- | --- | --- | --- | --- |
-| [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
+| リンク | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
 > ## 🆕 最新バージョン v1.0.34：完全なリレー体系 + 双方向マッチング
 >
