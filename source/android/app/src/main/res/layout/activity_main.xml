@@ -47,7 +47,7 @@
                 android:id="@+id/edServer"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:hint="例如 203.0.113.100:7788"
+                android:hint="例如 47.108.48.69:7788"
                 android:inputType="textUri"
                 android:singleLine="true"
                 android:textSize="15sp"
