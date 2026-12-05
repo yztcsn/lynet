@@ -60,7 +60,7 @@ Nœud A ──relais serveur─── Nœud B          (NAT symétrique / CGNAT)
 1. Téléchargez `lynet-client-windows-go-headless.zip` depuis la Release et décompressez-le où vous voulez.
 2. Modifiez si besoin la première ligne de `install.bat` :
    ```bat
-   set "SERVER=203.0.113.100:7788"
+   set "SERVER=47.108.48.69:7788"
    ```
 3. **Clic droit sur `install.bat` → Exécuter en tant qu'administrateur**.
 
@@ -87,7 +87,7 @@ Téléchargez `lynet-client-linux-amd64.tar.gz` ou `lynet-client-linux-arm64.tar
 
 ```bash
 cd lynet-client-linux-*
-sudo bash install.sh client -s 203.0.113.100:7788
+sudo bash install.sh client -s 47.108.48.69:7788
 ```
 
 Avec un serveur auto-hébergé et `open_join` désactivé, indiquez le secret :
