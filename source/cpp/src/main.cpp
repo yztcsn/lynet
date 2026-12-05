@@ -42,10 +42,18 @@
 using namespace std;
 
 static const int MAGIC0 = 0x4c, MAGIC1 = 0x59, VERSION = 1;
-static const string CLIENT_VERSION = "1.0.25";
+static const string CLIENT_VERSION = "1.0.29";
 static const int TYPE_PUNCH = 1, TYPE_DATA = 2, TYPE_FAST = 3, TYPE_RAW = 4;
 static const int INNER_IP = 1, INNER_PING = 2, INNER_PONG = 3, INNER_STREAM = 4, INNER_KEEP = 5, INNER_RELAY = 7;
 static const uint8_t RELAY_REQUEST = 1, RELAY_FORWARD = 2;
+// Server-relay envelopes. Pure forwarder: the server never decrypts.
+// Up  : 'L' 'Y' 'R' 1 | target(8) | origin(8) | toklen(1) | token(N) | LY frame
+// Down: 'L' 'Y' 'F' 1 | origin(8) | LY frame
+static const int RELAY_UP0 = 0x4c, RELAY_UP1 = 0x59, RELAY_UP2 = 0x52;
+static const int RELAY_DOWN0 = 0x4c, RELAY_DOWN1 = 0x59, RELAY_DOWN2 = 0x46;
+static const uint8_t RELAY_ENV_VER = 1;
+static const size_t RELAY_UP_HEAD = 4 + 8 + 8 + 1, RELAY_DOWN_HEAD = 4 + 8;
+static const string SERVER_RELAY_ID = "ffffffffffffffff";
 
 static string jsonEscape(const string& s); // 定义在下方，saveToken/注册请求提前使用
 
@@ -453,6 +461,8 @@ static map<string, Peer> g_peers;
 static map<string, map<string, uint64_t>> g_prflx;
 // Administrator-configured relay routes: target hex ID -> relay hex ID.
 static map<string, string> g_relayRoutes;
+// Server-side toggle: relay node pairs with no direct path and no explicit relay.
+static bool g_defaultServerRelay = false;
 
 // findPeerLocked returns a stable peer pointer; caller must hold g_peerMu.
 static Peer* findPeerLocked(const string& key) {
@@ -967,14 +977,22 @@ static string relayFor(Peer& p) {
     if (it != g_relayRoutes.end() && it->second != key && it->second != self) return it->second;
     if (!p.relayVia.empty() && p.relayVia != key && p.relayVia != self
         && (nowMs() - p.relayViaAt) < RELAY_ROUTE_TTL_MS) return p.relayVia;
+    if (g_defaultServerRelay) return SERVER_RELAY_ID;
     return "";
 }
+
+// sendToServerRelay wraps an end-to-end sealed frame for server forwarding.
+static void sendToServerRelay(Peer& p, const vector<uint8_t>& inner);
 
 // sendToPeerRouted applies relay routes only to real data frames. Probe packets
 // stay direct so hole punching and path quality tracking are never masked.
 static void sendToPeerRouted(Peer& p, int typ, const vector<uint8_t>& inner) {
     if (typ == TYPE_DATA && !inner.empty() && (inner[0] == INNER_IP || inner[0] == INNER_STREAM)) {
         string via = relayFor(p);
+        if (via == SERVER_RELAY_ID) {
+            sendToServerRelay(p, inner);
+            return;
+        }
         if (!via.empty()) {
             Peer* rp = NULL;
             {
@@ -989,6 +1007,40 @@ static void sendToPeerRouted(Peer& p, int typ, const vector<uint8_t>& inner) {
         }
     }
     sendToPeer(p, typ, inner);
+}
+
+// sendToServerRelay seals a real data frame for the target end-to-end, then
+// wraps it in an upstream 'L' 'Y' 'R' envelope for the coordination server to
+// forward. The server never sees plaintext.
+static void sendToServerRelay(Peer& p, const vector<uint8_t>& inner) {
+    if (g_serverUdp.empty() || g_token.empty()) return;
+    size_t c = g_serverUdp.find(':');
+    if (c == string::npos) return;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)atoi(g_serverUdp.substr(c+1).c_str()));
+    addr.sin_addr.S_un.S_addr = inet_addr(g_serverUdp.substr(0,c).c_str());
+    // Always use the standard full-encryption frame for relaying, even if the
+    // peers once negotiated fast/raw on a now-broken direct path. This keeps all
+    // three clients interoperable and avoids plaintext via raw mode.
+    static thread_local vector<uint8_t> frame;
+    frame.resize(32 + inner.size() + 16);
+    frame[0]=MAGIC0; frame[1]=MAGIC1; frame[2]=VERSION; frame[3]=TYPE_DATA;
+    memcpy(&frame[4], g_id.id, 8); memcpy(&frame[12], p.id, 8);
+    uint8_t nonce[12]; fastNonce(nonce);
+    memcpy(&frame[20], nonce, 12);
+    uint8_t tag[16];
+    aesGcmEncrypt(p.key, nonce, inner.data(), inner.size(), frame.data(), 20, &frame[32], tag);
+    memcpy(&frame[32 + inner.size()], tag, 16);
+    size_t tk = g_token.size() > 255 ? 255 : g_token.size();
+    vector<uint8_t> env(RELAY_UP_HEAD + tk + frame.size());
+    env[0]=RELAY_UP0; env[1]=RELAY_UP1; env[2]=RELAY_UP2; env[3]=RELAY_ENV_VER;
+    memcpy(&env[4], p.id, 8);
+    memcpy(&env[12], g_id.id, 8);
+    env[20] = (uint8_t)tk;
+    if (tk) memcpy(&env[21], g_token.data(), tk);
+    if (!frame.empty()) memcpy(&env[21+tk], frame.data(), frame.size());
+    udpSendTo(addr, env.data(), (int)env.size());
 }
 
 static string encodeKeep(const vector<string>& items) {
@@ -1283,6 +1335,37 @@ static vector<string> prflxReports() {
 
 static void handleUdpPacket(const uint8_t* pkt, int n, const sockaddr_in& from) {
     if (n < 24) return;
+    // Downstream server-relay envelope: 'L' 'Y' 'F' 1 | origin(8) | LY frame.
+    // Delivered by the server, not the origin itself: decrypt with the origin's
+    // session, learn a reverse server route, dispatch inner data, but never
+    // touch direct-path bookkeeping (candidates / active / confirmedRx).
+    if (pkt[0] == RELAY_DOWN0 && pkt[1] == RELAY_DOWN1 && pkt[2] == RELAY_DOWN2 &&
+        pkt[3] == RELAY_ENV_VER && (size_t)n > RELAY_DOWN_HEAD) {
+        uint8_t originId[8];
+        memcpy(originId, pkt + 4, 8);
+        if (memcmp(originId, g_id.id, 8) != 0) {
+            Peer* op = NULL;
+            {
+                lock_guard<recursive_mutex> lk(g_peerMu);
+                op = findPeerLocked(keyOf(originId));
+                if (op) { op->relayVia = SERVER_RELAY_ID; op->relayViaAt = nowMs(); }
+            }
+            const uint8_t* frame = pkt + RELAY_DOWN_HEAD;
+            int fn = n - (int)RELAY_DOWN_HEAD;
+            if (op && fn >= 48 && frame[0] == MAGIC0 && frame[1] == MAGIC1 &&
+                frame[2] == VERSION && frame[3] == TYPE_DATA) {
+                static thread_local vector<uint8_t> srvInner;
+                srvInner.resize(fn - 48);
+                if (aesGcmDecrypt(op->key, frame + 20, frame + 32, fn - 48,
+                                  frame + fn - 16, frame, 20, srvInner.data())) {
+                    sockaddr_in fake = from; // data frames (InnerIP/Stream) ignore 'from'
+                    handleInner(*op, srvInner.data(), srvInner.size(), fake);
+                    return;
+                }
+            }
+        }
+        return;
+    }
     // 源地址落在虚拟网段内，说明是隧道自身报文被路由回来的产物，
     // 不可能是真实对端的物理地址；丢弃以免污染活跃路径与候选列表。
     if (isVirtualAddr(from.sin_addr.S_un.S_addr)) return;
@@ -1968,6 +2051,7 @@ static void syncLoop() {
                     }
                 }
             }
+            g_defaultServerRelay = j.boolean("default_server_relay", false);
             set<string> seen;
             lock_guard<recursive_mutex> lk(g_peerMu);
             g_relayRoutes.swap(relays);
