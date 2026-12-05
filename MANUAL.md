@@ -60,7 +60,7 @@ lynet 是一个**直连优先的虚拟局域网（VPN）**工具。它用 TUN �
 1. 从 Release 下载 `lynet-client-windows-go-headless.zip`，解压到任意目录。
 2. 编辑 `install.bat` 顶部（如需换服务器）：
    ```bat
-   set "SERVER=203.0.113.100:7788"
+   set "SERVER=47.108.48.69:7788"
    ```
 3. **右键 `install.bat` → 以管理员身份运行**。
 
@@ -87,7 +87,7 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1 -RemoveConfig
 
 ```bash
 cd lynet-client-linux-*
-sudo bash install.sh client -s 203.0.113.100:7788
+sudo bash install.sh client -s 47.108.48.69:7788
 ```
 
 自建服务端且关闭了 `open_join` 时需指定密钥：
