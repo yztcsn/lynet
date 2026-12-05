@@ -33,7 +33,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.34"
+const Version = "1.0.35"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -71,6 +71,7 @@ type nodeState struct {
 	Version    string   `json:"version,omitempty"`
 	PubKey     string   `json:"pubkey"`
 	IP         string   `json:"ip"`
+	SegmentID  string   `json:"segment_id,omitempty"` // 该客户端所属网段，空值按默认网段处理
 	Token      string   `json:"token"`
 	UDPPort    int      `json:"udp_port"`
 	LastSeen   int64    `json:"last_seen"`
@@ -87,6 +88,7 @@ type nodeState struct {
 // 不再永久保留——节点删除/注销立即释放，长期离线由 sweepLeases 回收。
 type leaseState struct {
 	IP        string `json:"ip"`
+	SegmentID string `json:"segment_id,omitempty"` // 租约绑定的网段
 	Name      string `json:"name,omitempty"`       // 节点名称快照，便于回收日志辨认
 	CreatedAt int64  `json:"created_at,omitempty"` // 租约创建时间
 }
@@ -94,6 +96,12 @@ type leaseState struct {
 type state struct {
 	Nodes  map[string]*nodeState  `json:"nodes"`
 	Leases map[string]*leaseState `json:"leases"` // nodeID -> 租约
+	// Segments 是全部可加入网段；空 map 会在首次使用时从 cfg.CIDR 升级。
+	Segments map[string]*segmentState `json:"segments,omitempty"`
+	// DefaultSegment 是新装客户端未指定网段名称时自动加入的网段 ID。
+	DefaultSegment string `json:"default_segment,omitempty"`
+	// Denied 记录被管理员删除的客户端：这些 ID 不再允许注册或申请网段。
+	Denied map[string]int64 `json:"denied,omitempty"`
 	// Relays maps a target node ID to the node ID selected by the administrator
 	// as its designated relay. Persisted so a server restart keeps the topology.
 	Relays map[string]string `json:"relays,omitempty"`
@@ -231,6 +239,26 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/register", s.auth(s.handleRegister))
 	mux.HandleFunc("/api/sync", s.auth(s.handleSync))
+	// 客户端按名称解析网段（名称不公开列出，必须知道才能加入）。
+	mux.HandleFunc("/api/segment", s.auth(func(w http.ResponseWriter, r *http.Request, body []byte) {
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, map[string]any{"error": "请求解析失败"})
+			return
+		}
+		s.mu.Lock()
+		seg := s.segmentByNameLocked(req.Name)
+		if seg == nil {
+			s.mu.Unlock()
+			writeJSON(w, map[string]any{"error": "网段名称不存在"})
+			return
+		}
+		id, cidr := seg.ID, seg.CIDR
+		s.mu.Unlock()
+		writeJSON(w, map[string]any{"ok": true, "id": id, "cidr": cidr})
+	}))
 	mux.HandleFunc("/api/deregister", s.auth(s.handleDeregister))
 	mux.HandleFunc("/api/status", s.auth(s.handleStatus))
 	mux.HandleFunc("/api/ping", func(w http.ResponseWriter, r *http.Request) {
@@ -243,7 +271,14 @@ func main() {
 			return
 		}
 		lg.Printf("节点请求加入网络（自动领取密钥），来源 %s", r.RemoteAddr)
-		writeJSON(w, map[string]any{"ok": true, "secret": cfg.Secret, "cidr": cfg.CIDR, "advertise": s.adv, "version": Version})
+		s.mu.Lock()
+		seg := s.defaultSegmentLocked()
+		cidr := cfg.CIDR
+		if seg != nil {
+			cidr = seg.CIDR
+		}
+		s.mu.Unlock()
+		writeJSON(w, map[string]any{"ok": true, "secret": cfg.Secret, "cidr": cidr, "advertise": s.adv, "version": Version})
 	})
 
 	srv := &http.Server{
@@ -344,9 +379,34 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 	claimToken := r.Header.Get("X-Lynet-Token")
 	s.mu.Lock()
 	ns := s.st.Nodes[req.ID]
+	if _, gone := s.st.Denied[req.ID]; gone {
+		s.mu.Unlock()
+		writeJSON(w, model.RegisterResp{Error: "LYNET_DELETED:该客户端已被管理员删除，不再允许申请网段"})
+		return
+	}
 	if ns != nil && ns.Banned {
 		s.mu.Unlock()
 		writeJSON(w, model.RegisterResp{Error: "该节点已被管理员禁用"})
+		return
+	}
+	// 新节点按客户端提供的网段名称入网；已注册节点以管理端记录的网段为准，
+	// 这样管理员批量迁移后，即使客户端仍带着旧名称也不会被踢回原网段。
+	var seg *segmentState
+	if ns != nil {
+		seg = s.segmentForNodeLocked(ns)
+	} else if strings.TrimSpace(req.SegmentName) != "" {
+		seg = s.segmentByNameLocked(req.SegmentName)
+		if seg == nil {
+			s.mu.Unlock()
+			writeJSON(w, model.RegisterResp{Error: "网段名称不存在，无法加入"})
+			return
+		}
+	} else {
+		seg = s.defaultSegmentLocked()
+	}
+	if seg == nil {
+		s.mu.Unlock()
+		writeJSON(w, model.RegisterResp{Error: "服务端未配置可用网段"})
 		return
 	}
 	// 无论新节点还是老节点重连，都把权威令牌回传给客户端。老版本客户端
@@ -372,7 +432,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 		token = ns.Token
 		// 租约被释放后 ns.IP 会被清空，重连时在这里重新分配。
 		if ns.IP == "" {
-			ip, err := s.allocIPLocked(req.ID, req.Name)
+			ip, err := s.allocIPInSegmentLocked(req.ID, req.Name, seg.ID)
 			if err != nil {
 				s.mu.Unlock()
 				writeJSON(w, model.RegisterResp{Error: err.Error()})
@@ -381,7 +441,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 			ns.IP = ip
 		}
 	} else {
-		ip, err := s.allocIPLocked(req.ID, req.Name)
+		ip, err := s.allocIPInSegmentLocked(req.ID, req.Name, seg.ID)
 		if err != nil {
 			s.mu.Unlock()
 			writeJSON(w, model.RegisterResp{Error: err.Error()})
@@ -390,6 +450,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 		ns = &nodeState{
 			ID:        req.ID,
 			IP:        ip,
+			SegmentID: seg.ID,
 			Token:     randHex(16),
 			CreatedAt: time.Now().Unix(),
 		}
@@ -415,7 +476,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 	s.mu.Unlock()
 	s.save()
 
-	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Migration: migration, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: relayEpoch})
+	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: seg.CIDR, ServerUDP: s.adv, Migration: migration, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: relayEpoch})
 }
 
 // publicDirectEndpoint returns the server-observed endpoint of a node that can
@@ -476,12 +537,19 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		return
 	}
 	s.mu.Lock()
+	// 被删除的客户端即使在册记录已清空，也要收到明确指令，客户端据此退出网段。
+	if _, gone := s.st.Denied[req.ID]; gone {
+		s.mu.Unlock()
+		writeJSON(w, model.SyncResp{Error: "LYNET_DELETED:该客户端已被管理员删除，不再允许申请网段"})
+		return
+	}
 	ns := s.st.Nodes[req.ID]
 	if ns == nil || req.Token == "" || ns.Token != req.Token {
 		s.mu.Unlock()
 		writeJSON(w, model.SyncResp{Error: "节点未注册或令牌失效"})
 		return
 	}
+	seg := s.segmentForNodeLocked(ns)
 	if ns.Banned {
 		ns.LastSeen = 0
 		s.mu.Unlock()
@@ -491,8 +559,10 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	lease := s.st.Leases[req.ID]
 	// 租约被管理端释放、或网段调整过（例如从 10.88 迁移），在下次心跳重新分配新地址，
 	// 让「释放IP」对在线客户端也能真正生效（约 10 秒后热更新）。
-	if lease == nil || lease.IP == "" || !s.inCIDRLocked(ns.IP) || lease.IP != ns.IP || s.ipUsedByOtherOnlineLocked(ns.IP, req.ID) {
-		if newIP, err := s.allocIPLocked(req.ID, ns.Name); err == nil {
+	if lease == nil || lease.IP == "" || !s.inSegmentLocked(seg.ID, ns.IP) ||
+		(lease.SegmentID != "" && lease.SegmentID != seg.ID) ||
+		lease.IP != ns.IP || s.ipUsedByOtherOnlineLocked(ns.IP, req.ID) {
+		if newIP, err := s.allocIPInSegmentLocked(req.ID, ns.Name, seg.ID); err == nil {
 			s.lg.Printf("节点 %s 的地址 %s 租约失效/网段变更/地址冲突，重新分配为 %s", ns.Name, ns.IP, newIP)
 			ns.IP = newIP
 		}
@@ -517,7 +587,7 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	// 全局会合时隙：下一个 10 秒整点。所有在线节点按同一批时刻同时发包，
 	// 让对称 NAT 两端几乎同时打开映射，提高纯 P2P 打洞命中率。
 	rendezvousAt := (now/10 + 1) * 10
-	resp := model.SyncResp{IP: ns.IP, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Now: now, RendezvousAt: rendezvousAt, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: s.st.RelayEpoch}
+	resp := model.SyncResp{IP: ns.IP, CIDR: seg.CIDR, ServerUDP: s.adv, Now: now, RendezvousAt: rendezvousAt, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: s.st.RelayEpoch}
 	// 记录本节点上报的"未直连对端"，并清理过期请求（TTL 40 秒，约两个同步周期）。
 	if s.wantPunch == nil {
 		s.wantPunch = map[string]map[string]int64{}
@@ -553,6 +623,10 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	resp.PunchHints = s.punchHintsLocked(req.ID, rendezvousAt)
 	for id, other := range s.st.Nodes {
 		if id == req.ID {
+			continue
+		}
+		// 网段隔离：不同网段的节点互不出现在对端列表，也不会收到打洞任务。
+		if segmentIDForNode(s, other) != seg.ID {
 			continue
 		}
 		pi := model.PeerInfo{
@@ -744,9 +818,11 @@ func expandPunchEndpoints(endpoints []string) []string {
 // self（other→self）。两种情况都要让双方在同一 at 时刻互打，所以给双方的
 // hint 指向彼此，并附带服务端最新观测到的公网地址（比本地缓存更准）。
 func (s *server) punchHintsLocked(self string, at int64) []model.PunchHint {
+	selfSeg := segmentIDForNode(s, s.st.Nodes[self])
 	wanted := map[string]bool{} // self 想连的（self→other）
 	for to := range s.wantPunch[self] {
-		if other := s.st.Nodes[to]; other != nil && !other.Banned && nodeOnline(other, time.Now().Unix()) {
+		if other := s.st.Nodes[to]; other != nil && !other.Banned && nodeOnline(other, time.Now().Unix()) &&
+			segmentIDForNode(s, other) == selfSeg {
 			wanted[to] = true
 		}
 	}
@@ -755,7 +831,8 @@ func (s *server) punchHintsLocked(self string, at int64) []model.PunchHint {
 		if from == self || m[self] == 0 {
 			continue
 		}
-		if other := s.st.Nodes[from]; other != nil && !other.Banned && nodeOnline(other, time.Now().Unix()) {
+		if other := s.st.Nodes[from]; other != nil && !other.Banned && nodeOnline(other, time.Now().Unix()) &&
+			segmentIDForNode(s, other) == selfSeg {
 			incoming[from] = true
 		}
 	}
@@ -858,19 +935,29 @@ func u32ToAddr(u uint32) netip.Addr {
 //  3. 段内地址仍然随机取，不暴露节点数量或上线顺序；
 //  4. 租约不再永久，节点删除/长期离线由 sweepLeases 回收。
 func (s *server) allocIPLocked(id string, name string) (string, error) {
-	pfx, err := netip.ParsePrefix(s.cfg.CIDR)
+	return s.allocIPInSegmentLocked(id, name, "")
+}
+
+// allocIPInSegmentLocked 在指定网段内分配地址；segID 为空表示默认网段。
+func (s *server) allocIPInSegmentLocked(id, name, segID string) (string, error) {
+	seg := s.segmentByIDLocked(segID)
+	if seg == nil {
+		return "", errors.New("目标网段不存在")
+	}
+	pfx, err := netip.ParsePrefix(seg.CIDR)
 	if err != nil {
 		return "", err
 	}
 	// 防御性校验：addrToU32 只能处理 IPv4，掩码过宽/过窄也会让块计算失真。
 	if !pfx.Addr().Is4() || pfx.Bits() < 8 || pfx.Bits() > 30 {
-		return "", fmt.Errorf("网段 %s 非法：仅支持 IPv4 且掩码位数 8-30", s.cfg.CIDR)
+		return "", fmt.Errorf("网段 %s 非法：仅支持 IPv4 且掩码位数 8-30", seg.CIDR)
 	}
 
 	// 已有租约：同一 ID 之前分过的 IP 且仍在当前网段内，直接复用。
 	// 但若该地址仍被其他在线节点引用，说明状态已冲突，不能复用，重新分配。
 	if leased := s.st.Leases[id]; leased != nil && leased.IP != "" {
-		if a, err := netip.ParseAddr(leased.IP); err == nil && pfx.Contains(a) {
+		a, parseErr := netip.ParseAddr(leased.IP)
+		if (leased.SegmentID == "" || leased.SegmentID == seg.ID) && parseErr == nil && pfx.Contains(a) {
 			if !s.ipUsedByOtherOnlineLocked(leased.IP, id) {
 				// 名称快照随时间更新，便于回收日志辨认
 				if name != "" && leased.Name != name {
@@ -929,7 +1016,7 @@ func (s *server) allocIPLocked(id string, name string) (string, error) {
 		if s.st.Leases == nil {
 			s.st.Leases = map[string]*leaseState{}
 		}
-		s.st.Leases[id] = &leaseState{IP: ip.String(), Name: name, CreatedAt: time.Now().Unix()}
+		s.st.Leases[id] = &leaseState{IP: ip.String(), SegmentID: seg.ID, Name: name, CreatedAt: time.Now().Unix()}
 		return ip.String(), nil
 	}
 	return "", errors.New("地址池已耗尽")
@@ -1105,6 +1192,11 @@ func (s *server) forwardRelay(conn *net.UDPConn, pkt []byte, isV6 bool) {
 		s.mu.Unlock()
 		return
 	}
+	// 网段隔离：即使客户端拿到了跨段的节点 ID，服务器也绝不转发跨段流量。
+	if segmentIDForNode(s, origin) != segmentIDForNode(s, target) {
+		s.mu.Unlock()
+		return
+	}
 	// Server relaying is authorized by the current admin configuration on EVERY
 	// packet, so an edit takes effect immediately even if a client still holds a
 	// stale learned route. Both endpoints are checked because clients learn a
@@ -1240,19 +1332,23 @@ func (s *server) load() {
 	}
 	// leases 单独用 RawMessage 解析，兼容早期版本的 map[string]string 格式。
 	var raw struct {
-		Nodes              map[string]*nodeState `json:"nodes"`
-		Leases             json.RawMessage       `json:"leases"`
-		Relays             map[string]string     `json:"relays"`
-		Migration          *model.MigrationInfo  `json:"migration"`
-		DefaultServerRelay bool                  `json:"default_server_relay,omitempty"`
-		RelayEpoch         int64                 `json:"relay_epoch,omitempty"`
+		Nodes              map[string]*nodeState    `json:"nodes"`
+		Leases             json.RawMessage          `json:"leases"`
+		Relays             map[string]string        `json:"relays"`
+		Migration          *model.MigrationInfo     `json:"migration"`
+		DefaultServerRelay bool                     `json:"default_server_relay,omitempty"`
+		RelayEpoch         int64                    `json:"relay_epoch,omitempty"`
+		Segments           map[string]*segmentState `json:"segments,omitempty"`
+		DefaultSegment     string                   `json:"default_segment,omitempty"`
+		Denied             map[string]int64         `json:"denied,omitempty"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		s.lg.Printf("状态文件损坏，忽略: %v", err)
 		return
 	}
 	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays, Migration: raw.Migration,
-		DefaultServerRelay: raw.DefaultServerRelay, RelayEpoch: raw.RelayEpoch}
+		DefaultServerRelay: raw.DefaultServerRelay, RelayEpoch: raw.RelayEpoch,
+		Segments: raw.Segments, DefaultSegment: raw.DefaultSegment, Denied: raw.Denied}
 	if st.Nodes == nil {
 		st.Nodes = map[string]*nodeState{}
 	}
@@ -1277,6 +1373,7 @@ func (s *server) load() {
 		st.Relays = map[string]string{}
 	}
 	s.st = &st
+	s.ensureSegmentsLocked()
 	// 老版本状态文件可能没有 created_at：用已有的首次心跳记录补齐显示。
 	// 同时把当前在册节点的 IP 继承为租约，升级后这些 IP 不会被分给新节点。
 	for id, n := range st.Nodes {
@@ -1288,7 +1385,7 @@ func (s *server) load() {
 			n.CreatedAt = n.LastSeen
 		}
 		if st.Leases[id] == nil && n.IP != "" {
-			st.Leases[id] = &leaseState{IP: n.IP, Name: n.Name, CreatedAt: n.CreatedAt}
+			st.Leases[id] = &leaseState{IP: n.IP, SegmentID: st.DefaultSegment, Name: n.Name, CreatedAt: n.CreatedAt}
 		} else if lease := st.Leases[id]; lease != nil && lease.Name == "" {
 			lease.Name = n.Name
 		}
