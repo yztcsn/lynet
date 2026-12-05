@@ -841,6 +841,10 @@ th.sortable .arrow{color:#c89bff;margin-left:3px;text-shadow:0 0 8px rgba(168,85
 .off{background:#4a5b70}
 .tag{font-size:10px;padding:1px 5px;border-radius:3px;background:rgba(168,85,247,.15);border:1px solid rgba(168,85,247,.3);color:#c89bff}
 .bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.bar-links{display:flex;gap:16px;align-items:center;flex-wrap:wrap;font-size:12px}
+.bar-links a{color:#6ea8c4;text-decoration:none}
+.bar-links a:hover{text-decoration:underline;color:#7df9ff}
+@media(max-width:900px){.bar-links{display:none}}
 .row{display:flex;gap:6px;flex-wrap:nowrap}
 .mono{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#79c9dd}
 .hide{display:none!important}
@@ -869,6 +873,10 @@ table.node-table th:last-child,table.node-table td:last-child{
 table.node-table thead th:last-child{z-index:3;background:#0b1622}
 /* Center the account setup / login / migration re-auth cards. */
 #setup,#login,#mgLock{max-width:420px;margin-left:auto;margin-right:auto;margin-top:48px}
+/* Auth screens: center the card in the viewport, pin footer text/links to the bottom. */
+body.auth .wrap{display:grid;grid-template-rows:1fr auto;min-height:calc(100vh - 32px);align-items:center;justify-items:center}
+body.auth #setup,body.auth #login{grid-row:1;grid-column:1;width:100%;max-width:420px;margin:0}
+body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
 .footer{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;justify-content:center;margin:22px 0 8px;padding-top:12px;border-top:1px solid rgba(34,211,238,.15);color:#5c8199;font-size:11px;line-height:1.6}
 .footer a{color:#6ea8c4;text-decoration:none}
 .footer a:hover{text-decoration:underline}
@@ -913,6 +921,10 @@ table.node-table thead th:last-child{z-index:3;background:#0b1622}
       <div>
         <h1 style="margin:0">lynet 管理控制台</h1>
         <div class="sub" id="cidr" style="margin:4px 0 0"></div>
+      </div>
+      <div class="bar-links">
+        <a href="https://lynet.1yz.me" target="_blank" rel="noopener">🏠 软件主页 https://lynet.1yz.me</a>
+        <a href="https://github.com/yztcsn/lynet" target="_blank" rel="noopener">GitHub github.com/yztcsn/lynet</a>
       </div>
       <div class="row">
         <button class="ghost" onclick="load()">刷新</button>
@@ -1040,7 +1052,7 @@ table.node-table thead th:last-child{z-index:3;background:#0b1622}
 <script>
 var $=function(id){return document.getElementById(id)};
 function api(p,body){return fetch(p,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):null}).then(function(r){return r.json()})}
-function show(v){['setup','login','app'].forEach(function(k){$(k).classList.add('hide')});$(v).classList.remove('hide')}
+function show(v){['setup','login','app'].forEach(function(k){$(k).classList.add('hide')});$(v).classList.remove('hide');document.body.classList.toggle('auth',v!=='app')}
 function switchTab(k){
   window._punchTab=k;
   $('viewNodes').classList.toggle('hide',k!=='nodes');
