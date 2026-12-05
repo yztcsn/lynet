@@ -33,7 +33,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.30"
+const Version = "1.0.34"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -103,6 +103,15 @@ type state struct {
 	// DefaultServerRelay makes the server relay traffic for node pairs that
 	// cannot connect directly and have no explicit client relay configured.
 	DefaultServerRelay bool `json:"default_server_relay,omitempty"`
+	// RelayEpoch increases on every relay configuration edit. Clients compare
+	// it across heartbeats and drop learned relayVia routes when it changes,
+	// so an edit takes effect without waiting for the 5-minute route TTL.
+	RelayEpoch int64 `json:"relay_epoch,omitempty"`
+}
+
+// bumpRelayEpochLocked marks a relay configuration change. Callers must hold s.mu.
+func (s *server) bumpRelayEpochLocked() {
+	s.st.RelayEpoch++
 }
 
 type server struct {
@@ -402,10 +411,62 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 	ns.LastSeen = time.Now().Unix()
 	ip := ns.IP
 	migration := s.migrationLocked()
+	relayEpoch := s.st.RelayEpoch
 	s.mu.Unlock()
 	s.save()
 
-	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Migration: migration, DefaultServerRelay: s.st.DefaultServerRelay})
+	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Migration: migration, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: relayEpoch})
+}
+
+// publicDirectEndpoint returns the server-observed endpoint of a node that can
+// be reached directly from the public Internet without any hole punching.
+//
+// The decisive signal is that the source port observed by the server equals
+// the port the node reports listening on (ns.UDPPort, default 7789). If a NAT
+// had rewritten the port, the observed port would differ. A matching port
+// means the endpoint is simply "public IP : listening port", which any peer
+// can send to immediately.
+//
+// Returns "" when the port was rewritten, the address is not publicly
+// routable (RFC1918 / loopback / link-local / CGNAT / multicast), the
+// observation is stale, or the port is unknown (older clients).
+func publicDirectEndpoint(ns *nodeState, now int64) string {
+	if ns == nil || ns.UDPPort <= 0 || now-ns.ObservedAt > 120 {
+		return ""
+	}
+	// Prefer the IPv4 observation (the classic "public IP:7789" case), then
+	// fall back to the IPv6 one; both must still pass the port-equality test.
+	for _, observed := range []string{ns.Observed, ns.ObservedV6} {
+		if observed == "" {
+			continue
+		}
+		ap, err := netip.ParseAddrPort(observed)
+		if err != nil || ap.Port() == 0 || int(ap.Port()) != ns.UDPPort {
+			continue
+		}
+		if !isPubliclyRoutable(ap.Addr()) {
+			continue
+		}
+		return ap.String()
+	}
+	return ""
+}
+
+// isPubliclyRoutable reports whether ip is a globally routable unicast
+// address. Go's IsPrivate covers RFC1918 but not the CGNAT 100.64.0.0/10 block,
+// which is also not reachable directly, so it is excluded explicitly.
+func isPubliclyRoutable(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	if ip.Is4() {
+		v := ip.As4()
+		if v[0] == 100 && v[1] >= 64 && v[1] <= 127 { // 100.64.0.0/10 CGNAT
+			return false
+		}
+	}
+	return true
 }
 
 func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -438,6 +499,11 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	}
 	ns.LastSeen = time.Now().Unix()
 	ns.Local = req.LocalEndpoints
+	// 端口可能随客户端重启变化；保持最新值，publicDirectEndpoint 依赖它
+	// 判断观测端口是否被 NAT 改写。
+	if req.UDPPort > 0 {
+		ns.UDPPort = req.UDPPort
+	}
 	if req.Name != "" && !ns.CustomName {
 		ns.Name = req.Name
 	}
@@ -451,7 +517,7 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	// 全局会合时隙：下一个 10 秒整点。所有在线节点按同一批时刻同时发包，
 	// 让对称 NAT 两端几乎同时打开映射，提高纯 P2P 打洞命中率。
 	rendezvousAt := (now/10 + 1) * 10
-	resp := model.SyncResp{IP: ns.IP, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Now: now, RendezvousAt: rendezvousAt, DefaultServerRelay: s.st.DefaultServerRelay}
+	resp := model.SyncResp{IP: ns.IP, CIDR: s.cfg.CIDR, ServerUDP: s.adv, Now: now, RendezvousAt: rendezvousAt, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: s.st.RelayEpoch}
 	// 记录本节点上报的"未直连对端"，并清理过期请求（TTL 40 秒，约两个同步周期）。
 	if s.wantPunch == nil {
 		s.wantPunch = map[string]map[string]int64{}
@@ -509,6 +575,11 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		}
 		pi.Endpoints = append(pi.Endpoints, s.prflxForLocked(req.ID, id, now)...)
 		pi.Endpoints = append(pi.Endpoints, other.Local...)
+		// Tell peers that this node is publicly reachable so they can connect
+		// straight to its listening port without waiting for hole punching.
+		if pi.Online {
+			pi.PublicEP = publicDirectEndpoint(other, now)
+		}
 		resp.Peers = append(resp.Peers, pi)
 	}
 	resp.Relays = s.relayMapLocked()
@@ -628,9 +699,14 @@ func (s *server) prflxForLocked(observer, peer string, now int64) []string {
 
 // punchPortSpan 是定向打洞时对每个观测端口向两侧预测的候选数（±1…±64）。
 // 对称 NAT 的访问目标不同会分配不同外部端口，服务端观测端口只是起点。
-const punchPortSpan = 64
+// 展开范围要与客户端定向打洞轮次匹配：每个观测地址展开成 2*span+1 个候选，
+// 客户端再乘打洞轮次和每轮包数。span 过大会制造海量无效探测包（曾有
+// span=64 + 15 轮 = 每地址近 4000 包/会合，收发比 15:1，反而冲垮 NAT 映射
+// 窗口，导致固定公网 IP 的对端长期收不到回包、显示非直连）。收敛到 ±8，
+// 与客户端端口预测范围一致，命中率不降、发包量减少约 80%。
+const punchPortSpan = 8
 
-// expandPunchEndpoints 把观测地址扩展为“精确端口 + ±1…±16”候选。
+// expandPunchEndpoints 把观测地址扩展为“精确端口 + ±1…±8”候选。
 // 顺序为 exact, +1, -1, +2, -2 ...，让最可能的端口先被扫到；结果去重且保序。
 func expandPunchEndpoints(endpoints []string) []string {
 	out := make([]string, 0, len(endpoints)*(2*punchPortSpan+1))
@@ -1029,26 +1105,32 @@ func (s *server) forwardRelay(conn *net.UDPConn, pkt []byte, isV6 bool) {
 		s.mu.Unlock()
 		return
 	}
-	// Server relaying is authorized by the current admin configuration. Both
-	// directions are checked because clients learn a reverse server route from
-	// the first relayed packet: if either endpoint's row selects the reserved
-	// server relay, traffic between that endpoint and its peers may be forwarded.
-	// An explicit client relay always wins, and the global default switch only
-	// applies when neither endpoint has an explicit relay. Checking here (not
-	// only when delivering config) makes "直连" immediate: stale client-side
-	// relayVia caches can no longer keep packets flowing through the server.
+	// Server relaying is authorized by the current admin configuration on EVERY
+	// packet, so an edit takes effect immediately even if a client still holds a
+	// stale learned route. Both endpoints are checked because clients learn a
+	// reverse server route from the first relayed packet.
+	//
+	// Priority (explicit settings override the global fallback):
+	//   1. Either endpoint explicitly "direct only" -> never relay, regardless
+	//      of the global default switch. This is what makes "取消中继" real.
+	//   2. Target/origin selects the reserved server relay -> forward.
+	//   3. Target/origin selects a client relay -> the server must NOT forward
+	//      (those packets travel node-to-node through the chosen relay).
+	//   4. No explicit setting -> fall back to the global default switch.
 	relayTarget := s.st.Relays[targetID]
 	relayOrigin := s.st.Relays[originID]
 	allowed := false
 	switch {
+	case relayTarget == proto.DirectRelayIDHex || relayOrigin == proto.DirectRelayIDHex:
+		allowed = false
 	case relayTarget == proto.ServerRelayIDHex:
 		allowed = true
 	case relayTarget != "":
-		allowed = false // explicit client relay for the target wins
+		allowed = false
 	case relayOrigin == proto.ServerRelayIDHex:
-		allowed = true // reverse route learned from origin's server relay
+		allowed = true
 	case relayOrigin != "":
-		allowed = false // explicit client relay for the origin wins
+		allowed = false
 	default:
 		allowed = s.st.DefaultServerRelay
 	}
@@ -1158,16 +1240,19 @@ func (s *server) load() {
 	}
 	// leases 单独用 RawMessage 解析，兼容早期版本的 map[string]string 格式。
 	var raw struct {
-		Nodes     map[string]*nodeState `json:"nodes"`
-		Leases    json.RawMessage       `json:"leases"`
-		Relays    map[string]string     `json:"relays"`
-		Migration *model.MigrationInfo  `json:"migration"`
+		Nodes              map[string]*nodeState `json:"nodes"`
+		Leases             json.RawMessage       `json:"leases"`
+		Relays             map[string]string     `json:"relays"`
+		Migration          *model.MigrationInfo  `json:"migration"`
+		DefaultServerRelay bool                  `json:"default_server_relay,omitempty"`
+		RelayEpoch         int64                 `json:"relay_epoch,omitempty"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		s.lg.Printf("状态文件损坏，忽略: %v", err)
 		return
 	}
-	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays, Migration: raw.Migration}
+	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays, Migration: raw.Migration,
+		DefaultServerRelay: raw.DefaultServerRelay, RelayEpoch: raw.RelayEpoch}
 	if st.Nodes == nil {
 		st.Nodes = map[string]*nodeState{}
 	}
