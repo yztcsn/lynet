@@ -16,7 +16,7 @@
 > - **プロセス監視**：Windows は「起動時 + 5 分ごと」+ `IgnoreNew` で最大 5 分で復帰、Linux は systemd `Restart=always`。
 > - **双方向マッチング**：両端が同時に穴を開け、ICE 形式 prflx 端点、±64 ポート予測、IPv6 補助チャネルに対応。管理画面の「マッチング日志」で各ペアの打通経路を確認できます。
 >
-> ダウンロード：`client/`（Windows C++ / Go-headless、Linux）、`installers/`（ワンクリックパッケージ）、`lynet-android-v1.0.29.apk`（署名済み）。詳細は [Release の説明](https://github.com/yztcsn/lynet/releases/tag/v1.0.29) をご覧ください。
+> ダウンロード：`client/`（Windows Go-headless、Linux）、`installers/`（ワンクリックパッケージ）、`lynet-android-v1.0.29.apk`（署名済み）。詳細は [Release の説明](https://github.com/yztcsn/lynet/releases/tag/v1.0.29) をご覧ください。
 
 lynet は**ダイレクト優先のサイト間仮想LAN**ツールです。TUN 仮想アダプタで各地のマシンを同じサブネット（`10.88.0.0/16`）に配置し、ノード間で直接 UDP 接続を優先します。ダイレクトできない場合は管理画面でクライアントリレー／サーバーリレーを選択でき、端到端暗号化は常に有効です。
 
@@ -32,7 +32,7 @@ lynet は**ダイレクト優先のサイト間仮想LAN**ツールです。TUN 
 - **エンドツーエンド暗号化**：X25519 静的鍵ペア + HKDF-SHA256 セッション鍵 + AES-256-GCM パケット認証。フル暗号化モードも選択可能です。
 - **自動 NAT ホールパンチング**：同じ NAT 配下では内部アドレスを優先し、グローバルアドレスで折り返し接続します。双方向のキープアライブと、失效時の自動再ホールパンチングに対応します。
 - **Web 管理画面**（自前サーバーの場合）：ノードの名前変更、仮想 IP の変更、無効化 / 削除、リレー選択が可能。メタデータのみを参照し、トラフィックを復号することはできません。
-- **マルチプラットフォーム**：Linux（amd64 / arm64）、Windows（C++ 版 / Go 無画面版）。
+- **マルチプラットフォーム**：Linux（amd64 / arm64）、Windows（Go 無画面版）。
 - **シングルファイル構成**：サーバーもクライアントも単一バイナリで、サードパーティーのランタイム依存はありません。
 - **プロセス監視（ウォッチドッグ）**：Windows のワンクリック パッケージは起動時自動実行に加えて 5 分ごとの監視タスクを登録し、プロセスが予期せず終了すると自動的に再起動します。Linux では systemd の `Restart=always` が担当します。
 
@@ -46,7 +46,6 @@ lynet は**ダイレクト優先のサイト間仮想LAN**ツールです。TUN 
 
 ネットワークに参加させる各マシンにクライアントをインストールします（Windows と Linux のインストール方法は両方ともこの節で説明します）：
 
-1. 本リポジトリから `client/windows-go-headless/`（無画面版）、`client/windows-cpp/`（C++ 版）、または `client/linux/`（Linux）のディレクトリ全体をダウンロードします；
 2. `install.bat` を右クリック → **管理者として実行**；
 3. スクリプトにはサーバーアドレス `47.108.48.69:7788` が組み込まれており、サーバーからネットワークシークレットを自動取得し、ノード設定を生成し、`lynet` という名前の仮想ネットワークアダプタを作成して `10.88.x.y` を割り当て、起動時の自動起動を登録します。
 
@@ -83,7 +82,6 @@ ping 10.88.0.6  # 队友的虚拟 IP
 | ディレクトリ | ビルド | 自動起動方式 | UI |
 | --- | --- | --- | --- |
 | `client/windows-go-headless/` | Go 言語、無画面（一括デプロイに推奨） | SYSTEM タスクスケジューラ、起動時自動実行（session 0） | ウィンドウなし、トレイなし |
-| `client/windows-cpp/` | C++ 版、CPU 使用率が低い | SYSTEM タスクスケジューラ、起動時自動実行 | トレイなし |
 
 どちらのビルドも以下を実行します：
 - `http://<SERVER>/api/join` からネットワークシークレットを自動取得（サーバーで `open_join` が無効の場合は `install.ps1` で `-Secret` を指定可能）；
@@ -233,7 +231,7 @@ OS のファイアウォールが ICMP と `lynet` アダプタを許可して�
 github_release/
 ├── README.md / README_EN.md / README_RU.md / README_JA.md / README_FR.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # 同类软件对比
-├── source/                         # 完整源码（C++ / Go，已去除公网服务器 IP）
+├── source/                         # 完全なソース（Go、サーバー IP 除去済み）
 ├── server/linux/                   # 自建服务端（可选）
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64
@@ -241,7 +239,6 @@ github_release/
 │   └── uninstall.sh
 └── client/
     ├── linux/                      # Linux 客户端（amd64 / arm64 + 安装脚本）
-    ├── windows-cpp/                # C++ 客户端（预配置 SERVER）
     └── windows-go-headless/        # Go 无界面客户端（预配置 SERVER）
 ```
 
