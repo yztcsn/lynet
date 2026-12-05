@@ -56,7 +56,7 @@ if (Test-Path $srcDll) {
 
 # 2. write config
 if (-not (Test-Path $Cfg)) {
-    if (-not $Server) { $Server = Read-Host "Server address (e.g. 203.0.113.100:7788)" }
+    if (-not $Server) { $Server = Read-Host "Server address (e.g. 47.108.48.69:7788)" }
     if (-not $Secret) { $Secret = Read-Host "Network secret" }
     $Name = $env:COMPUTERNAME   # 节点名固定取计算机名
     $mode = "tun"
