@@ -15,7 +15,7 @@
 
 | Project | Architecture / control plane | Does server carry your data? | Encryption | Self-hosting | Platforms | Free tier / license | Best fit |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **lynet** | Central heartbeat server + P2P data plane; server only exchanges addresses and punch signaling | **No**. No tunnel means no connection — no relay fallback | Optional AES-GCM / fast mode; `raw_mode` carries cleartext (performance default) | Yes — Linux amd64/arm64 one-click packages | Linux, Windows (C++ / headless Go) | Source published; README says "as is", no explicit LICENSE file in repo | You want full control of the control plane, accept direct-only connectivity, and want one-click installers |
+| **lynet** | Central heartbeat server + P2P data plane; server only exchanges addresses and punch signaling | **No**. No tunnel means no connection — no relay fallback | Optional AES-GCM / fast mode; `raw_mode` carries cleartext (performance default) | Yes — Linux amd64/arm64 one-click packages | Linux, Windows (headless Go) | Source published; README says "as is", no explicit LICENSE file in repo | You want full control of the control plane, accept direct-only connectivity, and want one-click installers |
 | **Tailscale** | Control plane + DERP signaling/relay, WireGuard data plane | Direct first; falls back to **DERP relay** when direct fails (traffic stays WireGuard-encrypted, DERP cannot decrypt it) | WireGuard end-to-end | Official service is SaaS; self-hosting the control plane usually means Headscale or similar | Windows/macOS/Linux/iOS/Android and more | Personal free (around 6 users); Standard ~$8/user/mo, Premium ~$18/user/mo | Accounts, ACLs, multi-cloud, mobile clients, relay fallback |
 | **ZeroTier** | Global root servers + network controller, SD-WAN oriented | End-to-end encrypted; roots handle discovery and authorization | 256-bit end-to-end | Self-hosted roots supported (mostly enterprise / high-compliance) | Windows/macOS/Linux/iOS/Android and more | Personal free: 10 devices / 1 network, non-commercial; commercial per device | Multiple virtual networks, SD-WAN, mobile access |
 | **WireGuard** | VPN protocol and kernel implementation only — **no control plane** | No central server; you configure endpoints yourself | WireGuard | No server required, but key distribution, endpoint discovery and NAT traversal are your job | Linux/Windows/macOS/Android/iOS | Kernel components GPLv2; others MIT / BSD / Apache 2.0 / GPL | Maximum performance and control, comfortable writing configs |
@@ -61,7 +61,6 @@ lynet supports AES-GCM and a fast mode, but when `raw_mode` is enabled and negot
 
 ### 4. Platform coverage
 
-lynet currently supports **Linux (amd64/arm64) and Windows (C++ / headless Go)** only — no macOS, Android or iOS client. For phones, Tailscale, ZeroTier, WireGuard or EasyTier (which can bridge mobile devices through a WireGuard portal) are better choices.
 
 ### 5. Operations and visibility
 
