@@ -109,6 +109,7 @@ final class Api {
         out.ip = r.optString("ip");
         out.cidr = r.optString("cidr");
         out.serverUdp = r.optString("server_udp");
+        out.defaultServerRelay = r.optBoolean("default_server_relay", false);
         out.now = r.optLong("now", 0L);
         out.rendezvousAt = r.optLong("rendezvous_at", 0L);
         JSONObject mg = r.optJSONObject("migration");
@@ -288,6 +289,7 @@ final class Api {
         String ip, cidr, serverUdp;
         long now, rendezvousAt, migrationSeq;
         String migrationServer = "";
+        boolean defaultServerRelay = false;
         final List<PeerInfo> peers = new ArrayList<>();
         final List<PunchHint> punchHints = new ArrayList<>();
         final Map<String, String> relays = new HashMap<>();
