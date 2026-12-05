@@ -141,6 +141,11 @@ func (s *server) inSegmentLocked(segID, ipStr string) bool {
 
 // createSegmentLocked 自动挑选一个空闲的 10.N.0.0/16 网段，并绑定加入名称。
 func (s *server) createSegmentLocked(name string) (*segmentState, error) {
+	return s.createSegmentLockedAt(name, -1)
+}
+
+// createSegmentLockedAt 创建网段；mid < 0 表示自动挑选空闲段号，否则使用指定的 0-254。
+func (s *server) createSegmentLockedAt(name string, mid int) (*segmentState, error) {
 	s.ensureSegmentsLocked()
 	name = strings.TrimSpace(name)
 	if len(name) < 1 || len(name) > 64 {
@@ -149,11 +154,25 @@ func (s *server) createSegmentLocked(name string) (*segmentState, error) {
 	if s.segmentByNameLocked(name) != nil {
 		return nil, errors.New("网段名称已存在")
 	}
+	if mid >= 0 && (mid > 254 || s.st.Segments[strconv.Itoa(mid)] != nil) {
+		return nil, errors.New("该网段号已存在或超出 0-254 范围")
+	}
 	used := map[string]bool{}
 	for _, seg := range s.st.Segments {
 		if seg != nil {
 			used[seg.CIDR] = true
 		}
+	}
+	if mid >= 0 {
+		cidr := segmentCIDR(mid)
+		if used[cidr] {
+			return nil, errors.New("该网段号已被使用")
+		}
+		id := strconv.Itoa(mid)
+		seg := &segmentState{ID: id, Name: name, CIDR: cidr, CreatedAt: time.Now().Unix()}
+		s.st.Segments[id] = seg
+		s.lg.Printf("管理端：创建网段 %s（名称 %s）", cidr, name)
+		return seg, nil
 	}
 	for n := 0; n <= 254; n++ {
 		id := strconv.Itoa(n)
