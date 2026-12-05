@@ -826,6 +826,7 @@ button:disabled{opacity:.35;cursor:default;box-shadow:none;background:rgba(34,21
 button.ghost{background:rgba(124,150,170,.08);border-color:#27465a;color:#9fc4d6}
 button.danger{border-color:#ff4d6d;background:rgba(255,77,109,.14);color:#ff8fa3}
 button.small{padding:3px 6px;font-size:11px;line-height:1.3;white-space:nowrap}
+.inline-edit{width:120px;padding:3px 6px;font-size:11px}
 .relay-pick{max-width:106px;padding:2px 7px;font-size:11px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .relay-mask{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(2,6,14,.72)}
 .relay-dialog{width:min(460px,100%);max-height:80vh;display:flex;flex-direction:column;background:linear-gradient(180deg,rgba(11,20,34,.99),rgba(7,13,25,.99));border:1px solid #22d3ee;border-radius:5px;box-shadow:0 0 30px rgba(34,211,238,.2)}
@@ -1375,16 +1376,16 @@ function renderRows(){
       }else{relayCell.textContent='-'}
       var td=tr.lastElementChild;
       if(n.hasNode){
-        td.appendChild(btn('重命名',function(){
-          var v=prompt('新的节点名称',n.name); if(v===null)return;
-          act('rename',n.id,v)
-        }));
-        td.appendChild(btn('改IP',function(){
-          var s=(window._segments||[]).filter(function(x){return x.id===n.segment_id})[0];
-          var cidr=n.segment||(s?s.cidr:d.cidr);
-          var v=prompt('新的虚拟 IP（网段 '+cidr+'）',n.ip); if(v===null)return;
-          act('setip',n.id,v.trim())
-        }));
+        var nameInput=document.createElement('input');
+        nameInput.className='inline-edit';nameInput.value=n.name;
+        nameInput.title='修改名称后按回车或离开输入框保存';
+        nameInput.onchange=function(){act('rename',n.id,this.value.trim())};
+        td.appendChild(nameInput);
+        var ipInput=document.createElement('input');
+        ipInput.className='inline-edit mono';ipInput.value=n.ip;
+        ipInput.title='修改 IP 后按回车或离开输入框保存';
+        ipInput.onchange=function(){act('setip',n.id,this.value.trim())};
+        td.appendChild(ipInput);
         td.appendChild(btn(n.banned?'启用':'禁用',function(){act('ban',n.id,n.banned?'0':'1')}));
       }
       td.appendChild(btn('释放IP',function(){
