@@ -1,4 +1,4 @@
-package main
+﻿package main
 
 import (
 	"crypto/hmac"
@@ -1349,8 +1349,8 @@ function renderRows(){
       var state=!n.hasNode?'<span class="tag">节点已删除</span>':('<span class="dot '+(n.online?'on':'off')+'"></span>'+(n.online?'在线':'离线'));
       tr.innerHTML='<td><input type="checkbox" class="node-chk" value="'+esc(n.id)+'"></td>'+
         '<td>'+state+'</td>'+
-        '<td>'+(function(){var c=(window._nameColors||{})[n.id];return c?'<span style="color:'+c+';font-weight:600">'+esc(n.name)+'</span>':esc(n.name)})()+(n.banned?' <span class="tag">已禁用</span>':'')+'</td>'+
-        '<td class="mono">'+esc(n.ip)+'</td>'+
+        '<td class="name-cell"></td>'+
+        '<td class="mono ip-cell"></td>'+
         '<td class="mono">'+esc((function(){var s=(window._segments||[]).filter(function(x){return x.id===n.segment_id})[0];return n.segment||(s?s.cidr:'')||'-'})())+'</td>'+
         '<td>'+esc(n.platform||'-')+'</td>'+
         '<td class="mono">'+esc(n.version||'-')+'</td>'+
@@ -1374,18 +1374,28 @@ function renderRows(){
         pick.onclick=function(){openRelayPicker(n,chosen)};
         relayCell.appendChild(pick)
       }else{relayCell.textContent='-'}
-      var td=tr.lastElementChild;
+      var nameCell=tr.querySelector('.name-cell'),ipCell=tr.querySelector('.ip-cell');
       if(n.hasNode){
         var nameInput=document.createElement('input');
         nameInput.className='inline-edit';nameInput.value=n.name;
         nameInput.title='修改名称后按回车或离开输入框保存';
+        var nc=(window._nameColors||{})[n.id];
+        if(nc){nameInput.style.color=nc;nameInput.style.fontWeight='600'}
         nameInput.onchange=function(){act('rename',n.id,this.value.trim())};
-        td.appendChild(nameInput);
+        nameCell.appendChild(nameInput);
+        if(n.banned)nameCell.insertAdjacentHTML('beforeend',' <span class="tag">已禁用</span>');
         var ipInput=document.createElement('input');
         ipInput.className='inline-edit mono';ipInput.value=n.ip;
         ipInput.title='修改 IP 后按回车或离开输入框保存';
         ipInput.onchange=function(){act('setip',n.id,this.value.trim())};
-        td.appendChild(ipInput);
+        ipCell.appendChild(ipInput);
+      }else{
+        nameCell.textContent=n.name;
+        if(n.banned)nameCell.insertAdjacentHTML('beforeend',' <span class="tag">已禁用</span>');
+        ipCell.textContent=n.ip;
+      }
+      var td=tr.lastElementChild;
+      if(n.hasNode){
         td.appendChild(btn(n.banned?'启用':'禁用',function(){act('ban',n.id,n.banned?'0':'1')}));
       }
       td.appendChild(btn('释放IP',function(){
