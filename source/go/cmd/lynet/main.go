@@ -1,4 +1,4 @@
-// lynet 客户端命令行：lynet start|stop|restart|status|peers|ip|run|init|version
+// lynet 客户端命令行：lynet start|stop|restart|status|peers|ip|join|server|links|leave|run|init|version
 package main
 
 import (
@@ -34,6 +34,10 @@ const usage = `lynet - 自建异地虚拟局域网（P2P，无中继）
   lynet status              查看本节点状态（虚拟 IP / 对端 / 直连情况）
   lynet peers               列出局域网对端
   lynet ip                  仅输出本机虚拟 IP
+  lynet join <网段名>        申请加入指定网段（可同时加入多个网段）
+  lynet server <地址:端口>   同时连接另一台心跳服务器（使用其默认网段）
+  lynet links               列出所有服务器/网段链路
+  lynet leave <链路ID>       退出指定网段
   lynet run                 前台运行（由系统服务调用）
   lynet init [参数]          生成配置文件
   lynet version             显示版本
@@ -106,6 +110,30 @@ func main() {
 		printPeers(cfgPath)
 	case "ip", "myip":
 		printIP(cfgPath)
+	case "join":
+		if fs.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "用法: lynet join <网段名称>")
+			os.Exit(2)
+		}
+		joinSegment(cfgPath, fs.Arg(0))
+	case "server":
+		if fs.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "用法: lynet server <服务器地址:端口>")
+			os.Exit(2)
+		}
+		addServer(cfgPath, fs.Arg(0))
+	case "links", "link":
+		printLinks(cfgPath)
+	case "leave":
+		if fs.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "用法: lynet leave <链路ID>，可用 lynet links 查看")
+			os.Exit(2)
+		}
+		if err := ctlClient(cfgPath).Leave(fs.Arg(0)); err != nil {
+			fmt.Fprintf(os.Stderr, "退出网段失败: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("已退出该网段")
 	case "init":
 		err := initConfig(cfgPath, map[string]string{
 			"server": *server, "secret": *secret, "name": *name,
@@ -296,58 +324,90 @@ func serviceCtl(action, path string) error {
 	return nil
 }
 
-func liveStatus(path string) *node.Status {
-	if st, err := ctlClient(path).Status(); err == nil {
-		return st
+func liveStatuses(path string) []node.Status {
+	cli := ctlClient(path)
+	if list, err := cli.Statuses(); err == nil && len(list) > 0 {
+		return list
+	}
+	if st, err := cli.Status(); err == nil && st != nil && st.VirtualIP != "" {
+		return []node.Status{*st}
 	}
 	c := loadCfg(path)
 	dir := cfg.DefaultDataDir()
 	if c != nil {
 		dir = c.DataDir
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "status.json"))
-	if err != nil {
+	var out []node.Status
+	paths := []string{filepath.Join(dir, "status.json")}
+	matches, _ := filepath.Glob(filepath.Join(dir, "links", "*", "status.json"))
+	paths = append(paths, matches...)
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var st node.Status
+		if json.Unmarshal(b, &st) == nil && (st.VirtualIP != "" || st.Name != "") {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+func liveStatus(path string) *node.Status {
+	list := liveStatuses(path)
+	if len(list) == 0 {
 		return nil
 	}
-	var st node.Status
-	if json.Unmarshal(b, &st) != nil {
-		return nil
-	}
-	return &st
+	return &list[0]
 }
 
 func printStatus(path string, verbose bool) {
-	st := liveStatus(path)
-	if st == nil {
+	list := liveStatuses(path)
+	if len(list) == 0 {
 		fmt.Println("无法获取运行状态：节点可能未启动，请执行 lynet start")
 		os.Exit(1)
 	}
-	state := "未连接"
-	if st.ServerConnected {
-		state = "已连接"
-	}
-	fmt.Printf("节点名称   : %s\n", st.Name)
-	fmt.Printf("节点 ID    : %s\n", st.NodeID)
-	fmt.Printf("虚拟 IP    : %s (%s)\n", st.VirtualIP, st.CIDR)
-	fmt.Printf("运行模式   : %s\n", st.Mode)
-	fmt.Printf("服务器     : %s [%s]\n", st.Server, state)
-	fmt.Printf("最近同步   : %s\n", st.LastSync)
-	if st.LastError != "" {
-		fmt.Printf("最近错误   : %s\n", st.LastError)
-	}
-	fmt.Printf("在线对端   : %d\n", len(st.Peers))
-	if verbose || len(st.Peers) > 0 {
-		printPeerTable(st)
+	for i, st := range list {
+		if len(list) > 1 {
+			fmt.Printf("--- 链路 %d/%d ---\n", i+1, len(list))
+		}
+		state := "未连接"
+		if st.ServerConnected {
+			state = "已连接"
+		}
+		name := st.Name
+		if i > 0 && len(list) > 1 && name == "" {
+			name = "-"
+		}
+		fmt.Printf("节点名称   : %s\n", name)
+		fmt.Printf("节点 ID    : %s\n", st.NodeID)
+		fmt.Printf("虚拟 IP    : %s (%s)\n", st.VirtualIP, st.CIDR)
+		fmt.Printf("运行模式   : %s\n", st.Mode)
+		fmt.Printf("服务器     : %s [%s]\n", st.Server, state)
+		fmt.Printf("最近同步   : %s\n", st.LastSync)
+		if st.LastError != "" {
+			fmt.Printf("最近错误   : %s\n", strings.TrimPrefix(st.LastError, "LYNET_DELETED:"))
+		}
+		fmt.Printf("在线对端   : %d\n", len(st.Peers))
+		if verbose || len(st.Peers) > 0 {
+			printPeerTable(&st)
+		}
 	}
 }
 
 func printPeers(path string) {
-	st := liveStatus(path)
-	if st == nil {
+	list := liveStatuses(path)
+	if len(list) == 0 {
 		fmt.Println("无法获取运行状态：节点可能未启动")
 		os.Exit(1)
 	}
-	printPeerTable(st)
+	for i := range list {
+		if len(list) > 1 {
+			fmt.Printf("--- 链路 %d/%d（%s）---\n", i+1, len(list), list[i].CIDR)
+		}
+		printPeerTable(&list[i])
+	}
 }
 
 func printIP(path string) {
@@ -367,6 +427,70 @@ func printIP(path string) {
 		os.Exit(1)
 	}
 	fmt.Println(st.VirtualIP)
+}
+
+// askReplace 在遇到本地重复网段时询问用户：退出冲突网段，还是更换名称。
+func askReplace(err error) bool {
+	fmt.Println(strings.TrimPrefix(err.Error(), "LYNET_DUP:"))
+	fmt.Print("输入 y 退出冲突网段后继续，输入 n 更换网段名称，其它键取消: ")
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	answer := strings.ToLower(strings.TrimSpace(line))
+	return answer == "y" || answer == "yes"
+}
+
+func joinSegment(path, name string) {
+	cli := ctlClient(path)
+	err := cli.Join(name, false)
+	if err != nil && strings.Contains(err.Error(), "LYNET_DUP") {
+		if !askReplace(err) {
+			return
+		}
+		err = cli.Join(name, true)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "加入网段失败: %s\n", strings.TrimPrefix(err.Error(), "LYNET_DUP:"))
+		os.Exit(1)
+	}
+	fmt.Printf("已开始加入网段 %q，虚拟 IP 将在下一次心跳后生效\n", name)
+}
+
+func addServer(path, server string) {
+	cli := ctlClient(path)
+	err := cli.AddServer(server, false)
+	if err != nil && strings.Contains(err.Error(), "LYNET_DUP") {
+		if !askReplace(err) {
+			return
+		}
+		err = cli.AddServer(server, true)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "添加心跳服务器失败: %s\n", strings.TrimPrefix(err.Error(), "LYNET_DUP:"))
+		os.Exit(1)
+	}
+	fmt.Printf("已开始连接心跳服务器 %s\n", server)
+}
+
+func printLinks(path string) {
+	links, err := ctlClient(path).Links()
+	if err != nil || len(links) == 0 {
+		fmt.Println("无法获取链路信息：节点可能未启动")
+		return
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "链路ID\t服务器\t网段名\t虚拟网段\t虚拟IP\t状态")
+	for _, l := range links {
+		// 网段名称不对外展示，只知道 CIDR；客户端必须自行记住名称才能加入。
+		seg := "(默认)"
+		if l.SegmentName != "" {
+			seg = "(已设置)"
+		}
+		state := "离线"
+		if l.Connected {
+			state = "已连接"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", l.ID, l.Server, seg, l.CIDR, l.IP, state)
+	}
+	tw.Flush()
 }
 
 func printPeerTable(st *node.Status) {
@@ -417,6 +541,30 @@ func repl(path string) {
 			printPeers(path)
 		case "ip":
 			printIP(path)
+		case "join":
+			if len(fields) > 1 {
+				joinSegment(path, strings.Join(fields[1:], " "))
+			} else {
+				fmt.Println("用法: join <网段名称>")
+			}
+		case "server":
+			if len(fields) > 1 {
+				addServer(path, fields[1])
+			} else {
+				fmt.Println("用法: server <服务器地址:端口>")
+			}
+		case "links":
+			printLinks(path)
+		case "leave":
+			if len(fields) > 1 {
+				if err := ctlClient(path).Leave(fields[1]); err != nil {
+					fmt.Fprintf(os.Stderr, "退出网段失败: %v\n", err)
+				} else {
+					fmt.Println("已退出该网段")
+				}
+			} else {
+				fmt.Println("用法: leave <链路ID>")
+			}
 		case "start", "stop", "restart":
 			if err := serviceCtl(fields[0], path); err != nil {
 				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
