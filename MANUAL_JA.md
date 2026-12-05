@@ -60,7 +60,7 @@ lynet は**直接接続優先の仮想 LAN（VPN）**ツールです。TUN 仮�
 1. Release から `lynet-client-windows-go-headless.zip` をダウンロードし、任意の場所に展開します。
 2. 必要なら `install.bat` の先頭行を変更します：
    ```bat
-   set "SERVER=47.108.48.69:7788"
+   set "SERVER=203.0.113.100:7788"
    ```
 3. **`install.bat` を右クリック → 管理者として実行**。
 
@@ -87,7 +87,7 @@ Release から `lynet-client-linux-amd64.tar.gz` または `lynet-client-linux-a
 
 ```bash
 cd lynet-client-linux-*
-sudo bash install.sh client -s 47.108.48.69:7788
+sudo bash install.sh client -s 203.0.113.100:7788
 ```
 
 `open_join` を無効化した自建サーバーの場合はシークレットを指定：
