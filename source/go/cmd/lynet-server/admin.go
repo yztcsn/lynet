@@ -317,8 +317,10 @@ type adminNode struct {
 	CreatedAt string `json:"created_at"`
 }
 
-// relayMapLocked returns the active relay routes for client sync. Only routes
-// whose target and relay both exist, are enabled and are online are delivered.
+// relayMapLocked returns the active relay routes for client sync. Reserved IDs
+// ("server relay" and "explicit direct") are delivered as-is because they are
+// instructions, not real nodes. Client relay routes are delivered only when the
+// target and relay both exist, are enabled and are online.
 // Callers must hold s.mu.
 func (s *server) relayMapLocked() map[string]string {
 	out := make(map[string]string, len(s.st.Relays))
@@ -331,8 +333,10 @@ func (s *server) relayMapLocked() map[string]string {
 		if t == nil || t.Banned || !nodeOnline(t, now) {
 			continue
 		}
-		// "Server relay" is a reserved ID, not a real node; deliver it as-is.
-		if relay == proto.ServerRelayIDHex {
+		// Reserved IDs are instructions, not real nodes: deliver them as-is.
+		// Explicit direct must reach clients so they can override the global
+		// default-relay fallback and their own learned relayVia routes.
+		if relay == proto.ServerRelayIDHex || relay == proto.DirectRelayIDHex {
 			out[target] = relay
 			continue
 		}
@@ -358,9 +362,9 @@ func (s *server) validateRelayLocked(target, relay string) error {
 	if t == nil {
 		return fmt.Errorf("目标节点不存在")
 	}
-	// "Server relay" is a reserved sentinel, always valid and never part of a
-	// client-side relay chain.
-	if relay == proto.ServerRelayIDHex {
+	// Reserved sentinels are always valid: they are instructions, never part
+	// of a client-side relay chain.
+	if relay == proto.ServerRelayIDHex || relay == proto.DirectRelayIDHex {
 		return nil
 	}
 	r := s.st.Nodes[relay]
@@ -396,10 +400,15 @@ func (s *server) cleanupRelaysLocked(ids ...string) {
 	for _, id := range ids {
 		drop[id] = true
 	}
+	changed := false
 	for target, relay := range s.st.Relays {
 		if drop[target] || drop[relay] {
 			delete(s.st.Relays, target)
+			changed = true
 		}
+	}
+	if changed {
+		s.bumpRelayEpochLocked()
 	}
 }
 
@@ -430,7 +439,8 @@ func (s *server) adminNodes() map[string]any {
 		return a.Less(b)
 	})
 	return map[string]any{"ok": true, "cidr": s.cfg.CIDR, "nodes": list,
-		"default_server_relay": s.st.DefaultServerRelay, "server_relay_id": proto.ServerRelayIDHex}
+		"default_server_relay": s.st.DefaultServerRelay, "server_relay_id": proto.ServerRelayIDHex,
+		"direct_relay_id": proto.DirectRelayIDHex, "relay_epoch": s.st.RelayEpoch}
 }
 
 // adminLease 是管理端看到的租约条目。即使节点已被删除，租约仍会出现在这里。
@@ -625,7 +635,10 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		// 禁用时清掉在线状态，客户端下次同步即被拒绝
 		if ns.Banned {
 			ns.LastSeen = 0
+			// 禁用节点可能正被其它节点用作中继，清掉相关路由并通知客户端。
+			s.cleanupRelaysLocked(id)
 		}
+		s.bumpRelayEpochLocked()
 		s.lg.Printf("管理端：%s 禁用状态 = %v", ns.Name, ns.Banned)
 	case "setrelay":
 		relay := strings.TrimSpace(value)
@@ -636,20 +649,35 @@ func (s *server) applyActionLocked(action, id, value string) error {
 			s.st.Relays = map[string]string{}
 		}
 		s.st.Relays[id] = relay
+		s.bumpRelayEpochLocked()
 		label := relay
-		if relay == proto.ServerRelayIDHex {
+		switch relay {
+		case proto.ServerRelayIDHex:
 			label = "服务器中继"
+		case proto.DirectRelayIDHex:
+			label = "直连（禁用中继）"
 		}
 		s.lg.Printf("管理端：节点 %s (%s) 的流量指定由 %s 中继", ns.Name, id, label)
 	case "setdefaultrelay":
-		s.st.DefaultServerRelay = value == "1"
+		want := value == "1"
+		if s.st.DefaultServerRelay == want {
+			break
+		}
+		s.st.DefaultServerRelay = want
+		s.bumpRelayEpochLocked()
 		s.lg.Printf("管理端：默认服务器中继 = %v", s.st.DefaultServerRelay)
 	case "clearrelay":
+		// "Follow default": remove the per-node override so the global default
+		// server-relay switch applies. This is intentionally different from
+		// "direct only", which stores the explicit DirectRelayID sentinel.
 		if s.st.Relays == nil {
 			s.st.Relays = map[string]string{}
 		}
-		delete(s.st.Relays, id)
-		s.lg.Printf("管理端：已清除节点 %s (%s) 的中继设置", ns.Name, id)
+		if _, existed := s.st.Relays[id]; existed {
+			delete(s.st.Relays, id)
+			s.bumpRelayEpochLocked()
+		}
+		s.lg.Printf("管理端：节点 %s (%s) 的中继设置改为「跟随默认」", ns.Name, id)
 	default:
 		return fmt.Errorf("未知操作")
 	}
@@ -683,50 +711,54 @@ const adminHTML = `<!DOCTYPE html>
 <title>lynet 管理控制台</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:#0f1420;color:#e6ebf5}
-a{color:#6ea8fe}
+body{margin:0;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:#050810;color:#d8f6ff;
+ background-image:linear-gradient(rgba(34,211,238,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(34,211,238,.035) 1px,transparent 1px);
+ background-size:28px 28px}
+a{color:#22d3ee;text-shadow:0 0 8px rgba(34,211,238,.5)}
 .wrap{max-width:1360px;margin:16px auto;padding:0 12px}
-.card{background:#161d2d;border:1px solid #232d42;border-radius:10px;padding:16px}
-h1{font-size:18px;margin:0 0 4px}
-.sub{color:#8b98ad;font-size:12px;margin-bottom:10px}
-label{display:block;font-size:12px;color:#9aa8bd;margin:8px 0 4px}
-input{width:100%;padding:7px 10px;border-radius:6px;border:1px solid #2a3550;background:#0f1522;color:#e6ebf5;font-size:13px;outline:none}
-select{padding:3px 4px;border-radius:6px;border:1px solid #2a3550;background:#0f1522;color:#e6ebf5;font-size:11px;max-width:150px;outline:none}
-input:focus{border-color:#3d6ff0}
-button{cursor:pointer;border:0;border-radius:6px;padding:7px 12px;font-size:13px;background:#3d6ff0;color:#fff}
-button:hover{background:#2f5cd8}
-button.ghost{background:#222c42;color:#c8d4e6}
-button.danger{background:#a63b3b}
+.card{background:linear-gradient(180deg,rgba(11,20,34,.96),rgba(7,13,25,.96));border:1px solid #1c4a5c;border-radius:4px;padding:16px;box-shadow:0 0 18px rgba(34,211,238,.08),inset 0 0 30px rgba(34,211,238,.03)}
+h1{font-size:18px;margin:0 0 4px;color:#7df9ff;text-shadow:0 0 12px rgba(34,211,238,.6);letter-spacing:1px}
+.sub{color:#7b9bb0;font-size:12px;margin-bottom:10px}
+label{display:block;font-size:12px;color:#89b5c8;margin:8px 0 4px}
+input{width:100%;padding:7px 10px;border-radius:3px;border:1px solid #1c4a5c;background:#06121c;color:#d8f6ff;font-size:13px;outline:none;box-shadow:inset 0 0 8px rgba(34,211,238,.05)}
+select{padding:3px 4px;border-radius:3px;border:1px solid #1c4a5c;background:#06121c;color:#d8f6ff;font-size:11px;max-width:150px;outline:none}
+input:focus,select:focus{border-color:#22d3ee;box-shadow:0 0 8px rgba(34,211,238,.35)}
+button{cursor:pointer;border:1px solid #22d3ee;border-radius:3px;padding:7px 12px;font-size:13px;background:rgba(34,211,238,.12);color:#7df9ff;text-shadow:0 0 6px rgba(34,211,238,.4);transition:.15s}
+button:hover{background:rgba(34,211,238,.28);box-shadow:0 0 12px rgba(34,211,238,.4)}
+button.ghost{background:rgba(124,150,170,.08);border-color:#27465a;color:#9fc4d6}
+button.danger{border-color:#ff4d6d;background:rgba(255,77,109,.14);color:#ff8fa3}
 button.small{padding:3px 6px;font-size:11px;line-height:1.3;white-space:nowrap}
-.msg{margin-top:8px;font-size:12px;color:#ff8a8a;min-height:16px}
+.msg{margin-top:8px;font-size:12px;color:#ff6b6b;min-height:16px}
 table{width:100%;min-width:1200px;border-collapse:collapse;font-size:12px}
 .table-wrap{overflow-x:auto}
-th,td{text-align:left;padding:5px 6px;border-bottom:1px solid #222c42;vertical-align:middle;white-space:nowrap}
-th{color:#8b98ad;font-weight:500;font-size:11px}
+th,td{text-align:left;padding:5px 6px;border-bottom:1px solid rgba(34,211,238,.12);vertical-align:middle;white-space:nowrap}
+th{color:#6ea8c4;font-weight:500;font-size:11px;letter-spacing:.5px;background:rgba(34,211,238,.04)}
+tbody tr:hover{background:rgba(34,211,238,.06)}
 th.sortable{cursor:pointer;user-select:none}
-th.sortable:hover{color:#c8d4e6}
-th.sortable .arrow{color:#6ea8fe;margin-left:3px}
+th.sortable:hover{color:#7df9ff;text-shadow:0 0 8px rgba(34,211,238,.5)}
+th.sortable .arrow{color:#c89bff;margin-left:3px;text-shadow:0 0 8px rgba(168,85,247,.6)}
 .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
-.on{background:#31c48d}.off{background:#5b6478}
-.tag{font-size:10px;padding:1px 5px;border-radius:4px;background:#25314a;color:#9fb0c9}
+.on{background:#22e3a3;box-shadow:0 0 8px #22e3a3}
+.off{background:#4a5b70}
+.tag{font-size:10px;padding:1px 5px;border-radius:3px;background:rgba(168,85,247,.15);border:1px solid rgba(168,85,247,.3);color:#c89bff}
 .bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
 .row{display:flex;gap:6px;flex-wrap:nowrap}
-.mono{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#9fb0c9}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#79c9dd}
 .hide{display:none}
-input[type=checkbox]{width:auto;cursor:pointer}
-.section-title{font-size:13px;color:#c8d4e6;margin:14px 0 8px;font-weight:500}
-.count{color:#6ea8fe}
+input[type=checkbox]{width:auto;cursor:pointer;accent-color:#22d3ee}
+.section-title{font-size:13px;color:#7df9ff;margin:14px 0 8px;font-weight:500;text-shadow:0 0 8px rgba(34,211,238,.4)}
+.count{color:#22d3ee}
 .bar-actions{display:flex;gap:8px;align-items:center;flex-wrap:nowrap}
 .actions{display:flex;gap:4px;align-items:center;flex-wrap:nowrap;white-space:nowrap}
-.tabs{display:flex;gap:6px;margin:12px 0 10px;border-bottom:1px solid #232d42}
-.tab{border:0;border-radius:6px 6px 0 0;padding:8px 14px;font-size:13px;background:transparent;color:#8b98ad}
-.tab:hover{background:#222c42;color:#e6ebf5}
-.tab.active{background:#3d6ff0;color:#fff}
-.log-line{border-bottom:1px solid #1f293d;padding:5px 0;white-space:normal;word-break:break-all}
+.tabs{display:flex;gap:6px;margin:12px 0 10px;border-bottom:1px solid rgba(34,211,238,.2)}
+.tab{border:0;border-radius:3px 3px 0 0;padding:8px 14px;font-size:13px;background:transparent;color:#6ea8c4}
+.tab:hover{background:rgba(34,211,238,.08);color:#7df9ff}
+.tab.active{background:rgba(34,211,238,.16);color:#7df9ff;box-shadow:inset 0 -2px 12px rgba(34,211,238,.3);text-shadow:0 0 8px rgba(34,211,238,.5)}
+.log-line{border-bottom:1px solid rgba(34,211,238,.1);padding:5px 0;white-space:normal;word-break:break-all}
 .log-line:last-child{border-bottom:0}
-.log-time{color:#6ea8fe;margin-right:8px}
-.log-pair{color:#dce6f7}
-.log-note{color:#8b98ad;margin-left:8px}
+.log-time{color:#22d3ee;margin-right:8px}
+.log-pair{color:#b8e8f7}
+.log-note{color:#6ea8c4;margin-left:8px}
 </style></head>
 <body>
 <div class="wrap">
@@ -777,11 +809,13 @@ input[type=checkbox]{width:auto;cursor:pointer}
           <span class="sub" style="margin:0" id="defaultRelayHint">开启后，无法直连且未单独指定客户端中继的节点对将经服务器转发</span>
         </div>
         <table>
-          <thead><tr><th style="width:36px"></th><th>状态</th><th>名称</th><th>虚拟 IP</th><th>平台</th><th>版本</th><th>公网地址</th><th class="sortable" onclick="sortByCreated()" title="点击按加入时间排序">加入时间<span class="arrow" id="joinArrow"></span></th><th>最近在线</th><th style="width:160px">中继</th><th style="width:210px">操作</th></tr></thead>
+          <thead><tr><th style="width:36px"></th><th class="sortable" onclick="sortBy('status')" title="点击按状态排序">状态<span class="arrow" id="arrowStatus"></span></th><th class="sortable" onclick="sortBy('name')" title="点击按名称排序">名称<span class="arrow" id="arrowName"></span></th><th class="sortable" onclick="sortBy('ip')" title="点击按虚拟 IP 排序">虚拟 IP<span class="arrow" id="arrowIp"></span></th><th class="sortable" onclick="sortBy('platform')" title="点击按平台排序">平台<span class="arrow" id="arrowPlatform"></span></th><th class="sortable" onclick="sortBy('version')" title="点击按版本排序">版本<span class="arrow" id="arrowVersion"></span></th><th class="sortable" onclick="sortBy('observed')" title="点击按公网地址排序">公网地址<span class="arrow" id="arrowObserved"></span></th><th class="sortable" onclick="sortBy('createdAt')" title="点击按加入时间排序">加入时间<span class="arrow" id="arrowCreatedAt"></span></th><th class="sortable" onclick="sortBy('lastSeen')" title="点击按最近在线排序">最近在线<span class="arrow" id="arrowLastSeen"></span></th><th class="sortable" onclick="sortBy('relay')" title="点击按中继配置排序">中继<span class="arrow" id="arrowRelay"></span></th><th style="width:210px">操作</th></tr></thead>
           <tbody id="tb"></tbody>
         </table>
       </div>
-      <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。「中继」列可为某台节点指定转发节点：当其它节点与它无法直连时，数据会经所选客户端转发，也可直接选「服务器中继」由服务器转发；直连恢复后自动优先直连。「默认服务器中继」是兜底开关：优先级为 直连 > 已选客户端中继 > 已选服务器中继 > 默认开关；仅对既无法直连、又未单独指定中继的节点对生效。设置约 10 秒后由下一次心跳下发。</div>
+      <div class="sub" style="margin-top:8px">提示：IP 在 10.88.0.x 段内随机分配，填满后自动启用 10.88.1.x 等下一段。租约不再永久：删除节点会立即释放 IP，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。<br>
+      「中继」列四种选择：<b>直连</b>＝强制直连，永久禁用中继（即使「默认服务器中继」开着也不会转发）；<b>跟随默认</b>＝交给全局兜底开关决定；<b>★ 服务器中继</b>＝由服务器转发；<b>某个节点</b>＝由该客户端转发。优先级：直连 &gt; 已选服务器/客户端中继 &gt; 跟随默认。直连恢复后自动优先直连。<br>
+      服务器侧的转发授权每个数据包都重新检查，所以「取消中继 / 设为直连」对尚未升级的旧客户端也能<b>立即生效</b>；客户端侧还会收到中继配置版本号，下一次心跳（约 10 秒）清掉旧的中继学习缓存。</div>
     </div>
     <div id="viewPunch" class="hide">
       <div class="card table-wrap" style="padding:6px 10px">
@@ -929,27 +963,54 @@ function doLogin(){
 }
 function doLogout(){api('/api/admin/logout',{}).then(function(){show('login')})}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
-// 排序模式：0=默认按虚拟IP，1=加入时间降序(最新在前)，2=加入时间升序(最早在前)
+// Generic three-state column sorting: 0=default(order by virtual IP), 1=ascending, 2=descending.
+// stateKey maps a sortable column to the field used for comparison.
+var SORT_COLS=['status','name','ip','platform','version','observed','createdAt','lastSeen','relay'];
+var SORT_ARROWS={status:'arrowStatus',name:'arrowName',ip:'arrowIp',platform:'arrowPlatform',version:'arrowVersion',observed:'arrowObserved',createdAt:'arrowCreatedAt',lastSeen:'arrowLastSeen',relay:'arrowRelay'};
+function sortValue(n,key){
+  if(key==='status'){
+    // Online first, then offline, then orphan leases with no node.
+    return n.hasNode?(n.online?0:1):2;
+  }
+  if(key==='ip'){
+    var x=String(n.ip||'').split('.').map(Number),y=x.length;
+    return (x[0]||0)*16777216+(x[1]||0)*65536+(x[2]||0)*256+(x[3]||0);
+  }
+  if(key==='version'){
+    // Numeric-aware compare: 1.0.9 < 1.0.33.
+    return String(n.version||'').split(/[.\-]/).map(function(p){
+      var v=parseInt(p,10);return isNaN(v)?p:('000000'+v).slice(-6)
+    }).join('.');
+  }
+  if(key==='relay'){
+    var r=n.relay||'';
+    if(r===(window._directRelayId||'0000000000000000'))return '0';
+    if(r===(window._serverRelayId||'ffffffffffffffff'))return '1';
+    return r?'2:'+r:'3';
+  }
+  return String(n[key]||'');
+}
 function applySort(rows){
-  var mode=window._joinSort||0;
-  if(mode===1||mode===2){rows.sort(function(a,b){
-    var x=a.createdAt||'',y=b.createdAt||'';
-    if(!x&&!y)return 0;
-    if(!x)return 1;
-    if(!y)return -1;
-    var c=x.localeCompare(y);
-    return mode===1?-c:c;
-  })}
-  else{rows.sort(function(a,b){
+  var key=window._sortKey||'',mode=window._sortMode||0;
+  if(!key||mode===0){rows.sort(function(a,b){
     var x=a.ip.split('.').map(Number),y=b.ip.split('.').map(Number);
     for(var i=0;i<4;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)-(y[i]||0)}
     return 0
   })}
-  var arrow=$('joinArrow');
-  if(arrow)arrow.textContent=mode===1?' ↓':(mode===2?' ↑':'');
+  else{rows.sort(function(a,b){
+    var x=sortValue(a,key),y=sortValue(b,key);
+    if(typeof x==='number'&&typeof y==='number')return mode===1?x-y:y-x;
+    var c=String(x).localeCompare(String(y),undefined,{numeric:true});
+    return mode===1?c:-c;
+  })}
+  SORT_COLS.forEach(function(k){
+    var el=$(SORT_ARROWS[k]);
+    if(el)el.textContent=(k===key&&mode!==0)?(mode===1?' ▲':' ▼'):'';
+  });
 }
-function sortByCreated(){
-  window._joinSort=((window._joinSort||0)+1)%3;
+function sortBy(key){
+  if(window._sortKey===key)window._sortMode=((window._sortMode||0)+1)%3;
+  else{window._sortKey=key;window._sortMode=1}
   applySort(window._rows||[]);
   renderRows();
 }
@@ -994,6 +1055,7 @@ function load(){
     if(timed[2])colorMap[timed[2].id]='#5b9cff';
     window._nameColors=colorMap;
     window._serverRelayId=d.server_relay_id||'ffffffffffffffff';
+    window._directRelayId=d.direct_relay_id||'0000000000000000';
     if($('defaultRelay'))$('defaultRelay').checked=!!d.default_server_relay;
     applySort(rows);
     window._rows=rows;window._cidr=d.cidr;window._allNodes=d.nodes||[];
@@ -1027,17 +1089,25 @@ function renderRows(){
       if(n.hasNode){
         var sel=document.createElement('select');
         sel.title='其它节点与该节点无法直连时由谁转发';
-        var none=document.createElement('option');none.value='';none.textContent='直连';sel.appendChild(none);
-        var srv=document.createElement('option');srv.value=window._serverRelayId||'ffffffffffffffff';srv.textContent='★ 服务器中继';
-        if(n.relay===srv.value)srv.selected=true;sel.appendChild(srv);
+        var directId=window._directRelayId||'0000000000000000';
+        var srvId=window._serverRelayId||'ffffffffffffffff';
+        var direct=document.createElement('option');direct.value=directId;direct.textContent='直连（禁用中继）';
+        if(n.relay===directId)direct.selected=true;sel.appendChild(direct);
+        var follow=document.createElement('option');follow.value='';follow.textContent='跟随默认';sel.appendChild(follow);
+        var srv=document.createElement('option');srv.value=srvId;srv.textContent='★ 服务器中继';sel.appendChild(srv);
         (window._allNodes||[]).forEach(function(m){
           if(m.id===n.id)return;
           var o=document.createElement('option');o.value=m.id;o.textContent=m.name+' ('+m.ip+')';
-          if(m.id===n.relay)o.selected=true;sel.appendChild(o)
+          sel.appendChild(o)
         });
+        var chosen=n.relay||'';
+        if(chosen===directId)sel.value=directId;
+        else if(chosen===srvId)sel.value=srvId;
+        else if(chosen&&(window._allNodes||[]).some(function(m){return m.id===chosen}))sel.value=chosen;
+        else sel.value='';
         sel.onchange=function(){
-          if(sel.value)act('setrelay',n.id,sel.value);
-          else act('clearrelay',n.id,'')
+          if(sel.value==='')act('clearrelay',n.id,'');
+          else act('setrelay',n.id,sel.value)
         };
         relayCell.appendChild(sel)
       }else{relayCell.textContent='-'}
