@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | Tailscale / ZeroTier / WireGuard / EasyTier | [查看](COMPARISON.md) | [View](COMPARISON_EN.md) | [Смотреть](COMPARISON_RU.md) |
 
-> ## 🆕 What's new in v1.0.30: complete relay system + bidirectional matchmaking
+> ## 🆕 What's new in v1.0.34: complete relay system + bidirectional matchmaking
 >
 > - **Four connectivity modes**: direct by default; when blocked, pick a "client relay" (any online peer forwards) or "★ Server relay" (the server blindly forwards envelopes) in the admin page, or enable the global "Default server relay" switch as a fallback. Priority: direct > explicit client relay > explicit server relay > default switch.
 > - **Cut off immediately**: once "Direct" is selected in the admin page, the server drops leftover relay packets at once — no waiting for client heartbeats or cache expiry (server logic).
@@ -16,7 +16,7 @@
 > - **Process watchdog**: Windows one-click package uses a "startup + every 5 minutes" dual trigger with `IgnoreNew`, recovering from a crash in at most 5 minutes; Linux systemd keeps `Restart=always`.
 > - **Bidirectional matchmaking**: both sides punch simultaneously, ICE-style prflx endpoint feedback, ±64 port prediction, IPv6 auxiliary channel; the Web admin "matchmaking log" shows how each pair connected.
 >
-> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.30.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.30)。
+> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.34.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.34)。
 
 lynet is a **direct-first virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers prefer direct UDP connections. When direct fails, a client or server relay can be selected in the admin page; end-to-end encryption always applies.
 
@@ -164,7 +164,7 @@ The **Relay** column in the node table offers four connectivity modes, applied i
 3. **★ Server relay** — for symmetric NAT / CGNAT pairs with no usable client relay. The server blindly forwards `LYR`/`LYF` envelopes; end-to-end AES-256-GCM is preserved.
 4. **Default server relay** — a global switch that falls back to the server when direct fails and no explicit relay is set.
 
-Switching a relay back to "Direct" makes the server **immediately** drop leftover relay packets (v1.0.30+), with no heartbeat or cache-expiry delay.
+Switching a relay back to "Direct" makes the server **immediately** drop leftover relay packets (v1.0.34+), with no heartbeat or cache-expiry delay.
 
 ### Pointing clients at your server
 
