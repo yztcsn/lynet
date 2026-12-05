@@ -16,7 +16,7 @@
 > - **Process watchdog**: Windows one-click package uses a "startup + every 5 minutes" dual trigger with `IgnoreNew`, recovering from a crash in at most 5 minutes; Linux systemd keeps `Restart=always`.
 > - **Bidirectional matchmaking**: both sides punch simultaneously, ICE-style prflx endpoint feedback, ±64 port prediction, IPv6 auxiliary channel; the Web admin "matchmaking log" shows how each pair connected.
 >
-> Download: `client/` (Windows C++ / Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.29.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.29)。
+> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.29.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.29)。
 
 lynet is a **direct-first virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers prefer direct UDP connections. When direct fails, a client or server relay can be selected in the admin page; end-to-end encryption always applies.
 
@@ -32,7 +32,7 @@ By default the public server is only a **signaling / heartbeat server**: node re
 - **End-to-end encryption** — X25519 static keypair, HKDF-SHA256 session keys, AES-256-GCM packet authentication; optional full-encryption mode.
 - **Automatic NAT hole-punching** — LAN addresses preferred for peers behind the same NAT, reflexive addresses for the rest; keepalives and automatic re-punching.
 - **Web admin UI** (self-hosted server) — rename nodes, change IPs, release leases, disable/delete nodes and select relays; metadata only, cannot decrypt traffic.
-- **Cross-platform** — Linux (amd64 / arm64), Windows (C++ build / headless Go build).
+- **Cross-platform** — Linux (amd64 / arm64), Windows (headless Go build).
 - **Single-binary deployment** — no third-party runtime dependencies.
 - **Process watchdog** — the Windows one-click package registers boot autostart plus a watchdog task every 5 minutes, so an unexpectedly exited process is restarted automatically; on Linux, systemd's `Restart=always` handles it.
 
@@ -46,7 +46,6 @@ By default the public server is only a **signaling / heartbeat server**: node re
 
 Install the client on every machine (both Windows and Linux are covered in this section):
 
-1. Grab the whole `client/windows-go-headless/` (headless), `client/windows-cpp/` (C++) or `client/linux/` (Linux) directory from this repository;
 2. Right-click `install.bat` → **Run as administrator**;
 3. The server address `47.108.48.69:7788` is built in. The script automatically fetches the network secret, writes the config, creates a `lynet` virtual adapter (Wintun), assigns a `10.88.x.y` address, and registers a boot-time autostart task.
 
@@ -78,14 +77,13 @@ When the "direct" column reads "yes", the P2P tunnel is up. From then on `ssh ro
 
 ### Windows clients
 
-Two preconfigured builds are included; **both only need the SERVER line in `install.bat` changed, then double-click to install**:
+One preconfigured build is included; **it only needs the SERVER line in `install.bat` changed, then double-click to install**:
 
 | Directory | Build | Autostart | UI |
 | --- | --- | --- | --- |
 | `client/windows-go-headless/` | Go, headless (recommended for fleet deployment) | SYSTEM scheduled task at boot (session 0) | No window, no tray |
-| `client/windows-cpp/` | C++, lower CPU usage | SYSTEM scheduled task at boot | No tray |
 
-Both will:
+It will:
 - fetch the network secret from `http://<SERVER>/api/join` automatically (pass `-Secret` in `install.ps1` if `open_join` is disabled);
 - use the computer name as the node name, create a `lynet` Wintun adapter (MTU 1400);
 - allow the program / UDP 7789 / ICMP inbound, and mark the adapter as a private network;
@@ -233,7 +231,7 @@ Existing direct links keep working (data never traverses the server). Nodes re-r
 github_release/
 ├── README.md / README_EN.md / README_RU.md / README_JA.md / README_FR.md
 ├── COMPARISON.md / COMPARISON_EN.md / COMPARISON_RU.md   # comparison with similar tools
-├── source/                         # full source (C++ / Go, public server IP removed)
+├── source/                         # full source (Go, server IP stripped)
 ├── server/linux/                   # self-hosted server (optional)
 │   ├── lynet-server-linux-amd64
 │   ├── lynet-server-linux-arm64
@@ -241,7 +239,6 @@ github_release/
 │   └── uninstall.sh
 └── client/
     ├── linux/                      # Linux client (amd64 / arm64 + install scripts)
-    ├── windows-cpp/                # C++ client (SERVER preconfigured)
     └── windows-go-headless/        # headless Go client (SERVER preconfigured)
 ```
 
