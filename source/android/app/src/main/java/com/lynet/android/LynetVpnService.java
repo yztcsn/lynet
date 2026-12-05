@@ -82,6 +82,8 @@ public class LynetVpnService extends VpnService {
     private volatile List<Api.PunchHint> punchHints = new ArrayList<>();
     // Administrator-configured relay routes: target node ID -> relay node ID.
     private volatile Map<String, String> relayRoutes = new HashMap<>();
+    // Server-side toggle: relay pairs with no direct path and no explicit relay.
+    private volatile boolean defaultServerRelay = false;
     private volatile long lastDirectedAt = 0;
     // Server clock minus local clock (Unix seconds), measured from each sync's
     // "now". Rendezvous slots are absolute server timestamps; a skewed local
@@ -381,6 +383,10 @@ public class LynetVpnService extends VpnService {
         if (type == Proto.TYPE_DATA && inner.length > 0
                 && (inner[0] == Proto.INNER_IP || inner[0] == Proto.INNER_STREAM)) {
             String via = relayFor(p);
+            if (Proto.SERVER_RELAY_ID.equals(via)) {
+                sendToServerRelay(p, inner);
+                return;
+            }
             if (via != null) {
                 Peer rp;
                 synchronized (peers) { rp = peers.get(via); }
@@ -393,6 +399,28 @@ public class LynetVpnService extends VpnService {
         sendInnerDirect(p, type, inner);
     }
 
+    /** Seal a frame for the target end-to-end and send it via the server relay. */
+    private void sendToServerRelay(Peer p, byte[] inner) {
+        if (serverUdpStr == null || token == null || token.isEmpty() || p.session == null) return;
+        try {
+            // Standard full-encryption frame (never fast/raw) for interoperability.
+            byte[] frame = p.session.seal(Proto.TYPE_DATA, myId, p.idBytes, inner);
+            byte[] tk = token.getBytes("UTF-8");
+            if (tk.length > 255) tk = java.util.Arrays.copyOf(tk, 255);
+            byte[] env = new byte[Proto.RELAY_UP_HEAD + tk.length + frame.length];
+            env[0] = Proto.RELAY_UP0; env[1] = Proto.RELAY_UP1; env[2] = Proto.RELAY_UP2; env[3] = Proto.RELAY_ENV_VER;
+            System.arraycopy(p.idBytes, 0, env, 4, 8);
+            System.arraycopy(myId, 0, env, 12, 8);
+            env[20] = (byte) tk.length;
+            System.arraycopy(tk, 0, env, 21, tk.length);
+            System.arraycopy(frame, 0, env, 21 + tk.length, frame.length);
+            InetSocketAddress sa = parseAddrPort(serverUdpStr);
+            udpSend(env, sa);
+        } catch (Exception e) {
+            Log.d(TAG, "sendToServerRelay " + p.name + ": " + e.getMessage());
+        }
+    }
+
     /** Return the relay for p, or null when a confirmed direct path should win. */
     private String relayFor(Peer p) {
         long now = System.currentTimeMillis();
@@ -402,6 +430,7 @@ public class LynetVpnService extends VpnService {
         if (via != null && !via.equals(p.id) && !via.equals(myIdHex)) return via;
         if (p.relayVia != null && !p.relayVia.equals(p.id) && !p.relayVia.equals(myIdHex)
                 && (now - p.relayViaAt) < RELAY_ROUTE_TTL_MS) return p.relayVia;
+        if (defaultServerRelay) return Proto.SERVER_RELAY_ID;
         return null;
     }
 
@@ -465,6 +494,14 @@ public class LynetVpnService extends VpnService {
                     // Server registration ack carrying observed public address.
                     continue;
                 }
+                if (pkt[0] == Proto.RELAY_DOWN0 && pkt[1] == Proto.RELAY_DOWN1 &&
+                        pkt[2] == Proto.RELAY_DOWN2 && pkt[3] == Proto.RELAY_ENV_VER &&
+                        pkt.length > Proto.RELAY_DOWN_HEAD) {
+                    // Downstream server relay: decrypt with origin's session, learn
+                    // reverse route, dispatch data; no direct-path bookkeeping.
+                    handleServerRelayFrame(pkt);
+                    continue;
+                }
                 InetSocketAddress src = (InetSocketAddress) dp.getSocketAddress();
                 handlePeerPacket(pkt, src);
             } catch (java.net.SocketTimeoutException ex) {
@@ -473,6 +510,31 @@ public class LynetVpnService extends VpnService {
                 if (running.get()) Log.d(TAG, "udp receive", e);
             }
         }
+    }
+
+    /** Process a downstream frame delivered by the server (never decrypted there). */
+    private void handleServerRelayFrame(byte[] pkt) {
+        byte[] origin = Arrays.copyOfRange(pkt, 4, 12);
+        if (Arrays.equals(origin, myId)) return;
+        String id = Proto.hex(origin);
+        Peer p;
+        synchronized (peers) { p = peers.get(id); }
+        if (p == null) return;
+        if (p.session == null) {
+            synchronized (p) {
+                if (p.session == null) {
+                    try { p.session = new Proto.Session(myPriv, p.pub, myId, p.idBytes); }
+                    catch (Exception e) { return; }
+                }
+            }
+        }
+        byte[] frame = Arrays.copyOfRange(pkt, Proto.RELAY_DOWN_HEAD, pkt.length);
+        byte[] inner;
+        try { inner = p.session.open(frame); }
+        catch (Exception e) { return; }
+        p.relayVia = Proto.SERVER_RELAY_ID;
+        p.relayViaAt = System.currentTimeMillis();
+        if (inner.length > 0) handleInnerPayload(p, inner, null);
     }
 
     private void handlePeerPacket(byte[] pkt, InetSocketAddress addr) {
@@ -826,6 +888,7 @@ public class LynetVpnService extends VpnService {
         if (resp.now > 0) clockOffset = resp.now - (System.currentTimeMillis() / 1000L);
         punchHints = resp.punchHints;
         relayRoutes = resp.relays;
+        defaultServerRelay = resp.defaultServerRelay;
         serverConnected.set(true);
         synchronized (peers) {
             for (Api.PeerInfo pi : resp.peers) {
