@@ -27,7 +27,11 @@ type linuxDevice struct {
 // Open 打开（或创建）名为 name 的 TUN 设备，并配置地址与 MTU。
 // cidr 形如 10.88.0.2/16。
 func Open(name, cidr string, mtu int) (Device, error) {
-	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_NONBLOCK, 0)
+	// O_CLOEXEC 必须设置：自更新走 syscall.Exec 原地替换进程，若 TUN fd
+	// 被继承下来，新进程按同名 TUNSETIFF 会失败（device or resource busy），
+	// 导致升级后 TUN 打不开、只能以代理模式运行（ping 虚拟 IP 不通）。
+	// 设置 close-on-exec 后，exec 时内核自动关闭旧 fd，新进程可正常重建网卡。
+	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("打开 /dev/net/tun 失败: %w", err)
 	}
