@@ -1079,11 +1079,13 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
             <label>Windows 客户端（.exe）</label>
             <input id="upFileWin" type="file" accept=".exe">
             <button class="small" style="margin-top:6px" onclick="uploadUpdate('windows')">上传 Windows 包</button>
+            <span class="sub" id="upWinState" style="margin-left:8px"></span>
           </div>
           <div style="flex:1;min-width:260px">
             <label>Linux 客户端（amd64 ELF）</label>
             <input id="upFileLinux" type="file">
             <button class="small" style="margin-top:6px" onclick="uploadUpdate('linux')">上传 Linux 包</button>
+            <span class="sub" id="upLinuxState" style="margin-left:8px"></span>
           </div>
         </div>
         <label>版本号（可选，用于日志与状态显示）</label>
@@ -1159,20 +1161,30 @@ function loadMigration(){
   })
 }
 function loadUpdate(){
-  Promise.all([api('/api/admin/update'),api('/api/admin/nodes')]).then(function(arr){
-    var d=arr[0],nd=arr[1]||{};
+  loadUpdateNodes();
+  api('/api/admin/update').then(function(d){
     if(d.error){$('upLock').classList.remove('hide');$('upPanel').classList.add('hide');return}
     $('upLock').classList.add('hide');$('upPanel').classList.remove('hide');
     var active=!!d.active;
     var f=d.files||{},w=f.windows,l=f.linux,tg=d.targets||[];
-    $('upCurrent').textContent=(d.active?('已下发 seq='+d.seq+'，目标 '+tg.length+' 台 '):'当前未下发更新指令')+
+    $('upCurrent').textContent=(active?('已下发 seq='+d.seq+'，目标 '+tg.length+' 台 '):'当前未下发更新指令')+
       ' · Windows '+(w&&w.size?((w.size/1048576).toFixed(1)+'MB'):'未上传')+
       ' · Linux '+(l&&l.size?((l.size/1048576).toFixed(1)+'MB'):'未上传');
     if(d.version)$('upVersion').value=d.version;
-    window._upNodes=nd.nodes||[];
     window._upSelected={};
     if(active)tg.forEach(function(id){window._upSelected[id]=1});
     upRenderNodes()
+  }).catch(function(){
+    $('upMsg').style.color='#f87171';$('upMsg').textContent='更新状态加载失败，请刷新页面重试'
+  })
+}
+function loadUpdateNodes(){
+  api('/api/admin/nodes').then(function(nd){
+    window._upNodes=nd.nodes||[];
+    upRenderNodes()
+  }).catch(function(){
+    var box=$('upNodes');
+    if(box)box.innerHTML='<div class="sub">节点列表加载失败，<a href="javascript:loadUpdateNodes()">点击重试</a></div>'
   })
 }
 function upRenderNodes(){
@@ -1229,15 +1241,20 @@ function doUpReauth(){
   })
 }
 function uploadUpdate(platform){
-  $('upMsg').style.color='';$('upMsg').textContent='上传中...';
+  var state=$(platform==='windows'?'upWinState':'upLinuxState');
   var el=$(platform==='windows'?'upFileWin':'upFileLinux');
-  if(!el.files||!el.files[0]){$('upMsg').textContent='请先选择文件';return}
+  if(!el.files||!el.files[0]){state.style.color='#f87171';state.textContent='请先选择文件';return}
+  state.style.color='#22d3ee';state.textContent='上传中…';
   var fd=new FormData();fd.append('platform',platform);fd.append('file',el.files[0]);
-  fetch('/api/admin/update',{method:'POST',body:fd}).then(function(r){return r.json()}).then(function(d){
-    if(d.error){$('upMsg').textContent=d.error;return}
-    $('upMsg').style.color='#31c48d';$('upMsg').textContent='上传成功';
+  fetch('/api/admin/update',{method:'POST',body:fd}).then(function(r){
+    if(r.status===401){state.style.color='#f87171';state.textContent='验证已过期，请刷新后重新解锁';return null}
+    return r.json()
+  }).then(function(d){
+    if(!d)return;
+    if(d.error){state.style.color='#f87171';state.textContent=d.error;return}
+    state.style.color='#31c48d';state.textContent='✓ 上传成功（'+(d.files&&d.files[platform]?(d.files[platform].size/1048576).toFixed(1)+'MB':'')+'）';
     loadUpdate()
-  }).catch(function(e){$('upMsg').textContent='上传失败: '+e})
+  }).catch(function(e){state.style.color='#f87171';state.textContent='上传失败: '+e})
 }
 function sendUpdate(active){
   $('upMsg').style.color='';
