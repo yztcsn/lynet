@@ -58,12 +58,9 @@ func main() {
 	server := fs.String("server", "", "init: 服务端地址 host:port")
 	secret := fs.String("secret", "", "init: 网络密钥")
 	name := fs.String("name", "", "init: 节点名称")
-	mode := fs.String("mode", "", "init: 运行模式 tun|proxy")
-	socks := fs.String("socks", "", "init: SOCKS5 监听地址")
 	listen := fs.Int("listen", 0, "init: 本地 UDP 端口")
 	iface := fs.String("iface", "", "init: TUN 设备名")
 	notray := fs.Bool("notray", false, "init: 无托盘（无界面）运行")
-	forwards := fs.String("forward", "", "init: 端口映射，多个用逗号分隔")
 	fs.Usage = func() { fmt.Print(usage) }
 
 	if len(args) == 0 {
@@ -137,7 +134,7 @@ func main() {
 	case "init":
 		err := initConfig(cfgPath, map[string]string{
 			"server": *server, "secret": *secret, "name": *name,
-			"mode": *mode, "socks": *socks, "iface": *iface, "forward": *forwards,
+			"iface":  *iface,
 			"notray": fmt.Sprint(*notray),
 			"listen": fmt.Sprint(*listen),
 		})
@@ -186,9 +183,8 @@ func initConfig(path string, kv map[string]string) error {
 	c.Server = kv["server"]
 	c.Secret = kv["secret"]
 	c.Name = kv["name"]
-	c.Mode = kv["mode"]
+	c.Mode = "tun"
 	c.Iface = kv["iface"]
-	c.Socks = kv["socks"]
 	c.MTU = 1400
 	c.FastMode = true
 	c.RawMode = true
@@ -197,9 +193,6 @@ func initConfig(path string, kv map[string]string) error {
 	c.DataDir = filepath.Dir(path)
 	if v := kv["listen"]; v != "" && v != "0" {
 		fmt.Sscanf(v, "%d", &c.Listen)
-	}
-	if v := kv["forward"]; v != "" {
-		c.Forwards = strings.Split(v, ",")
 	}
 	if c.Name == "" {
 		h, _ := os.Hostname()
