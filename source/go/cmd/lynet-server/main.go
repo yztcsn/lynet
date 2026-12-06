@@ -33,7 +33,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.49"
+const Version = "1.0.51"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -108,6 +108,9 @@ type state struct {
 	// Migration is pushed to every client on the next heartbeat. Clients that
 	// apply it re-join the target server as if starting for the first time.
 	Migration *model.MigrationInfo `json:"migration,omitempty"`
+	// Update is the administrator-configured forced client update, pushed to
+	// every client on register/heartbeat. Persisted so a restart does not lose it.
+	Update *updateState `json:"update,omitempty"`
 	// DefaultServerRelay makes the server relay traffic for node pairs that
 	// cannot connect directly and have no explicit client relay configured.
 	DefaultServerRelay bool `json:"default_server_relay,omitempty"`
@@ -265,6 +268,8 @@ func main() {
 		writeJSON(w, map[string]any{"ok": true, "version": Version, "time": time.Now().Unix()})
 	})
 	// 免密钥加入：客户端安装脚本只给服务器地址即可自动领取网络密钥
+	// 客户端强制更新包下载：与 register/sync 同监听，客户端只需网络密钥。
+	s.registerClientUpdateRoute(mux)
 	mux.HandleFunc("/api/join", func(w http.ResponseWriter, r *http.Request) {
 		if !s.openJoin() {
 			http.Error(w, `{"error":"open_join disabled"}`, http.StatusForbidden)
@@ -472,11 +477,12 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 	ns.LastSeen = time.Now().Unix()
 	ip := ns.IP
 	migration := s.migrationLocked()
+	update := s.updateForClient(req.ID)
 	relayEpoch := s.st.RelayEpoch
 	s.mu.Unlock()
 	s.save()
 
-	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: seg.CIDR, ServerUDP: s.adv, Migration: migration, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: relayEpoch})
+	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: seg.CIDR, ServerUDP: s.adv, Migration: migration, Update: update, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: relayEpoch})
 }
 
 // publicDirectEndpoint returns the server-observed endpoint of a node that can
@@ -658,6 +664,7 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	}
 	resp.Relays = s.relayMapLocked()
 	resp.Migration = s.migrationLocked()
+	resp.Update = s.updateForClient(req.ID)
 	s.mu.Unlock()
 	sort.Slice(resp.Peers, func(i, j int) bool { return resp.Peers[i].ID < resp.Peers[j].ID })
 	writeJSON(w, resp)
@@ -1336,6 +1343,7 @@ func (s *server) load() {
 		Leases             json.RawMessage          `json:"leases"`
 		Relays             map[string]string        `json:"relays"`
 		Migration          *model.MigrationInfo     `json:"migration"`
+		Update             *updateState             `json:"update,omitempty"`
 		DefaultServerRelay bool                     `json:"default_server_relay,omitempty"`
 		RelayEpoch         int64                    `json:"relay_epoch,omitempty"`
 		Segments           map[string]*segmentState `json:"segments,omitempty"`
@@ -1346,7 +1354,7 @@ func (s *server) load() {
 		s.lg.Printf("状态文件损坏，忽略: %v", err)
 		return
 	}
-	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays, Migration: raw.Migration,
+	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays, Migration: raw.Migration, Update: raw.Update,
 		DefaultServerRelay: raw.DefaultServerRelay, RelayEpoch: raw.RelayEpoch,
 		Segments: raw.Segments, DefaultSegment: raw.DefaultSegment, Denied: raw.Denied}
 	if st.Nodes == nil {
