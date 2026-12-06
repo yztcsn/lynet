@@ -39,7 +39,7 @@ const (
 	InnerIP     = 1 // 原始 IPv4 报文
 	InnerPing   = 2 // 探测时延
 	InnerPong   = 3
-	InnerStream = 4 // 可靠流复用帧
+	InnerStream = 4 // 可靠流复用帧（主干已停用；SOCKS/端口转发仅 ESET 定制版保留，此编号占位以保持协议号稳定）
 	InnerKeep   = 5 // 保活 + 本地候选地址交换
 	InnerBye    = 6 // 节点下线通知
 	InnerRelay  = 7 // designated peer relay envelope
