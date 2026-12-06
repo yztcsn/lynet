@@ -331,10 +331,13 @@ type adminNode struct {
 	Online    bool   `json:"online"`
 	Banned    bool   `json:"banned"`
 	Observed  string `json:"observed"`
-	Relay     string `json:"relay,omitempty"` // relay node ID (hex), empty when direct-only
-	LastSeen  string `json:"last_seen"`
-	AgeSec    int64  `json:"age_sec"`
-	CreatedAt string `json:"created_at"`
+	// Unconnected 是客户端自己上报的「当前未确认双向直连」的对端 ID。
+	// 管理页用它从可选中继里隐藏与该节点无法直连的机器。
+	Unconnected []string `json:"unconnected,omitempty"`
+	Relay       string   `json:"relay,omitempty"` // relay node ID (hex), empty when direct-only
+	LastSeen    string   `json:"last_seen"`
+	AgeSec      int64    `json:"age_sec"`
+	CreatedAt   string   `json:"created_at"`
 }
 
 // relayMapLocked returns the active relay routes for client sync. Reserved IDs
@@ -449,6 +452,11 @@ func (s *server) adminNodes() map[string]any {
 			ID: id, Name: n.Name, IP: n.IP, Platform: n.Platform, Version: n.Version, Banned: n.Banned,
 			Observed: n.Observed, Online: nodeOnline(n, now), Relay: s.st.Relays[id],
 			SegmentID: segmentIDForNode(s, n),
+		}
+		for peer, ts := range s.wantPunch[id] {
+			if now-ts <= 40 {
+				an.Unconnected = append(an.Unconnected, peer)
+			}
 		}
 		if seg := s.segmentForNodeLocked(n); seg != nil {
 			an.Segment = seg.CIDR
@@ -1063,7 +1071,7 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
         <div class="msg" id="upLockMsg"></div>
         <button onclick="doUpReauth()">解锁设置</button>
       </div>
-      <div id="upPanel" class="card hide" style="max-width:760px">
+      <div id="upPanel" class="card hide" style="max-width:none">
         <h1 style="font-size:15px">客户端更新（定向推送）</h1>
         <div class="sub" id="upCurrent">未上传安装包</div>
         <div style="display:flex;gap:12px;flex-wrap:wrap">
@@ -1081,12 +1089,13 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
         <label>版本号（可选，用于日志与状态显示）</label>
         <input id="upVersion" placeholder="例如 1.0.50">
         <div class="section-title" style="margin-bottom:6px">选择要更新的客户端</div>
+        <input id="upSearch" placeholder="输入电脑名字或 IP 地址查找客户端" oninput="upRenderNodes()" style="margin-bottom:8px">
         <div class="row" style="margin-bottom:6px">
-          <button class="ghost small" onclick="upSelectAll(true)">全选</button>
+          <button class="ghost small" onclick="upSelectVisible(true)">全选当前结果</button>
           <button class="ghost small" onclick="upSelectAll(false)">清空选择</button>
           <span class="sub" id="upSelCount" style="margin-left:6px">已选 0 个</span>
         </div>
-        <div id="upNodes" style="max-height:240px;overflow:auto;border:1px solid rgba(34,211,238,.25);border-radius:8px;padding:4px 8px">
+        <div id="upNodes" style="max-height:440px;overflow:auto;border:1px solid rgba(34,211,238,.25);border-radius:8px;padding:4px 8px">
           <div class="sub">加载中...</div>
         </div>
         <div class="msg" id="upMsg"></div>
@@ -1106,7 +1115,7 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
     <div class="relay-dialog" role="dialog" aria-modal="true" aria-labelledby="relayModalTitle">
       <div class="relay-dialog-head">
         <h2 id="relayModalTitle">设置中继</h2>
-        <div>其它节点与该节点无法直连时由谁转发</div>
+        <div id="relayModalHint">其它节点与该节点无法直连时由谁转发</div>
       </div>
       <div class="relay-options" id="relayOptions"></div>
       <div class="relay-dialog-foot"><button class="ghost small" onclick="closeRelayPicker()">取消</button></div>
@@ -1154,38 +1163,63 @@ function loadUpdate(){
     var d=arr[0],nd=arr[1]||{};
     if(d.error){$('upLock').classList.remove('hide');$('upPanel').classList.add('hide');return}
     $('upLock').classList.add('hide');$('upPanel').classList.remove('hide');
+    var active=!!d.active;
     var f=d.files||{},w=f.windows,l=f.linux,tg=d.targets||[];
     $('upCurrent').textContent=(d.active?('已下发 seq='+d.seq+'，目标 '+tg.length+' 台 '):'当前未下发更新指令')+
       ' · Windows '+(w&&w.size?((w.size/1048576).toFixed(1)+'MB'):'未上传')+
       ' · Linux '+(l&&l.size?((l.size/1048576).toFixed(1)+'MB'):'未上传');
     if(d.version)$('upVersion').value=d.version;
-    upRenderNodes(nd.nodes||[],tg,d.active)
+    window._upNodes=nd.nodes||[];
+    window._upSelected={};
+    if(active)tg.forEach(function(id){window._upSelected[id]=1});
+    upRenderNodes()
   })
 }
-function upRenderNodes(nodes,targets,active){
-  var box=$('upNodes');
-  if(!nodes||!nodes.length){box.innerHTML='<div class="sub">暂无节点</div>';$('upSelCount').textContent='已选 0 个';return}
+function upRenderNodes(){
+  var box=$('upNodes');if(!box)return;
+  var nodes=window._upNodes||[];
+  var kw=(($('upSearch')&&$('upSearch').value)||'').trim().toLowerCase();
+  var shown=nodes.filter(function(n){
+    return !kw||(n.name||'').toLowerCase().indexOf(kw)>=0||(n.ip||'').toLowerCase().indexOf(kw)>=0
+  });
+  if(!shown.length){
+    box.innerHTML='<div class="sub">'+(nodes.length?'没有匹配的客户端（共 '+nodes.length+' 台）':'暂无节点')+'</div>';
+    $('upSelCount').textContent='已选 '+Object.keys(window._upSelected||{}).length+' 个 / 共 '+nodes.length+' 台';return
+  }
   var html='';
-  nodes.forEach(function(n){
-    var checked=active&&targets.indexOf(n.id)>=0;
-    html+='<label style="display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid rgba(34,211,238,.08);cursor:pointer">'+
-      '<input type="checkbox" class="upChk" value="'+esc(n.id)+'"'+(checked?' checked':'')+' onchange="upUpdateCount()">'+
+  shown.forEach(function(n){
+    var checked=!!(window._upSelected||{})[n.id];
+    html+='<label style="display:flex;align-items:center;gap:8px;padding:6px 4px;border-bottom:1px solid rgba(34,211,238,.08);cursor:pointer">'+
+      '<input type="checkbox" class="upChk" value="'+esc(n.id)+'"'+(checked?' checked':'')+' onchange="upToggle(this)">'+
       '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(n.name||n.id)+'</span>'+
-      '<span class="mono" style="width:96px;flex:none">'+esc(n.ip||'-')+'</span>'+
-      '<span class="sub" style="width:64px;flex:none">'+esc(n.platform||'-')+'</span>'+
-      '<span class="sub" style="width:56px;flex:none">v'+esc(n.version||'-')+'</span>'+
-      '<span class="sub" style="width:40px;flex:none;color:'+(n.online?'#31c48d':'#8b98a8')+'">'+(n.online?'在线':'离线')+'</span>'+
+      '<span class="mono" style="width:132px;flex:none">'+esc(n.ip||'-')+'</span>'+
+      '<span class="sub" style="width:110px;flex:none">'+esc(n.platform||'-')+'</span>'+
+      '<span class="sub" style="width:72px;flex:none">v'+esc(n.version||'-')+'</span>'+
+      '<span class="sub" style="width:48px;flex:none;color:'+(n.online?'#31c48d':'#8b98a8')+'">'+(n.online?'在线':'离线')+'</span>'+
       '</label>'
   });
   box.innerHTML=html;
   upUpdateCount()
 }
+function upToggle(el){
+  if(!window._upSelected)window._upSelected={};
+  if(el.checked)window._upSelected[el.value]=1;else delete window._upSelected[el.value];
+  upUpdateCount()
+}
 function upUpdateCount(){
-  $('upSelCount').textContent='已选 '+document.querySelectorAll('.upChk:checked').length+' 个'
+  $('upSelCount').textContent='已选 '+Object.keys(window._upSelected||{}).length+' 个 / 共 '+(window._upNodes||[]).length+' 台'
+}
+function upSelectVisible(on){
+  document.querySelectorAll('.upChk').forEach(function(c){
+    c.checked=on;
+    if(on)window._upSelected[c.value]=1;else delete window._upSelected[c.value]
+  });
+  upUpdateCount()
 }
 function upSelectAll(on){
-  document.querySelectorAll('.upChk').forEach(function(c){c.checked=on});
-  upUpdateCount()
+  if(!on){window._upSelected={};upRenderNodes();return}
+  (window._upNodes||[]).forEach(function(n){window._upSelected[n.id]=1});
+  upRenderNodes()
 }
 function doUpReauth(){
   $('upLockMsg').textContent='';
@@ -1208,7 +1242,7 @@ function uploadUpdate(platform){
 function sendUpdate(active){
   $('upMsg').style.color='';
   if(active){
-    var ids=Array.prototype.map.call(document.querySelectorAll('.upChk:checked'),function(c){return c.value});
+    var ids=Object.keys(window._upSelected||{});
     if(!ids.length){$('upMsg').textContent='请先勾选要更新的客户端';return}
     if(!confirm('确认向选中的 '+ids.length+' 台客户端推送更新？这些节点会在下一次心跳自动下载并重启。'))return;
     $('upMsg').textContent='处理中...';
@@ -1680,9 +1714,25 @@ function openRelayPicker(n,chosen){
     {value:'',label:'跟随默认'},
     {value:srvId,label:'★ 服务器中继'}
   ];
+  // 只显示与该节点确认可直连的机器：服务端心跳里的 unconnected 是客户端
+  // 自己上报的未直连对端，正/反任一方向存在都说明这对节点之间无法直连。
+  var blocked={};
+  (n.unconnected||[]).forEach(function(id){blocked[id]=1});
   (window._allNodes||[]).forEach(function(m){
-    if(m.id!==n.id)opts.push({value:m.id,label:m.name+' ('+m.ip+')'})
+    if((m.unconnected||[]).indexOf(n.id)>=0)blocked[m.id]=1
   });
+  var hidden=0;
+  (window._allNodes||[]).forEach(function(m){
+    if(m.id===n.id)return;
+    if(blocked[m.id]){
+      // 已选中的不可直连中继仍保留一项，方便直接改回跟随默认/直连
+      if(m.id===chosen)opts.push({value:m.id,label:m.name+' ('+m.ip+')（当前中继 · 无法直连）'});
+      else hidden++;
+      return
+    }
+    opts.push({value:m.id,label:m.name+' ('+m.ip+')'})
+  });
+  $('relayModalHint').textContent='已隐藏 '+hidden+' 台与该节点无法直连的机器，仅显示服务器中继、可直连节点、跟随默认与直连。';
   opts.forEach(function(o){
     var b=document.createElement('button');
     b.type='button';
