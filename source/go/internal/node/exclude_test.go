@@ -35,11 +35,11 @@ func TestExcludeOverlayCandidates(t *testing.T) {
 		addr string
 		want bool // 是否应被 addCandidateLocked 接受
 	}{
-		{"172.16.0.4:7789", false},   // ZeroTier/Docker 默认段
-		{"172.31.255.1:7789", false}, // 172.16/12 上界
-		{"10.147.17.5:7789", false},  // ZeroTier 默认段
-		{"10.242.0.2:7789", false},   // 新版 ZeroTier 段
-		{"10.88.0.9:7789", false},    // lynet 自己的虚拟网段
+		{"172.16.0.4:7789", false},      // ZeroTier/Docker 默认段
+		{"172.31.255.1:7789", false},    // 172.16/12 上界
+		{"10.147.17.5:7789", false},     // ZeroTier 默认段
+		{"10.242.0.2:7789", false},      // 新版 ZeroTier 段
+		{"10.88.0.9:7789", false},       // lynet 自己的虚拟网段
 		{"121.229.117.167:55803", true}, // 公网候选必须保留
 		{"192.168.1.150:7789", true},    // 真实局域网候选必须保留
 	}
