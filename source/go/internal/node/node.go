@@ -33,7 +33,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.49"
+const Version = "1.0.51"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -149,6 +149,10 @@ type Node struct {
 
 	mu    sync.RWMutex
 	peers map[[8]byte]*Peer
+	// ipIndex 是虚拟 IP -> Peer 的读索引，只在 applySync 持 n.mu 写锁时维护。
+	// 仅供 TUN 出包快速定位对端；未命中时 peerByIP 会回退原来的线性扫描，
+	// 所以索引短暂滞后也绝不会丢包，不改变任何转发行为。
+	ipIndex map[netip.Addr]*Peer
 
 	tunDev tun.Device
 	log    *log.Logger
@@ -226,6 +230,10 @@ type Node struct {
 type nodeReader struct {
 	*Node
 	decBuf []byte
+	// fastPeer 按来源地址缓存"上次通过 AEAD 认证的对端"，仅用于缩小
+	// Fast 报文的会话搜索范围。命中后仍做完整认证，猜错立刻清除并回退
+	// 全量遍历。它不参与 active/候选/打分，因此不影响打洞与路径选择。
+	fastPeer map[netip.AddrPort]*Peer
 }
 
 // New 创建节点。
@@ -236,6 +244,7 @@ func New(c *cfg.Config, id *cfg.Identity, priv *ecdh.PrivateKey, lg *log.Logger)
 		priv:      priv,
 		pub:       priv.PublicKey().Bytes(),
 		peers:     make(map[[8]byte]*Peer),
+		ipIndex:   make(map[netip.Addr]*Peer),
 		prflxSeen: make(map[[8]byte]map[netip.AddrPort]int64),
 		log:       lg,
 		stop:      make(chan struct{}),
@@ -721,6 +730,7 @@ func (n *Node) register() error {
 		}
 	}
 	n.log.Printf("已注册到服务器，虚拟 IP %s", resp.IP)
+	n.applyUpdate(resp.Update)
 	// 注册拿到 token/server_udp 后立刻报到；原来要等 udpRegLoop 的 15 秒，
 	// 这期间对端根本不知道我的 UDP endpoint，开局凭空多出十几秒。
 	n.sendServerReg()
@@ -775,6 +785,7 @@ func (n *Node) sync() error {
 			n.serverUDP.Store(ap)
 		}
 	}
+	n.applyUpdate(resp.Update)
 	// 用服务端时钟校准本机：会合时隙 at 是服务端 Unix 秒，本机时钟若偏差
 	// 几秒，就会永远错过打洞窗口。偏移随每次心跳更新，容忍时钟缓慢漂移。
 	if resp.Now > 0 {
@@ -1000,6 +1011,10 @@ func (n *Node) peerByID(id [8]byte) *Peer {
 func (n *Node) applySync(list []model.PeerInfo) {
 	seen := make(map[[8]byte]bool, len(list))
 	n.mu.Lock()
+	// 测试/嵌入场景可能直接构造 Node 而未走 New，这里惰性兜底。
+	if n.ipIndex == nil {
+		n.ipIndex = make(map[netip.Addr]*Peer)
+	}
 	var burst []*Peer
 	for _, pi := range list {
 		raw, err := hex.DecodeString(pi.ID)
@@ -1036,7 +1051,15 @@ func (n *Node) applySync(list []model.PeerInfo) {
 		}
 		p.Name = pi.Name
 		p.Platform = pi.Platform
-		p.IP = ip
+		if p.IP != ip {
+			if p.IP.IsValid() && n.ipIndex[p.IP] == p {
+				delete(n.ipIndex, p.IP)
+			}
+			p.IP = ip
+			if ip.IsValid() {
+				n.ipIndex[ip] = p
+			}
+		}
 		p.Pub = pub
 		p.online = pi.Online
 		// 公网直连端点：服务端确认该节点的观测端口等于其监听端口（未被 NAT
@@ -1069,6 +1092,10 @@ func (n *Node) applySync(list []model.PeerInfo) {
 	}
 	for id := range n.peers {
 		if !seen[id] {
+			p := n.peers[id]
+			if p.IP.IsValid() && n.ipIndex[p.IP] == p {
+				delete(n.ipIndex, p.IP)
+			}
 			delete(n.peers, id)
 		}
 	}
@@ -1711,7 +1738,7 @@ func (n *Node) readLoop6() {
 // readLoopOn 从给定 UDP socket 读包并处理，v4/v6 两个通道共用。
 func (n *Node) readLoopOn(conn *net.UDPConn) {
 	// Use the default scheduler; thread pinning/priority tuning is disabled.
-	r := &nodeReader{Node: n, decBuf: make([]byte, 0, 2048)}
+	r := &nodeReader{Node: n, decBuf: make([]byte, 0, 2048), fastPeer: make(map[netip.AddrPort]*Peer, 16)}
 	buf := make([]byte, 262144)
 	for {
 		rn, addr, err := conn.ReadFromUDPAddrPort(buf)
@@ -1865,8 +1892,6 @@ func (n *Node) sendInnerDirect(p *Peer, typ byte, inner []byte) error {
 	// local 地址可能跨网段不可达）。此时必须向所有候选发散，否则数据全发进
 	// 黑洞，对端收不到、也就永远没有回包来纠正。
 	stale := has && time.Since(time.Unix(0, p.activeSeen.Load())) > 3*time.Second
-	// 候选列表由 applySync 持写锁 append/切片；这里必须快照后再解锁使用。
-	cands := append([]netip.AddrPort(nil), p.candidates...)
 	n.mu.RUnlock()
 	if sess == nil {
 		var err error
@@ -1896,6 +1921,10 @@ func (n *Node) sendInnerDirect(p *Peer, typ byte, inner []byte) error {
 		return err
 	}
 	// 未直连或活跃地址失效：向所有候选地址发，用于 NAT 同时打洞 / 绕开黑洞路径。
+	// 只有这条慢路径才需要候选快照；快路径不再为每个数据包复制切片。
+	n.mu.RLock()
+	cands := append([]netip.AddrPort(nil), p.candidates...)
+	n.mu.RUnlock()
 	pkt, err := n.sealFor(p, sess, typ, inner, nil)
 	if err != nil {
 		return err
@@ -2010,22 +2039,45 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 		n.mu.RUnlock()
 	}
 	if sess == nil {
-		// 高速报文没有明文节点 ID：遍历候选会话，通过 16 字节认证标签识别。
-		n.mu.RLock()
-		for _, cand := range n.peers {
-			if cand.sess == nil {
-				continue
-			}
-			var header [20]byte
-			for i := range header {
-				header[i] = pkt[i] ^ cand.sess.HeaderMask()[i]
-			}
-			if cand.sess.AuthFast(pkt, header[:]) == nil {
-				p, sess = cand, cand.sess
-				break
+		// 高速报文没有明文节点 ID：先按来源地址猜上次认证成功的对端。
+		// 这里只减少无效的 AEAD 次数，认证本身一次都不省；猜错立刻清缓存
+		// 并回退下面的全量遍历，行为与优化前完全一致。
+		if addr.IsValid() {
+			if cp := n.fastPeer[addr]; cp != nil && cp.sess != nil {
+				mask := cp.sess.HeaderMask()
+				var header [20]byte
+				for i := range header {
+					header[i] = pkt[i] ^ mask[i]
+				}
+				if cp.sess.AuthFast(pkt, header[:]) == nil {
+					p, sess = cp, cp.sess
+				} else {
+					delete(n.fastPeer, addr)
+				}
 			}
 		}
-		n.mu.RUnlock()
+		if p == nil {
+			// 回退：遍历候选会话，通过 16 字节认证标签识别。
+			n.mu.RLock()
+			for _, cand := range n.peers {
+				if cand.sess == nil {
+					continue
+				}
+				mask := cand.sess.HeaderMask()
+				var header [20]byte
+				for i := range header {
+					header[i] = pkt[i] ^ mask[i]
+				}
+				if cand.sess.AuthFast(pkt, header[:]) == nil {
+					p, sess = cand, cand.sess
+					break
+				}
+			}
+			n.mu.RUnlock()
+			if p != nil && addr.IsValid() && len(n.fastPeer) < 1024 {
+				n.fastPeer[addr] = p
+			}
+		}
 	}
 	if p == nil {
 		return
@@ -2365,13 +2417,24 @@ func (n *Node) tunLauncher() {
 }
 
 func (n *Node) peerByIP(ip netip.Addr) *Peer {
+	if !ip.IsValid() {
+		return nil
+	}
 	n.mu.RLock()
-	defer n.mu.RUnlock()
+	// 快路径：索引由 applySync 单独维护，命中即可返回。
+	if p := n.ipIndex[ip]; p != nil && p.IP == ip {
+		n.mu.RUnlock()
+		return p
+	}
+	// 索引可能滞后于服务端重新分配 IP：回退线性扫描保证不丢包，
+	// 与优化前的行为完全一致，索引会在下一次 applySync 得到修正。
 	for _, p := range n.peers {
 		if p.IP == ip {
+			n.mu.RUnlock()
 			return p
 		}
 	}
+	n.mu.RUnlock()
 	return nil
 }
 
