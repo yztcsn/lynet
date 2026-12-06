@@ -934,8 +934,7 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
         <div class="sub" id="cidr" style="margin:4px 0 0"></div>
       </div>
       <div class="bar-links">
-        <a href="https://lynet.1yz.me" target="_blank" rel="noopener">🏠 软件主页 https://lynet.1yz.me</a>
-        <a href="https://github.com/yztcsn/lynet" target="_blank" rel="noopener">GitHub github.com/yztcsn/lynet</a>
+        <span>开源虚拟局域网 / 异地组网 / SD-WAN · 免费开源、不限设备数、无广告</span>
       </div>
       <div class="row">
         <button class="ghost" onclick="load()">刷新</button>
