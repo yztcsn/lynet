@@ -1,5 +1,5 @@
 // Package node 实现 lynet 客户端节点：与服务端同步、NAT 打洞、加密数据面、
-// 虚拟网卡收发与代理转发。
+// 虚拟网卡收发。
 package node
 
 import (
@@ -29,12 +29,11 @@ import (
 	"lynet/internal/discover"
 	"lynet/internal/model"
 	"lynet/internal/proto"
-	"lynet/internal/stream"
 	"lynet/internal/tun"
 )
 
 // Version 当前版本号。
-const Version = "1.0.48"
+const Version = "1.0.49"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -102,7 +101,6 @@ type Peer struct {
 	online        bool
 
 	sess *proto.Session
-	mux  *stream.Mux
 
 	// fastOK 表示对端在保活包里声明支持高速模式。旧版节点不认识这个标记，
 	// 因此只有双方都声明后才启用，保证新老版本混跑时仍能互通。
@@ -349,13 +347,6 @@ func (n *Node) Start() error {
 func (n *Node) Stop() {
 	n.stopOnce.Do(func() {
 		close(n.stop)
-		n.mu.Lock()
-		for _, p := range n.peers {
-			if p.mux != nil {
-				p.mux.Close()
-			}
-		}
-		n.mu.Unlock()
 		if n.tunDev != nil {
 			n.tunDev.Close()
 			n.tunDev = nil
@@ -636,11 +627,6 @@ func (n *Node) applyMigration(serverAddr string, seq int64) error {
 	// Drop every piece of state bound to the old server: peer endpoints,
 	// punch tasks, observed reflexive candidates and relay routes.
 	n.mu.Lock()
-	for _, p := range n.peers {
-		if p.mux != nil {
-			p.mux.Close()
-		}
-	}
 	n.peers = make(map[[8]byte]*Peer)
 	n.mu.Unlock()
 	n.prflxMu.Lock()
@@ -1040,11 +1026,7 @@ func (n *Node) applySync(list []model.PeerInfo) {
 			n.log.Printf("发现节点 %s (%s) 虚拟 IP %s", pi.Name, pi.ID, pi.IP)
 		}
 		if !bytes.Equal(p.Pub, pub) {
-			if p.mux != nil {
-				p.mux.Close()
-			}
 			p.sess = nil
-			p.mux = nil
 			p.fastOK = false
 			p.rawOK = false
 			p.mpMu.Lock()
@@ -1085,11 +1067,8 @@ func (n *Node) applySync(list []model.PeerInfo) {
 			}
 		}
 	}
-	for id, p := range n.peers {
+	for id := range n.peers {
 		if !seen[id] {
-			if p.mux != nil {
-				p.mux.Close()
-			}
 			delete(n.peers, id)
 		}
 	}
@@ -1800,25 +1779,6 @@ func (n *Node) session(p *Peer) (*proto.Session, error) {
 	return s, nil
 }
 
-func (n *Node) muxOf(p *Peer) *stream.Mux {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if p.mux != nil {
-		return p.mux
-	}
-	peer := p
-	p.mux = stream.New(
-		func(frame []byte) error {
-			inner := make([]byte, 1+len(frame))
-			inner[0] = proto.InnerStream
-			copy(inner[1:], frame)
-			return n.sendInner(peer, proto.TypeData, inner)
-		},
-		n.dialLocal,
-	)
-	return p.mux
-}
-
 // sealFor 按协商结果选择封包方式：明文 > 头部认证 > 全加密。
 // 明文只在双方都声明 raw=1 时启用，老节点会继续走原来的加密路径。
 func (n *Node) sealFor(p *Peer, sess *proto.Session, typ byte, inner []byte, buf []byte) ([]byte, error) {
@@ -1834,23 +1794,10 @@ func (n *Node) sealFor(p *Peer, sess *proto.Session, typ byte, inner []byte, buf
 	return sess.SealInto(buf[:0], typ, n.ID, p.ID, inner)
 }
 
-// dialLocal 在本机发起 TCP 连接。目标是本节点自己的虚拟 IP 时连接回环地址。
-func (n *Node) dialLocal(addr netip.AddrPort) (net.Conn, error) {
-	ip := addr.Addr()
-	if my := n.MyIP(); my != "" {
-		if own, err := netip.ParseAddr(my); err == nil && own == ip {
-			ip = netip.MustParseAddr("127.0.0.1")
-		}
-	}
-	d := net.Dialer{Timeout: 10 * time.Second}
-	return d.Dial("tcp", netip.AddrPortFrom(ip, addr.Port()).String())
-}
-
 // sendInner applies administrator-configured relays to real data frames.
 // Punch/keep/ping probes always stay direct so hole punching is never masked.
 func (n *Node) sendInner(p *Peer, typ byte, inner []byte) error {
-	if typ == proto.TypeData && len(inner) > 0 &&
-		(inner[0] == proto.InnerIP || inner[0] == proto.InnerStream) {
+	if typ == proto.TypeData && len(inner) > 0 && inner[0] == proto.InnerIP {
 		if via, ok := n.relayFor(p.ID); ok {
 			if via == serverRelayID {
 				return n.sendViaServer(p, inner)
@@ -2244,11 +2191,6 @@ func (n *Node) handleInnerPayload(p *Peer, inner []byte, addr netip.AddrPort) {
 		if !n.blockedIPv4(inner[1:]) {
 			n.writeTUN(inner[1:])
 		}
-	case proto.InnerStream:
-		// 流帧可能会被上层排队，必须复制一份，不能指向复用缓冲
-		frame := make([]byte, len(inner)-1)
-		copy(frame, inner[1:])
-		n.muxOf(p).Handle(frame)
 	case proto.InnerPing:
 		if len(inner) >= 9 {
 			reply := make([]byte, 9)
@@ -2436,14 +2378,6 @@ func (n *Node) peerByIP(ip netip.Addr) *Peer {
 // PeerByIP 供代理层使用。
 func (n *Node) PeerByIP(ip netip.Addr) *Peer {
 	return n.peerByIP(ip)
-}
-
-// Dial 通过指定对端建立一个隧道 TCP 流。
-func (n *Node) Dial(p *Peer, addr netip.AddrPort) (*stream.Stream, error) {
-	if my := n.MyIP(); my != "" && addr.Addr().String() == my {
-		addr = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), addr.Port())
-	}
-	return n.muxOf(p).Open(addr)
 }
 
 // IsSelfIP 判断 IP 是否为本节点虚拟 IP。
