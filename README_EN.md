@@ -14,15 +14,16 @@
 | --- | --- | --- | --- | --- | --- |
 | Links | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 What's new in v1.0.46: NAT traversal engine + relay fallback + multi-server & multi-segment
+> ## 🆕 What's new in v1.0.51: targeted client updates + NAT traversal engine + relay fallback + multi-server & multi-segment
 >
+> - **Targeted client updates**: the "Client update" tab in the admin page uploads Windows / Linux installers and computes SHA256, then pushes an update along heartbeats to the nodes you select — **only selected clients** download, verify, replace themselves and restart. Unselected nodes are untouched.
 > - **Four connectivity modes**: direct by default; when blocked, pick a "client relay" (any online peer forwards) or "★ Server relay" (the server blindly forwards envelopes) in the admin page, or enable the global "Default server relay" switch as a fallback. Priority: direct > explicit client relay > explicit server relay > default switch.
 > - **Cut off immediately**: once "Direct" is selected in the admin page, the server drops leftover relay packets at once — no waiting for client heartbeats or cache expiry (server logic).
 > - **Admin page**: the "Join time" column is sortable (tri-state); the last three joined nodes are highlighted red / green / blue; the relay dropdown offers server relay and a default switch.
 > - **Process watchdog**: Windows one-click package uses a "startup + every 5 minutes" dual trigger with `IgnoreNew`, recovering from a crash in at most 5 minutes; Linux systemd keeps `Restart=always`.
 > - **Bidirectional matchmaking**: both sides punch simultaneously, ICE-style prflx endpoint feedback, ±64 port prediction, IPv6 auxiliary channel; the Web admin "matchmaking log" shows how each pair connected.
 >
-> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.46.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.46)。
+> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.51.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.51)。
 
 lynet is a **direct-first virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers prefer direct UDP connections. When direct fails, a client or server relay can be selected in the admin page; end-to-end encryption always applies.
 
@@ -202,7 +203,7 @@ The **Relay** column in the node table offers four connectivity modes, applied i
 3. **★ Server relay** — for symmetric NAT / CGNAT pairs with no usable client relay. The server blindly forwards `LYR`/`LYF` envelopes; end-to-end AES-256-GCM is preserved.
 4. **Default server relay** — a global switch that falls back to the server when direct fails and no explicit relay is set.
 
-Switching a relay back to "Direct" makes the server **immediately** drop leftover relay packets (v1.0.46+), with no heartbeat or cache-expiry delay.
+Switching a relay back to "Direct" makes the server **immediately** drop leftover relay packets (v1.0.51+), with no heartbeat or cache-expiry delay.
 
 ### Pointing clients at your server
 
