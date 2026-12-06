@@ -33,7 +33,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.52"
+const Version = "1.0.54"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -190,8 +190,16 @@ type Node struct {
 	defaultServerRelay atomic.Bool
 
 	// 统计：用于定位丢包/性能瓶颈
-	rxPkts      atomic.Uint64
-	txPkts      atomic.Uint64
+	rxPkts atomic.Uint64
+	txPkts atomic.Uint64
+	// 数据面封包方式计数：full=AES-GCM 全加密，fast=仅头部认证，raw=完全明文。
+	// 用于在线核对 fast/raw 模式是否真的协商成功（而不是只停留在配置默认值）。
+	txFull      atomic.Uint64
+	txFast      atomic.Uint64
+	txRaw       atomic.Uint64
+	rxFull      atomic.Uint64
+	rxFast      atomic.Uint64
+	rxRaw       atomic.Uint64
 	tunDrop     atomic.Uint64
 	sendDrop    atomic.Uint64
 	loopDrop    atomic.Uint64 // 被路由回虚拟网卡的隧道自环报文
@@ -1465,6 +1473,52 @@ func (n *Node) udpWrite(pkt []byte, dst netip.AddrPort) error {
 	return err
 }
 
+// udpWriteMulti 把同一个 pkt 发给多个候选地址，是"一包多目标"发散场景的
+// 批量出口。它完整复用 udpWrite 的虚拟/overlay 网段过滤与 IPv6 socket 选择
+// 逻辑：IPv4 目标用一次 sendmmsg 批量发出，IPv6 目标逐个走原路径
+// （IPv6 候选通常只有一两个，逐包开销可忽略）。
+// 不改变包内容与发送顺序，仅合并系统调用；非 linux/amd64 平台自动退化为
+// 逐包发送。注意：打洞循环（punchLoop 等）不经过这里，时序完全不受影响。
+func (n *Node) udpWriteMulti(pkt []byte, dsts []netip.AddrPort) error {
+	if len(dsts) == 0 {
+		return nil
+	}
+	v4 := make([]netip.AddrPort, 0, len(dsts))
+	var lastErr error
+	for _, d := range dsts {
+		if n.isVirtualIP(d.Addr()) || n.isExcludedIP(d.Addr()) {
+			n.virtualDrop.Add(1)
+			if n.virtualDrop.Load() <= 3 {
+				n.log.Printf("已拦截发往虚拟/overlay 网段的隧道封包（%s），避免自激环路；若持续出现说明本机或对端装了 ZeroTier/Docker 等 overlay 网络", d)
+			}
+			continue
+		}
+		if d.Addr().Is6() && !d.Addr().Is4In6() && n.udp6 != nil {
+			// IPv6 走辅助 socket，逐个发送（候选数量极少）。
+			if _, err := n.udp6.WriteToUDPAddrPort(pkt, d); err != nil {
+				n.sendDrop.Add(1)
+				lastErr = err
+			} else {
+				n.txPkts.Add(1)
+			}
+			continue
+		}
+		if d.Addr().Is4In6() {
+			d = netip.AddrPortFrom(d.Addr().Unmap(), d.Port())
+		}
+		v4 = append(v4, d)
+	}
+	if len(v4) > 0 {
+		sent, err := writeUDPBatch(n.udp, pkt, v4)
+		n.txPkts.Add(uint64(sent))
+		if err != nil {
+			n.sendDrop.Add(1)
+			lastErr = err
+		}
+	}
+	return lastErr
+}
+
 // ---------------------------------------------------------------- 后台循环
 
 func (n *Node) syncLoop() {
@@ -1736,47 +1790,51 @@ func (n *Node) readLoop6() {
 }
 
 // readLoopOn 从给定 UDP socket 读包并处理，v4/v6 两个通道共用。
+// 在 linux/amd64 上由 readUDPLoop 用 recvmmsg 批量读取，其它平台逐包读取；
+// 包分类、统计、加解密逻辑对两者完全一致（见 handleUDPPacket）。
 func (n *Node) readLoopOn(conn *net.UDPConn) {
 	// Use the default scheduler; thread pinning/priority tuning is disabled.
 	r := &nodeReader{Node: n, decBuf: make([]byte, 0, 2048), fastPeer: make(map[netip.AddrPort]*Peer, 16)}
-	buf := make([]byte, 262144)
-	for {
-		rn, addr, err := conn.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			select {
-			case <-n.stop:
-				return
-			default:
-			}
+	readUDPLoop(conn, n.stop,
+		func(err error) {
 			n.log.Printf("UDP 读取错误: %v", err)
 			time.Sleep(200 * time.Millisecond)
-			continue
-		}
-		if rn < 4 {
-			continue
-		}
-		if buf[0] == 'L' && buf[1] == 'Y' && buf[2] == 'S' {
-			n.handleServerPacket(buf[:rn], addr)
-			continue
-		}
-		if buf[0] == proto.RelayDown0 && buf[1] == proto.RelayDown1 && buf[2] == proto.RelayDown2 && buf[3] == proto.RelayEnvVer && rn > proto.RelayDownHeadLen {
-			// Downstream server-relay frame: 'L' 'Y' 'F' 1 | origin(8) | LY frame.
-			// It is delivered by the server, not by the origin directly, so it
-			// must not update the origin's direct-path candidates or active route.
-			var origin [8]byte
-			copy(origin[:], buf[4:12])
-			r.handleServerRelayFrame(origin, buf[12:rn])
-			continue
-		}
-		if buf[0] == proto.Magic0 && buf[1] == proto.Magic1 && buf[2] == proto.Version {
-			n.rxPkts.Add(1)
-			// 同步处理完成后才复用 buf，不必再为每个报文复制一份。
-			r.handlePeerPacket(buf[:rn], addr)
-		} else if rn >= proto.FastHeaderLen+1 {
-			// 高速/明文报文头部特征不同，交给会话认证判定。
-			n.rxPkts.Add(1)
-			r.handlePeerPacket(buf[:rn], addr)
-		}
+		},
+		func(pkt []byte, addr netip.AddrPort) {
+			r.handleUDPPacket(pkt, addr)
+		},
+	)
+}
+
+// handleUDPPacket 处理单个 UDP 报文，是 v4/v6、批量/逐包路径唯一的分派入口。
+// pkt 仅在本次回调期间有效：所有处理（含写 TUN）都在返回前同步完成，
+// 因此批量读取的缓冲可以在下一批安全复用，无需逐包复制。
+func (r *nodeReader) handleUDPPacket(pkt []byte, addr netip.AddrPort) {
+	rn := len(pkt)
+	if rn < 4 {
+		return
+	}
+	if pkt[0] == 'L' && pkt[1] == 'Y' && pkt[2] == 'S' {
+		r.handleServerPacket(pkt, addr)
+		return
+	}
+	if pkt[0] == proto.RelayDown0 && pkt[1] == proto.RelayDown1 && pkt[2] == proto.RelayDown2 && pkt[3] == proto.RelayEnvVer && rn > proto.RelayDownHeadLen {
+		// Downstream server-relay frame: 'L' 'Y' 'F' 1 | origin(8) | LY frame.
+		// It is delivered by the server, not by the origin directly, so it
+		// must not update the origin's direct-path candidates or active route.
+		var origin [8]byte
+		copy(origin[:], pkt[4:12])
+		r.handleServerRelayFrame(origin, pkt[12:rn])
+		return
+	}
+	if pkt[0] == proto.Magic0 && pkt[1] == proto.Magic1 && pkt[2] == proto.Version {
+		r.rxPkts.Add(1)
+		// 同步处理完成后才复用缓冲，不必再为每个报文复制一份。
+		r.handlePeerPacket(pkt, addr)
+	} else if rn >= proto.FastHeaderLen+1 {
+		// 高速/明文报文头部特征不同，交给会话认证判定。
+		r.rxPkts.Add(1)
+		r.handlePeerPacket(pkt, addr)
 	}
 }
 
@@ -1813,11 +1871,14 @@ func (n *Node) sealFor(p *Peer, sess *proto.Session, typ byte, inner []byte, buf
 	rawOK, fastOK := p.rawOK, p.fastOK
 	n.mu.RUnlock()
 	if n.Cfg.RawMode && rawOK {
+		n.txRaw.Add(1)
 		return sess.SealRawInto(buf[:0], n.ID, p.ID, inner), nil
 	}
 	if n.Cfg.FastMode && fastOK && typ == proto.TypeData && len(inner) > 20 && inner[0] == proto.InnerIP {
+		n.txFast.Add(1)
 		return sess.SealFastInto(buf[:0], n.ID, p.ID, inner)
 	}
+	n.txFull.Add(1)
 	return sess.SealInto(buf[:0], typ, n.ID, p.ID, inner)
 }
 
@@ -1929,9 +1990,7 @@ func (n *Node) sendInnerDirect(p *Peer, typ byte, inner []byte) error {
 	if err != nil {
 		return err
 	}
-	for _, c := range cands {
-		_ = n.udpWrite(pkt, c)
-	}
+	_ = n.udpWriteMulti(pkt, cands)
 	if len(inner) <= 512 {
 		return nil
 	}
@@ -2092,6 +2151,14 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 	typ, inner, err := proto.OpenInto(n.decBuf[:0], pkt, sess)
 	if err != nil {
 		return
+	}
+	switch typ {
+	case proto.TypeRaw:
+		n.rxRaw.Add(1)
+	case proto.TypeFast:
+		n.rxFast.Add(1)
+	default:
+		n.rxFull.Add(1)
 	}
 	n.notePrflx(p.ID, addr)
 	if typ != proto.TypeFast && typ != proto.TypeRaw {
@@ -2740,17 +2807,24 @@ type PeerStatus struct {
 
 // Status 节点状态。
 type Status struct {
-	Updated         string       `json:"updated"`
-	NodeID          string       `json:"node_id"`
-	Name            string       `json:"name"`
-	VirtualIP       string       `json:"virtual_ip"`
-	CIDR            string       `json:"cidr"`
-	Mode            string       `json:"mode"`
-	Server          string       `json:"server"`
-	ServerConnected bool         `json:"server_connected"`
-	LastSync        string       `json:"last_sync"`
-	LastError       string       `json:"last_error"`
-	Peers           []PeerStatus `json:"peers"`
+	Updated         string `json:"updated"`
+	NodeID          string `json:"node_id"`
+	Name            string `json:"name"`
+	VirtualIP       string `json:"virtual_ip"`
+	CIDR            string `json:"cidr"`
+	Mode            string `json:"mode"`
+	Server          string `json:"server"`
+	ServerConnected bool   `json:"server_connected"`
+	LastSync        string `json:"last_sync"`
+	LastError       string `json:"last_error"`
+	// 数据面封包方式统计，用于核对 fast/raw 是否真的生效。
+	TxFull uint64       `json:"tx_full"`
+	TxFast uint64       `json:"tx_fast"`
+	TxRaw  uint64       `json:"tx_raw"`
+	RxFull uint64       `json:"rx_full"`
+	RxFast uint64       `json:"rx_fast"`
+	RxRaw  uint64       `json:"rx_raw"`
+	Peers  []PeerStatus `json:"peers"`
 }
 
 // Snapshot 生成当前状态。
@@ -2763,6 +2837,12 @@ func (n *Node) Snapshot() Status {
 		Mode:            n.Cfg.Mode,
 		Server:          n.Cfg.Server,
 		ServerConnected: n.serverOK.Load(),
+		TxFull:          n.txFull.Load(),
+		TxFast:          n.txFast.Load(),
+		TxRaw:           n.txRaw.Load(),
+		RxFull:          n.rxFull.Load(),
+		RxFast:          n.rxFast.Load(),
+		RxRaw:           n.rxRaw.Load(),
 	}
 	if v, ok := n.cidr.Load().(string); ok {
 		st.CIDR = v
@@ -2826,7 +2906,7 @@ func (n *Node) statusLoop() {
 					}
 				}
 				n.mu.RUnlock()
-				n.log.Printf("统计: 收 %d 包 / 发 %d 包 / 写网卡失败 %d / 发送失败 %d / TUN 出包 tcp=%d udp=%d icmp=%d 广播=%d 非IPv4丢弃=%d 端口过滤丢弃=%d 自环丢弃=%d 虚拟网段拦截=%d 传输时延:%s", rx, n.txPkts.Load(), n.tunDrop.Load(), n.sendDrop.Load(), n.tcpTx.Load(), n.udpTx.Load(), n.icmpTx.Load(), n.bcastTx.Load(), n.badPkt.Load(), n.blockedPkt.Load(), n.loopDrop.Load(), n.virtualDrop.Load(), sb.String())
+				n.log.Printf("统计: 收 %d 包 / 发 %d 包 / 数据面 发[全加密=%d 头认证=%d 明文=%d] 收[全加密=%d 头认证=%d 明文=%d] / 写网卡失败 %d / 发送失败 %d / TUN 出包 tcp=%d udp=%d icmp=%d 广播=%d 非IPv4丢弃=%d 端口过滤丢弃=%d 自环丢弃=%d 虚拟网段拦截=%d 传输时延:%s", rx, n.txPkts.Load(), n.txFull.Load(), n.txFast.Load(), n.txRaw.Load(), n.rxFull.Load(), n.rxFast.Load(), n.rxRaw.Load(), n.tunDrop.Load(), n.sendDrop.Load(), n.tcpTx.Load(), n.udpTx.Load(), n.icmpTx.Load(), n.bcastTx.Load(), n.badPkt.Load(), n.blockedPkt.Load(), n.loopDrop.Load(), n.virtualDrop.Load(), sb.String())
 			}
 			path := filepath.Join(n.Cfg.DataDir, "status.json")
 			tmp := path + ".tmp"
