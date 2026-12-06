@@ -118,7 +118,7 @@ func (n *Node) downloadAndApply(file model.UpdateFile, u *model.UpdateInfo) erro
 		return err
 	}
 	dir := filepath.Dir(exe)
-	tmp, err := os.CreateTemp(dir, ".lynet-update-*")
+	tmp, err := os.CreateTemp(dir, ".lynet-pkg-*")
 	if err != nil {
 		return err
 	}
@@ -138,6 +138,7 @@ func (n *Node) downloadAndApply(file model.UpdateFile, u *model.UpdateInfo) erro
 		return fmt.Errorf("更新包 SHA256 不符: got %s want %s", sum, file.SHA256)
 	}
 	n.log.Printf("收到强制更新指令 seq=%d version=%s，安装包校验通过，准备替换自身", u.Seq, u.Version)
-	markAppliedUpdateSeq(u.Seq)
-	return replaceAndRestart(tmpPath, exe, os.Args, os.Environ())
+	// seq 的落盘交由各平台 replaceAndRestart 负责：必须在替换真正成功后才标记，
+	// 否则 Windows 上 move 失败时同一 seq 会被永久跳过，无法重试。
+	return replaceAndRestart(tmpPath, exe, os.Args, os.Environ(), u.Seq)
 }
