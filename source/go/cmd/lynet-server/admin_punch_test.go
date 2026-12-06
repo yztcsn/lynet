@@ -79,3 +79,34 @@ func TestCleanupPunchLogsLocked(t *testing.T) {
 		t.Fatal("fresh dedupe key must be kept")
 	}
 }
+
+// TestAdminNodesUnconnected 验证管理页节点列表携带客户端上报的未直连对端，
+// 供中继选择弹窗隐藏无法直连的机器；过期记录不得返回。
+func TestAdminNodesUnconnected(t *testing.T) {
+	now := time.Now().Unix()
+	s := &server{
+		cfg:       Config{CIDR: "10.88.0.0/16"},
+		st:        &state{Nodes: map[string]*nodeState{}},
+		wantPunch: map[string]map[string]int64{},
+		lg:        log.New(io.Discard, "", 0),
+	}
+	const a, b = "nodeA", "nodeB"
+	s.st.Nodes[a] = &nodeState{ID: a, Name: "alpha", IP: "10.88.0.2", LastSeen: now}
+	s.st.Nodes[b] = &nodeState{ID: b, Name: "beta", IP: "10.88.0.3", LastSeen: now}
+	s.wantPunch[a] = map[string]int64{b: now, "stale": now - 60}
+
+	list, ok := s.adminNodes()["nodes"].([]adminNode)
+	if !ok || len(list) != 2 {
+		t.Fatalf("nodes=%v", s.adminNodes()["nodes"])
+	}
+	for _, n := range list {
+		if n.ID != a {
+			continue
+		}
+		if len(n.Unconnected) != 1 || n.Unconnected[0] != b {
+			t.Fatalf("unconnected=%v, want [nodeB]", n.Unconnected)
+		}
+		return
+	}
+	t.Fatal("nodeA not found")
+}
