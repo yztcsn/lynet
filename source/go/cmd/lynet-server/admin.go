@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 	"crypto/hmac"
@@ -316,6 +316,7 @@ func (s *server) adminMux() http.Handler {
 		writeJSON(w, s.adminPunch())
 	})
 	s.registerMigrationRoutes(mux)
+	s.registerAdminUpdateRoutes(mux)
 	return mux
 }
 
@@ -812,7 +813,8 @@ body{margin:0;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
  background-image:linear-gradient(rgba(34,211,238,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(34,211,238,.035) 1px,transparent 1px);
  background-size:28px 28px}
 a{color:#22d3ee;text-shadow:0 0 8px rgba(34,211,238,.5)}
-.wrap{max-width:1360px;margin:16px auto;padding:0 12px}
+.wrap{max-width:1360px;margin:16px auto;padding:0 12px;min-height:calc(100vh - 32px);display:flex;flex-direction:column}
+#app{flex:1 0 auto;display:flex;flex-direction:column}
 .card{background:linear-gradient(180deg,rgba(11,20,34,.96),rgba(7,13,25,.96));border:1px solid #1c4a5c;border-radius:4px;padding:16px;box-shadow:0 0 18px rgba(34,211,238,.08),inset 0 0 30px rgba(34,211,238,.03)}
 h1{font-size:18px;margin:0 0 4px;color:#7df9ff;text-shadow:0 0 12px rgba(34,211,238,.6);letter-spacing:1px}
 .sub{color:#7b9bb0;font-size:12px;margin-bottom:10px}
@@ -888,7 +890,7 @@ table.node-table thead th:last-child{z-index:3;background:#0b1622}
 body.auth .wrap{display:grid;grid-template-rows:1fr auto;min-height:calc(100vh - 32px);align-items:center;justify-items:center}
 body.auth #setup,body.auth #login{grid-row:1;grid-column:1;width:100%;max-width:420px;margin:0}
 body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
-.footer{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;justify-content:center;margin:22px 0 8px;padding-top:12px;border-top:1px solid rgba(34,211,238,.15);color:#5c8199;font-size:11px;line-height:1.6}
+.footer{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;justify-content:center;margin:auto 0 8px;padding-top:12px;border-top:1px solid rgba(34,211,238,.15);color:#5c8199;font-size:11px;line-height:1.6}
 .footer a{color:#6ea8c4;text-decoration:none}
 .footer a:hover{text-decoration:underline}
 .seg-grid{display:grid;grid-template-columns:minmax(280px,340px) minmax(0,860px);gap:10px;align-items:start;justify-content:start}
@@ -946,6 +948,7 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
       <button class="tab" id="tabBtnSegments" onclick="switchTab('segments')">网段管理</button>
       <button class="tab" id="tabBtnPunch" onclick="switchTab('punch')">双向撮合</button>
       <button class="tab" id="tabBtnMigration" onclick="switchTab('migration')">服务器迁移</button>
+      <button class="tab" id="tabBtnUpdate" onclick="switchTab('update')">客户端更新</button>
     </div>
     <div id="viewNodes">
       <div class="card" style="padding:6px 10px">
@@ -1051,6 +1054,53 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
         </div>
       </div>
     </div>
+    <div id="viewUpdate" class="hide">
+      <div id="upLock" class="card" style="max-width:420px">
+        <h1 style="font-size:15px">二次验证</h1>
+        <div class="sub">上传安装包和下发强制更新属于敏感操作，请重新输入管理账户和密码解锁（15 分钟内有效）</div>
+        <label>用户名</label><input id="upUser" autocomplete="username">
+        <label>密码</label><input id="upPass" type="password" autocomplete="current-password">
+        <div class="msg" id="upLockMsg"></div>
+        <button onclick="doUpReauth()">解锁设置</button>
+      </div>
+      <div id="upPanel" class="card hide" style="max-width:760px">
+        <h1 style="font-size:15px">客户端更新（定向推送）</h1>
+        <div class="sub" id="upCurrent">未上传安装包</div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+          <div style="flex:1;min-width:260px">
+            <label>Windows 客户端（.exe）</label>
+            <input id="upFileWin" type="file" accept=".exe">
+            <button class="small" style="margin-top:6px" onclick="uploadUpdate('windows')">上传 Windows 包</button>
+          </div>
+          <div style="flex:1;min-width:260px">
+            <label>Linux 客户端（amd64 ELF）</label>
+            <input id="upFileLinux" type="file">
+            <button class="small" style="margin-top:6px" onclick="uploadUpdate('linux')">上传 Linux 包</button>
+          </div>
+        </div>
+        <label>版本号（可选，用于日志与状态显示）</label>
+        <input id="upVersion" placeholder="例如 1.0.50">
+        <div class="section-title" style="margin-bottom:6px">选择要更新的客户端</div>
+        <div class="row" style="margin-bottom:6px">
+          <button class="ghost small" onclick="upSelectAll(true)">全选</button>
+          <button class="ghost small" onclick="upSelectAll(false)">清空选择</button>
+          <span class="sub" id="upSelCount" style="margin-left:6px">已选 0 个</span>
+        </div>
+        <div id="upNodes" style="max-height:240px;overflow:auto;border:1px solid rgba(34,211,238,.25);border-radius:8px;padding:4px 8px">
+          <div class="sub">加载中...</div>
+        </div>
+        <div class="msg" id="upMsg"></div>
+        <div class="row" style="margin-top:8px">
+          <button class="danger" onclick="sendUpdate(true)">推送更新到选中客户端</button>
+          <button class="ghost" onclick="sendUpdate(false)">取消更新指令</button>
+        </div>
+        <div class="sub" style="margin-top:12px;line-height:1.7">
+          上传后勾选需要更新的客户端并点击「推送更新到选中客户端」，只有被勾选的节点会在下一次心跳（约 10 秒）内下载对应平台的安装包、校验 SHA256、替换自身并重启。<br>
+          仅 Windows 与 Linux 的 Go 客户端支持自动更新；Android、Rust 与 ESET 客户端不受影响。<br>
+          ⚠️ 请务必先用单台机器验证安装包可用，再批量推送。
+        </div>
+      </div>
+    </div>
   </div>
   <div id="relayModal" class="relay-mask hide">
     <div class="relay-dialog" role="dialog" aria-modal="true" aria-labelledby="relayModalTitle">
@@ -1079,13 +1129,16 @@ function switchTab(k){
   $('viewSegments').classList.toggle('hide',k!=='segments');
   $('viewPunch').classList.toggle('hide',k!=='punch');
   $('viewMigration').classList.toggle('hide',k!=='migration');
+  $('viewUpdate').classList.toggle('hide',k!=='update');
   $('tabBtnNodes').classList.toggle('active',k==='nodes');
   $('tabBtnSegments').classList.toggle('active',k==='segments');
   $('tabBtnPunch').classList.toggle('active',k==='punch');
   $('tabBtnMigration').classList.toggle('active',k==='migration');
+  $('tabBtnUpdate').classList.toggle('active',k==='update');
   if(k==='segments')loadSegments();
   if(k==='punch')loadPunch();
-  if(k==='migration')loadMigration()
+  if(k==='migration')loadMigration();
+  if(k==='update')loadUpdate()
 }
 function loadMigration(){
   api('/api/admin/migration').then(function(d){
@@ -1094,6 +1147,84 @@ function loadMigration(){
     $('mgCurrent').textContent=d.server?('迁移目标 '+d.server+'（序号 '+d.seq+'）'):'当前未设置迁移目标，客户端继续使用自身配置的心跳服务器';
     if(d.server)$('mgServer').value=d.server;
     else $('mgServer').placeholder='例如 47.108.48.69:'+(d.default_port||7788)
+  })
+}
+function loadUpdate(){
+  Promise.all([api('/api/admin/update'),api('/api/admin/nodes')]).then(function(arr){
+    var d=arr[0],nd=arr[1]||{};
+    if(d.error){$('upLock').classList.remove('hide');$('upPanel').classList.add('hide');return}
+    $('upLock').classList.add('hide');$('upPanel').classList.remove('hide');
+    var f=d.files||{},w=f.windows,l=f.linux,tg=d.targets||[];
+    $('upCurrent').textContent=(d.active?('已下发 seq='+d.seq+'，目标 '+tg.length+' 台 '):'当前未下发更新指令')+
+      ' · Windows '+(w&&w.size?((w.size/1048576).toFixed(1)+'MB'):'未上传')+
+      ' · Linux '+(l&&l.size?((l.size/1048576).toFixed(1)+'MB'):'未上传');
+    if(d.version)$('upVersion').value=d.version;
+    upRenderNodes(nd.nodes||[],tg,d.active)
+  })
+}
+function upRenderNodes(nodes,targets,active){
+  var box=$('upNodes');
+  if(!nodes||!nodes.length){box.innerHTML='<div class="sub">暂无节点</div>';$('upSelCount').textContent='已选 0 个';return}
+  var html='';
+  nodes.forEach(function(n){
+    var checked=active&&targets.indexOf(n.id)>=0;
+    html+='<label style="display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid rgba(34,211,238,.08);cursor:pointer">'+
+      '<input type="checkbox" class="upChk" value="'+esc(n.id)+'"'+(checked?' checked':'')+' onchange="upUpdateCount()">'+
+      '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(n.name||n.id)+'</span>'+
+      '<span class="mono" style="width:96px;flex:none">'+esc(n.ip||'-')+'</span>'+
+      '<span class="sub" style="width:64px;flex:none">'+esc(n.platform||'-')+'</span>'+
+      '<span class="sub" style="width:56px;flex:none">v'+esc(n.version||'-')+'</span>'+
+      '<span class="sub" style="width:40px;flex:none;color:'+(n.online?'#31c48d':'#8b98a8')+'">'+(n.online?'在线':'离线')+'</span>'+
+      '</label>'
+  });
+  box.innerHTML=html;
+  upUpdateCount()
+}
+function upUpdateCount(){
+  $('upSelCount').textContent='已选 '+document.querySelectorAll('.upChk:checked').length+' 个'
+}
+function upSelectAll(on){
+  document.querySelectorAll('.upChk').forEach(function(c){c.checked=on});
+  upUpdateCount()
+}
+function doUpReauth(){
+  $('upLockMsg').textContent='';
+  api('/api/admin/reauth',{user:$('upUser').value.trim(),pass:$('upPass').value}).then(function(d){
+    if(d.error){$('upLockMsg').textContent=d.error;return}
+    $('upPass').value='';loadUpdate()
+  })
+}
+function uploadUpdate(platform){
+  $('upMsg').style.color='';$('upMsg').textContent='上传中...';
+  var el=$(platform==='windows'?'upFileWin':'upFileLinux');
+  if(!el.files||!el.files[0]){$('upMsg').textContent='请先选择文件';return}
+  var fd=new FormData();fd.append('platform',platform);fd.append('file',el.files[0]);
+  fetch('/api/admin/update',{method:'POST',body:fd}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){$('upMsg').textContent=d.error;return}
+    $('upMsg').style.color='#31c48d';$('upMsg').textContent='上传成功';
+    loadUpdate()
+  }).catch(function(e){$('upMsg').textContent='上传失败: '+e})
+}
+function sendUpdate(active){
+  $('upMsg').style.color='';
+  if(active){
+    var ids=Array.prototype.map.call(document.querySelectorAll('.upChk:checked'),function(c){return c.value});
+    if(!ids.length){$('upMsg').textContent='请先勾选要更新的客户端';return}
+    if(!confirm('确认向选中的 '+ids.length+' 台客户端推送更新？这些节点会在下一次心跳自动下载并重启。'))return;
+    $('upMsg').textContent='处理中...';
+    api('/api/admin/update/send',{version:$('upVersion').value.trim(),active:true,ids:ids}).then(function(d){
+      if(d.error){$('upMsg').textContent=d.error;return}
+      $('upMsg').style.color='#31c48d';$('upMsg').textContent='已下发更新指令 seq='+d.seq+'，目标 '+d.targets+' 台';
+      loadUpdate()
+    })
+    return
+  }
+  if(!confirm('确认取消更新指令？'))return;
+  $('upMsg').textContent='处理中...';
+  api('/api/admin/update/send',{active:false}).then(function(d){
+    if(d.error){$('upMsg').textContent=d.error;return}
+    $('upMsg').style.color='#31c48d';$('upMsg').textContent='已取消更新指令';
+    loadUpdate()
   })
 }
 function doMgReauth(){
