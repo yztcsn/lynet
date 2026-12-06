@@ -12,7 +12,6 @@ import (
 	"lynet/internal/cfg"
 	"lynet/internal/ctl"
 	"lynet/internal/node"
-	"lynet/internal/proxy"
 )
 
 // Run 启动常驻进程（前台），由 systemd / 计划任务 / lynet start 拉起。
@@ -31,11 +30,6 @@ func Run(cfgPath string, lg *log.Logger) error {
 
 	if err := m.Start(); err != nil {
 		return err
-	}
-	if c.Mode == "proxy" {
-		if n := m.FirstNode(); n != nil {
-			proxy.Start(n, c.Socks, c.Forwards, lg)
-		}
 	}
 
 	done := make(chan struct{}, 1)
