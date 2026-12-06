@@ -22,16 +22,14 @@ type Config struct {
 	// 名称不会由服务端下发给客户端，只会保存在本链路配置里。
 	SegmentName string `json:"segment_name,omitempty"`
 	// LinkID 标识本机的一条服务器/网段链路。多链路并存时每条配置独立保存。
-	LinkID   string   `json:"link_id,omitempty"`
-	Secret   string   `json:"secret"`   // 网络加入密钥，需与服务端一致
-	NodeID   string   `json:"node_id"`  // 16 位十六进制节点 ID
-	Name     string   `json:"name"`     // 节点名称
-	Mode     string   `json:"mode"`     // tun | proxy
-	Iface    string   `json:"iface"`    // Linux TUN 设备名
-	Listen   int      `json:"listen"`   // 本地 UDP 监听端口，0 为随机
-	Socks    string   `json:"socks"`    // 代理模式下 SOCKS5 监听地址
-	Forwards []string `json:"forwards"` // 代理模式下的本地端口映射，形如 13389=10.88.0.2:3389
-	MTU      int      `json:"mtu"`
+	LinkID string `json:"link_id,omitempty"`
+	Secret string `json:"secret"`  // 网络加入密钥，需与服务端一致
+	NodeID string `json:"node_id"` // 16 位十六进制节点 ID
+	Name   string `json:"name"`    // 节点名称
+	Mode   string `json:"mode"`    // tun（主干版本仅支持 TUN 模式）
+	Iface  string `json:"iface"`   // Linux TUN 设备名
+	Listen int    `json:"listen"`  // 本地 UDP 监听端口，0 为随机
+	MTU    int    `json:"mtu"`
 	// FastMode 只加密并认证 20 字节报文头，数据载荷不加密；默认开启。
 	// 设为 false 可恢复完整 AES-GCM。
 	FastMode bool `json:"fast_mode"`
@@ -154,9 +152,6 @@ func Load(path string) (*Config, error) {
 				"10.242.0.0/16", // 新版 ZeroTier 常见网段
 			}
 		}
-	}
-	if c.Socks == "" {
-		c.Socks = "127.0.0.1:11080"
 	}
 	if c.Listen == 0 {
 		c.Listen = 7789
