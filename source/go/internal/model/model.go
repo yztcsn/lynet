@@ -1,6 +1,22 @@
 // Package model 定义客户端与服务端之间的 JSON 结构。
 package model
 
+// UpdateInfo 是管理员下发的客户端强制更新指令。客户端按 Seq 去重，
+// 只下载与自身 runtime.GOOS 匹配的平台包，下载并校验通过后自替换重启。
+type UpdateInfo struct {
+	Seq       int64                 `json:"seq"`
+	Version   string                `json:"version,omitempty"`
+	At        int64                 `json:"at,omitempty"`
+	Platforms map[string]UpdateFile `json:"platforms,omitempty"`
+}
+
+// UpdateFile 描述某个平台的客户端安装包。
+type UpdateFile struct {
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
 // RegisterReq 注册请求。
 type RegisterReq struct {
 	ID       string `json:"id"`
@@ -35,8 +51,9 @@ type RegisterResp struct {
 	// RelayEpoch is bumped by the server whenever any relay configuration
 	// changes. Clients drop learned relayVia routes when it changes so a
 	// cleared relay cannot survive in a local cache.
-	RelayEpoch int64  `json:"relay_epoch,omitempty"`
-	Error      string `json:"error"`
+	RelayEpoch int64       `json:"relay_epoch,omitempty"`
+	Update     *UpdateInfo `json:"update,omitempty"`
+	Error      string      `json:"error"`
 }
 
 // SyncReq 心跳/同步请求。
@@ -110,5 +127,6 @@ type SyncResp struct {
 	RelayEpoch int64 `json:"relay_epoch,omitempty"`
 	// Migration is the administrator-configured heartbeat server switch.
 	Migration *MigrationInfo `json:"migration,omitempty"`
+	Update    *UpdateInfo    `json:"update,omitempty"`
 	Error     string         `json:"error"`
 }
