@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- |
 | Links | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 What's new in v1.0.57: targeted client updates + NAT traversal engine + relay fallback + multi-server & multi-segment
+> ## 🆕 What's new in v2.0.5: targeted client updates + NAT traversal engine + relay fallback + multi-server & multi-segment
 >
 > - **Admin UI**: wider client-update panel with name/IP search; relay picker now hides machines that cannot connect directly, keeping only server relay, directly reachable peers, follow-default and direct.
 >
@@ -25,7 +25,7 @@
 > - **Process watchdog**: Windows one-click package uses a "startup + every 5 minutes" dual trigger with `IgnoreNew`, recovering from a crash in at most 5 minutes; Linux systemd keeps `Restart=always`.
 > - **Bidirectional matchmaking**: both sides punch simultaneously, ICE-style prflx endpoint feedback, ±64 port prediction, IPv6 auxiliary channel; the Web admin "matchmaking log" shows how each pair connected.
 >
-> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v1.0.57.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v1.0.57)。
+> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v2.0.5.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v2.0.5)。
 
 lynet is a **direct-first virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers prefer direct UDP connections. When direct fails, a client or server relay can be selected in the admin page; end-to-end encryption always applies.
 
@@ -205,7 +205,7 @@ The **Relay** column in the node table offers four connectivity modes, applied i
 3. **★ Server relay** — for symmetric NAT / CGNAT pairs with no usable client relay. The server blindly forwards `LYR`/`LYF` envelopes; end-to-end AES-256-GCM is preserved.
 4. **Default server relay** — a global switch that falls back to the server when direct fails and no explicit relay is set.
 
-Switching a relay back to "Direct" makes the server **immediately** drop leftover relay packets (v1.0.57+), with no heartbeat or cache-expiry delay.
+Switching a relay back to "Direct" makes the server **immediately** drop leftover relay packets (v2.0.5+), with no heartbeat or cache-expiry delay.
 
 ### Pointing clients at your server
 
