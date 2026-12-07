@@ -33,7 +33,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "1.0.57"
+const Version = "2.0.5"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -82,6 +82,20 @@ type nodeState struct {
 	CustomName bool     `json:"custom_name"`
 	ObservedAt int64    `json:"observed_at"`
 	CreatedAt  int64    `json:"created_at"`
+	// NeedP2P is set from the client's register/sync request. Such nodes act as
+	// hole-punching anchors: the server matches every peer in the same segment
+	// toward them so internal clients dial out proactively.
+	NeedP2P bool `json:"need_p2p,omitempty"`
+	// MutualRelay (per-node) opts this node into "mutual relay": when other
+	// peers cannot reach it directly, the server picks the lowest-latency
+	// third party to relay for it. Combined with the global switch.
+	MutualRelay bool `json:"mutual_relay,omitempty"`
+	// NoRelay forbids this node from acting as a relay for others. It does NOT
+	// prevent others from relaying traffic addressed to this node.
+	NoRelay bool `json:"no_relay,omitempty"`
+	// Rtts is the latest RTT matrix reported by this node: peer hex ID -> ms.
+	// In-memory only (a restart is repopulated on the next heartbeat).
+	Rtts map[string]int64 `json:"-"`
 }
 
 // leaseState 租约：节点与虚拟 IP 的绑定关系。
@@ -114,6 +128,11 @@ type state struct {
 	// DefaultServerRelay makes the server relay traffic for node pairs that
 	// cannot connect directly and have no explicit client relay configured.
 	DefaultServerRelay bool `json:"default_server_relay,omitempty"`
+	// MutualRelay is the global switch for latency-aware peer relaying. When on,
+	// node pairs that cannot connect directly are routed via the third party
+	// with the smallest combined RTT (unless either side opted out via NoRelay).
+	// It has priority over DefaultServerRelay but below explicit relays.
+	MutualRelay bool `json:"mutual_relay,omitempty"`
 	// RelayEpoch increases on every relay configuration edit. Clients compare
 	// it across heartbeats and drop learned relayVia routes when it changes,
 	// so an edit takes effect without waiting for the 5-minute route TTL.
@@ -474,6 +493,7 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 	}
 	ns.PubKey = req.PubKey
 	ns.UDPPort = req.UDPPort
+	ns.NeedP2P = req.NeedP2P
 	ns.LastSeen = time.Now().Unix()
 	ip := ns.IP
 	migration := s.migrationLocked()
@@ -575,6 +595,9 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	}
 	ns.LastSeen = time.Now().Unix()
 	ns.Local = req.LocalEndpoints
+	ns.NeedP2P = req.NeedP2P
+	// 保存客户端实测的 RTT 矩阵，供相互中继挑选中转节点。
+	ns.Rtts = req.Rtts
 	// 端口可能随客户端重启变化；保持最新值，publicDirectEndpoint 依赖它
 	// 判断观测端口是否被 NAT 改写。
 	if req.UDPPort > 0 {
@@ -627,6 +650,8 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	// 为每个"互相想连"的节点对生成定向打洞任务：A 想连 B 时，A 和 B 都会
 	// 收到指向对方的 hint（同一 At 时刻 + 服务端最新观测地址），双方同时发包。
 	resp.PunchHints = s.punchHintsLocked(req.ID, rendezvousAt)
+	// 相互中继路由先算一次：既下发给客户端，也用于给每个 PeerInfo 标注策略。
+	autoRelays := s.computeMutualRelaysLocked()
 	for id, other := range s.st.Nodes {
 		if id == req.ID {
 			continue
@@ -660,9 +685,18 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 		if pi.Online {
 			pi.PublicEP = publicDirectEndpoint(other, now)
 		}
+		// NeedP2P peers (or server-detected public anchors) are advertised so
+		// clients punch toward them proactively without waiting for Unconnected.
+		pi.NeedP2P = other.NeedP2P || pi.PublicEP != ""
+		pi.RelayPolicy = s.relayPolicyLocked(id, autoRelays)
+		pi.NoRelay = other.NoRelay
 		resp.Peers = append(resp.Peers, pi)
 	}
 	resp.Relays = s.relayMapLocked()
+	// 相互中继：为开启该模式的节点计算"延迟最小的可用中继"。走独立的
+	// AutoRelays 通道，客户端即使未开启本地 relay_enabled 也会遵守（这是
+	// 管理员在服务端明确勾选的指令），且优先级高于服务器中继。
+	resp.AutoRelays = autoRelays
 	resp.Migration = s.migrationLocked()
 	resp.Update = s.updateForClient(req.ID)
 	s.mu.Unlock()
@@ -842,6 +876,30 @@ func (s *server) punchHintsLocked(self string, at int64) []model.PunchHint {
 			segmentIDForNode(s, other) == selfSeg {
 			incoming[from] = true
 		}
+	}
+	// 锚点撮合：NeedP2P 节点或服务端确认的公网可达节点，作为公网锚点主动
+	// 与同网段所有其他节点撮合。内网节点不必先上报 Unconnected 也能收到
+	// 打向锚点的 hint——这正是一方有公网 IP 时最有效的"直接敲门"方式。
+	newAnchor := func(other *nodeState) bool {
+		return other != nil && other.ID != self && !other.Banned && nodeOnline(other, time.Now().Unix()) &&
+			segmentIDForNode(s, other) == selfSeg &&
+			(other.NeedP2P || publicDirectEndpoint(other, time.Now().Unix()) != "")
+	}
+	if newAnchor(s.st.Nodes[self]) {
+		// self 自己是锚点：让它主动打向所有同网段在线节点。
+		for id, other := range s.st.Nodes {
+			if newAnchor(other) {
+				continue // 两个锚点之间仍走常规互打，避免双向重复
+			}
+			wanted[id] = true
+		}
+	}
+	for id, anchor := range s.st.Nodes {
+		if id == self || !newAnchor(anchor) {
+			continue
+		}
+		incoming[id] = true // 锚点想连 self，双向都会收到 hint
+		wanted[id] = true
 	}
 	targets := make([]string, 0, len(wanted)+len(incoming))
 	seen := map[string]bool{}
@@ -1345,6 +1403,7 @@ func (s *server) load() {
 		Migration          *model.MigrationInfo     `json:"migration"`
 		Update             *updateState             `json:"update,omitempty"`
 		DefaultServerRelay bool                     `json:"default_server_relay,omitempty"`
+		MutualRelay        bool                     `json:"mutual_relay,omitempty"`
 		RelayEpoch         int64                    `json:"relay_epoch,omitempty"`
 		Segments           map[string]*segmentState `json:"segments,omitempty"`
 		DefaultSegment     string                   `json:"default_segment,omitempty"`
@@ -1355,7 +1414,7 @@ func (s *server) load() {
 		return
 	}
 	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays, Migration: raw.Migration, Update: raw.Update,
-		DefaultServerRelay: raw.DefaultServerRelay, RelayEpoch: raw.RelayEpoch,
+		DefaultServerRelay: raw.DefaultServerRelay, MutualRelay: raw.MutualRelay, RelayEpoch: raw.RelayEpoch,
 		Segments: raw.Segments, DefaultSegment: raw.DefaultSegment, Denied: raw.Denied}
 	if st.Nodes == nil {
 		st.Nodes = map[string]*nodeState{}
