@@ -126,6 +126,15 @@ final class Api {
                 if (!value.isEmpty()) out.relays.put(key, value);
             }
         }
+        JSONObject auto = r.optJSONObject("auto_relays");
+        if (auto != null) {
+            java.util.Iterator<String> keys = auto.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                String value = auto.optString(key, "");
+                if (!value.isEmpty()) out.autoRelays.put(key, value);
+            }
+        }
         JSONArray peers = r.optJSONArray("peers");
         if (peers != null) {
             for (int i = 0; i < peers.length(); i++) {
@@ -136,6 +145,8 @@ final class Api {
                 pi.ip = p.optString("ip");
                 pi.pubkey = p.optString("pubkey");
                 pi.online = p.optBoolean("online");
+                pi.relayPolicy = p.optString("relay_policy", "");
+                pi.noRelay = p.optBoolean("no_relay", false);
                 JSONArray eps = p.optJSONArray("endpoints");
                 if (eps != null) for (int k = 0; k < eps.length(); k++) pi.endpoints.add(eps.getString(k));
                 out.peers.add(pi);
@@ -293,10 +304,11 @@ final class Api {
         final List<PeerInfo> peers = new ArrayList<>();
         final List<PunchHint> punchHints = new ArrayList<>();
         final Map<String, String> relays = new HashMap<>();
+        final Map<String, String> autoRelays = new HashMap<>();
     }
     static final class PeerInfo {
-        String id, name, ip, pubkey;
-        boolean online;
+        String id, name, ip, pubkey, relayPolicy = "";
+        boolean online, noRelay;
         final List<String> endpoints = new ArrayList<>();
     }
     static final class PunchHint {
