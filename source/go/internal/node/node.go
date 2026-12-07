@@ -33,7 +33,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.57"
+const Version = "2.0.5"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -128,9 +128,17 @@ type Node struct {
 	priv *ecdh.PrivateKey
 	pub  []byte
 
-	udp       *net.UDPConn
-	udp6      *net.UDPConn // 可选 IPv6 辅助通道；无 IPv6 时为 nil
-	serverUDP atomic.Value // netip.AddrPort
+	udp  *net.UDPConn
+	udp6 *net.UDPConn // 可选 IPv6 辅助通道；无 IPv6 时为 nil
+	// udpAux 是随机端口的副 UDP 通道。同一 NAT 下多台机器常使用相同内网
+	// 端口（例如都监听 7789），副端口可显著提高双方映射撞上的概率。
+	udpAux     *net.UDPConn
+	udpAuxPort atomic.Int32
+	// natPMPResp 接收网关回给主 UDP 端口的 NAT-PMP 应答。
+	natPMPResp chan []byte
+	// natMappings 保存成功的端口映射（公网端点），随 KEEP/SyncReq 上报。
+	natMappings atomic.Value // []netip.AddrPort
+	serverUDP   atomic.Value // netip.AddrPort
 	// serverAddr is the normalized heartbeat server host:port currently in use.
 	// It can change at runtime when the admin pushes a migration or the client
 	// falls back to the public discovery page.
@@ -174,13 +182,22 @@ type Node struct {
 	prflxMu   sync.Mutex
 	prflxSeen map[[8]byte]map[netip.AddrPort]int64
 
+	// 记忆直连路径：只加候选，不改变 active/中继优先级。
+	memMu    sync.Mutex
+	memPaths map[string][]netip.AddrPort
+	memDirty bool
+
 	// relayRoutes is the server-configured target -> relay map, and relayVia is
 	// the reverse route learned from forwarded packets. Both are consulted only
 	// when a direct path to the target has not been confirmed.
 	relayRoutes atomic.Value // map[[8]byte][8]byte
 	relayDirect atomic.Value // map[[8]byte]bool: explicit direct-only targets (all-zero sentinel)
-	relayViaMu  sync.Mutex
-	relayVia    map[[8]byte]relayRoute
+	// autoRelayRoutes holds server-computed mutual-relay routes. Unlike manual
+	// relayRoutes these are obeyed even when relay_enabled is false, because the
+	// admin explicitly enabled the feature on the server console.
+	autoRelayRoutes atomic.Value // map[[8]byte][8]byte
+	relayViaMu      sync.Mutex
+	relayVia        map[[8]byte]relayRoute
 	// relayEpoch is the last relay configuration generation seen from the
 	// server. A change invalidates all learned relayVia routes immediately.
 	relayEpoch atomic.Int64
@@ -247,15 +264,17 @@ type nodeReader struct {
 // New 创建节点。
 func New(c *cfg.Config, id *cfg.Identity, priv *ecdh.PrivateKey, lg *log.Logger) (*Node, error) {
 	n := &Node{
-		Cfg:       c,
-		Identity:  id,
-		priv:      priv,
-		pub:       priv.PublicKey().Bytes(),
-		peers:     make(map[[8]byte]*Peer),
-		ipIndex:   make(map[netip.Addr]*Peer),
-		prflxSeen: make(map[[8]byte]map[netip.AddrPort]int64),
-		log:       lg,
-		stop:      make(chan struct{}),
+		Cfg:        c,
+		Identity:   id,
+		priv:       priv,
+		pub:        priv.PublicKey().Bytes(),
+		peers:      make(map[[8]byte]*Peer),
+		ipIndex:    make(map[netip.Addr]*Peer),
+		prflxSeen:  make(map[[8]byte]map[netip.AddrPort]int64),
+		natPMPResp: make(chan []byte, 8),
+		memPaths:   make(map[string][]netip.AddrPort),
+		log:        lg,
+		stop:       make(chan struct{}),
 	}
 	n.txPool.New = func() any { return make([]byte, 0, 2048) }
 	for _, s := range c.LanNetworks {
@@ -308,10 +327,25 @@ func New(c *cfg.Config, id *cfg.Identity, priv *ecdh.PrivateKey, lg *log.Logger)
 			lg.Printf("IPv6 辅助通道已启用（端口 %d）", n.localPort.Load())
 		}
 	}
+	// 随机副 UDP 端口：与主端口一起参与控制面包和打洞，规避同 NAT 多机
+	// 使用同一内网端口的坏 NAT。绑定失败（端口耗尽等）静默降级。
+	if c.SecondaryPort {
+		if aux, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0}); err == nil {
+			_ = aux.SetReadBuffer(16 << 20)
+			_ = aux.SetWriteBuffer(16 << 20)
+			n.udpAux = aux
+			n.udpAuxPort.Store(int32(aux.LocalAddr().(*net.UDPAddr).Port))
+			lg.Printf("副 UDP 端口已启用（端口 %d）", n.udpAuxPort.Load())
+		}
+	}
 	// 锁定出站接口到主物理网卡，避免源 IP 落到虚拟网卡后引发自激环路。
 	if pfx, ok := n.tunnelPrefix.Load().(netip.Prefix); ok {
 		bindOutboundInterface(conn, pfx, c.Iface)
+		if n.udpAux != nil {
+			bindOutboundInterface(n.udpAux, pfx, c.Iface)
+		}
 	}
+	n.loadDirectPaths()
 
 	serverAddr, err := discover.NormalizeServer(c.Server, discover.DefaultPort)
 	if err != nil {
@@ -340,6 +374,12 @@ func (n *Node) Start() error {
 		n.wg.Add(1)
 		go n.readLoop6()
 	}
+	if n.udpAux != nil {
+		n.wg.Add(1)
+		go n.readLoopAux()
+	}
+	n.startPortMappingLoop()
+	n.directPathsLoop()
 	n.wg.Add(1)
 	go n.syncLoop()
 	n.wg.Add(1)
@@ -371,6 +411,9 @@ func (n *Node) Stop() {
 		n.udp.Close()
 		if n.udp6 != nil {
 			_ = n.udp6.Close()
+		}
+		if n.udpAux != nil {
+			_ = n.udpAux.Close()
 		}
 	})
 	done := make(chan struct{})
@@ -706,6 +749,7 @@ func (n *Node) register() error {
 		Version:  Version,
 		// 网段名称只在加入时发送；服务端不会把它下发给任何客户端。
 		SegmentName: n.Cfg.SegmentName,
+		NeedP2P:     n.Cfg.NeedP2P,
 	}
 	var resp model.RegisterResp
 	if err := n.httpDo("/api/register", &req, &resp); err != nil {
@@ -764,6 +808,8 @@ func (n *Node) sync() error {
 		LocalEndpoints: n.localEndpoints(),
 		Unconnected:    n.unconnectedIDs(),
 		Prflx:          n.prflxReports(),
+		NeedP2P:        n.Cfg.NeedP2P,
+		Rtts:           n.rttReports(),
 	}
 	var resp model.SyncResp
 	if err := n.httpDo("/api/sync", &req, &resp); err != nil {
@@ -817,6 +863,7 @@ func (n *Node) sync() error {
 	n.defaultServerRelay.Store(resp.DefaultServerRelay)
 	n.applyRelayEpoch(resp.RelayEpoch)
 	n.applyRelayRoutes(resp.Relays)
+	n.applyAutoRelayRoutes(resp.AutoRelays)
 	n.applySync(resp.Peers)
 	return nil
 }
@@ -843,6 +890,29 @@ func (n *Node) unconnectedIDs() []string {
 			continue
 		}
 		out = append(out, hex.EncodeToString(id[:]))
+	}
+	return out
+}
+
+// rttReports returns this node's measured RTT to each confirmed-direct peer,
+// keyed by the peer's hex ID and valued in milliseconds. The server uses these
+// reports to pick the lowest-latency relay for "mutual relay" mode. Only peers
+// whose direct path was proven recently are reported, so stale measurements
+// from a dead path never influence relay selection.
+func (n *Node) rttReports() map[string]int64 {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	out := make(map[string]int64, len(n.peers))
+	now := time.Now()
+	for id, p := range n.peers {
+		if !p.online || p.rtt <= 0 || p.rtt > 10*time.Second {
+			continue
+		}
+		c := p.confirmedRx.Load()
+		if c == 0 || now.Sub(time.Unix(0, c)) > confirmedRxTTL {
+			continue
+		}
+		out[hex.EncodeToString(id[:])] = p.rtt.Milliseconds()
 	}
 	return out
 }
@@ -937,6 +1007,70 @@ func (n *Node) applyRelayRoutes(routes map[string]string) {
 	n.relayDirect.Store(direct)
 }
 
+// applyAutoRelayRoutes stores the server-computed mutual-relay routes. These
+// carry no "explicit direct" sentinel; an empty map simply clears them.
+func (n *Node) applyAutoRelayRoutes(routes map[string]string) {
+	out := make(map[[8]byte][8]byte, len(routes))
+	var zero [8]byte
+	for targetHex, relayHex := range routes {
+		tb, err1 := hex.DecodeString(targetHex)
+		rb, err2 := hex.DecodeString(relayHex)
+		if err1 != nil || err2 != nil || len(tb) != 8 || len(rb) != 8 {
+			continue
+		}
+		var target, relay [8]byte
+		copy(target[:], tb)
+		copy(relay[:], rb)
+		if target == n.ID || relay == n.ID || target == relay || relay == zero {
+			continue
+		}
+		out[target] = relay
+	}
+	n.autoRelayRoutes.Store(out)
+}
+
+// relayPolicyFor reports the effective relay policy for id. It mirrors the
+// decision order in relayFor so the displayed policy always matches the route
+// actually used for this peer.
+func (n *Node) relayPolicyFor(id [8]byte) string {
+	var zero [8]byte
+	// Explicit direct-only is an instruction, not a transient state: it wins
+	// even while a direct path is alive and even if that path later breaks.
+	if direct, _ := n.relayDirect.Load().(map[[8]byte]bool); direct != nil && direct[id] {
+		return "直连（拒绝中继）"
+	}
+	// Server-computed mutual relays are delivered independently of the local
+	// relay_enabled switch.
+	if auto, _ := n.autoRelayRoutes.Load().(map[[8]byte][8]byte); auto != nil {
+		if via, ok := auto[id]; ok && via != id && via != n.ID {
+			return "相互中继"
+		}
+	}
+	// Manual / learned / default-server relays are all gated by the local
+	// "relay_enabled" switch.
+	if n.Cfg != nil && !n.Cfg.RelayEnabled {
+		return "跟随默认"
+	}
+	if routes, _ := n.relayRoutes.Load().(map[[8]byte][8]byte); routes != nil {
+		if via, ok := routes[id]; ok && via != zero && via != id && via != n.ID {
+			if via == serverRelayID {
+				return "服务器中继"
+			}
+			return "指定的中继设备"
+		}
+	}
+	n.relayViaMu.Lock()
+	route, ok := n.relayVia[id]
+	n.relayViaMu.Unlock()
+	if ok && time.Since(route.at) < relayRouteTTL && route.via != id && route.via != n.ID {
+		return "自动学习中继"
+	}
+	if n.defaultServerRelay.Load() {
+		return "服务器中继"
+	}
+	return "跟随默认"
+}
+
 // applyRelayEpoch clears learned relay routes when the server reports a newer
 // relay configuration generation. This makes an admin edit take effect on the
 // next heartbeat instead of waiting out the 5-minute relayRouteTTL.
@@ -974,6 +1108,7 @@ func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
 	if id == n.ID {
 		return zero, false
 	}
+	// 直连永远优先：只要到目标仍确认可直连，就不走任何中继。
 	if p := n.peerByID(id); p != nil {
 		n.mu.RLock()
 		direct := p.hasActive
@@ -986,6 +1121,18 @@ func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
 	// Explicit direct wins over every other relay decision, including the
 	// global default switch and any learned reverse route.
 	if direct, _ := n.relayDirect.Load().(map[[8]byte]bool); direct != nil && direct[id] {
+		return zero, false
+	}
+	// 服务端明确下发的相互中继路由：管理员在 Web 端勾选即生效，不受客户端
+	// 本地 relay_enabled 总开关限制（总开关只约束兜底/学习类中继）。
+	if auto, _ := n.autoRelayRoutes.Load().(map[[8]byte][8]byte); auto != nil {
+		if via, ok := auto[id]; ok && via != id && via != n.ID {
+			return via, true
+		}
+	}
+	// v2.0.0：中继总开关默认关闭（纯 P2P）。只有配置 "relay_enabled": true
+	// 才允许手动中继、服务端中继和学习到的反向路由。相互中继（上行）不受此限。
+	if n.Cfg != nil && !n.Cfg.RelayEnabled {
 		return zero, false
 	}
 	if routes, _ := n.relayRoutes.Load().(map[[8]byte][8]byte); routes != nil {
@@ -1140,7 +1287,8 @@ func (n *Node) addCandidateLocked(p *Peer, ap netip.AddrPort) bool {
 			return false
 		}
 	}
-	if ap.Port() == uint16(n.localPort.Load()) && n.isLocalIP(ap.Addr()) {
+	if n.isLocalIP(ap.Addr()) &&
+		(ap.Port() == uint16(n.localPort.Load()) || ap.Port() == uint16(n.udpAuxPort.Load())) {
 		return false
 	}
 	if len(p.candidates) > 16 {
@@ -1197,6 +1345,10 @@ func (n *Node) localEndpoints() []string {
 					}
 				}
 				out = append(out, netip.AddrPortFrom(ip, uint16(port)).String())
+				// 副 UDP 端口同样加入候选：对端朝它发包才能打开我侧 NAT 的第二条映射。
+				if aux := n.udpAuxPort.Load(); aux > 0 {
+					out = append(out, netip.AddrPortFrom(ip, uint16(aux)).String())
+				}
 				continue
 			}
 			// IPv6：只上报全局单播地址。link-local/ULA 在节点之间不可路由，
@@ -1209,6 +1361,14 @@ func (n *Node) localEndpoints() []string {
 				continue
 			}
 			out = append(out, netip.AddrPortFrom(ip, uint16(port)).String())
+		}
+	}
+	// NAT-PMP/UPnP 映射出的公网端点：对端可直接回连，无需等待打洞。
+	if mapped, ok := n.natMappings.Load().([]netip.AddrPort); ok {
+		for _, ap := range mapped {
+			if ap.IsValid() && !n.isExcludedIP(ap.Addr()) {
+				out = append(out, ap.String())
+			}
 		}
 	}
 	return out
@@ -1307,6 +1467,8 @@ func (n *Node) noteAliveLocked(p *Peer, ap netip.AddrPort, now time.Time) {
 	c.down = time.Time{}
 	c.first = now
 	c.logged = false
+	// 只有被 PONG / 真实数据证明双向可达的地址才值得记忆。
+	n.rememberDirect(p.ID, ap)
 }
 
 // scoreForLocked 是带降级的候选打分：已被判定为黑洞的私网候选返回 0，
@@ -1649,10 +1811,14 @@ func (n *Node) punchRendezvous() {
 		n.mu.RLock()
 		cands := append([]netip.AddrPort(nil), p.candidates...)
 		n.mu.RUnlock()
+		// 先用 4 字节小包打开 NAT/状态防火墙，再发真正的加密探测包。
+		for _, c := range cands {
+			n.wakeNAT(c)
+		}
 		for i := 0; i < 4; i++ {
 			for _, c := range cands {
-				_ = n.udpWrite(pkt, c)
-				_ = n.udpWrite(px, c)
+				_ = n.udpWriteHole(pkt, c)
+				_ = n.udpWriteHole(px, c)
 			}
 			select {
 			case <-n.stop:
@@ -1745,10 +1911,14 @@ func (n *Node) punchDirected(at int64) {
 		// 却长期显示非直连）。4 轮 × 200ms = 800ms 覆盖相位差，配合收敛后的
 		// 候选数，发包量较原先（129 地址 × 15 轮）下降约 95%。
 		const rounds = 4
+		// 会合时隙先用垃圾包同时打开主/副端口的 NAT 映射。
+		for _, ep := range eps {
+			n.wakeNAT(ep)
+		}
 		for i := 0; i < rounds; i++ {
 			for _, ep := range eps {
-				_ = n.udpWrite(pkt, ep)
-				_ = n.udpWrite(px, ep)
+				_ = n.udpWriteHole(pkt, ep)
+				_ = n.udpWriteHole(px, ep)
 			}
 			select {
 			case <-n.stop:
@@ -1774,6 +1944,11 @@ func (n *Node) sendServerReg() {
 		return
 	}
 	_, _ = n.udp.WriteToUDPAddrPort(buf, sa)
+	// 副端口也向服务器报到：服务端观测到的第二个映射会随 PeerInfo.Endpoints
+	// 下发给所有对端，让它们同时掌握两条可撞的入口。
+	if n.udpAux != nil {
+		_, _ = n.udpAux.WriteToUDPAddrPort(buf, sa)
+	}
 	// IPv6 地址通过 SyncReq.LocalEndpoints 上报（见 localEndpoints），
 	// 由服务端下发给对端作为直连候选；服务端报到仍走 IPv4，避免地址族错配。
 }
@@ -1786,6 +1961,13 @@ func (n *Node) readLoop() {
 func (n *Node) readLoop6() {
 	if n.udp6 != nil {
 		n.readLoopOn(n.udp6)
+	}
+}
+
+// readLoopAux 处理随机副 UDP 端口的收包。与主端口共用完全相同的包处理逻辑。
+func (n *Node) readLoopAux() {
+	if n.udpAux != nil {
+		n.readLoopOn(n.udpAux)
 	}
 }
 
@@ -1810,6 +1992,10 @@ func (n *Node) readLoopOn(conn *net.UDPConn) {
 // pkt 仅在本次回调期间有效：所有处理（含写 TUN）都在返回前同步完成，
 // 因此批量读取的缓冲可以在下一批安全复用，无需逐包复制。
 func (r *nodeReader) handleUDPPacket(pkt []byte, addr netip.AddrPort) {
+	// NAT-PMP 应答由网关回到主 UDP 端口，先交给端口映射协程，不能当隧道包。
+	if r.consumeNATResponse(pkt, addr) {
+		return
+	}
 	rn := len(pkt)
 	if rn < 4 {
 		return
@@ -2023,13 +2209,16 @@ func (n *Node) punchBurst(p *Peer) {
 	if err != nil {
 		return
 	}
+	for _, c := range cands {
+		n.wakeNAT(c)
+	}
 	for i := 0; i < 3; i++ {
 		for _, c := range cands {
-			_ = n.udpWrite(pkt, c)
-			_ = n.udpWrite(px, c)
+			_ = n.udpWriteHole(pkt, c)
+			_ = n.udpWriteHole(px, c)
 		}
 		if has && active.IsValid() {
-			_ = n.udpWrite(pkt, active)
+			_ = n.udpWriteHole(pkt, active)
 		}
 		select {
 		case <-n.stop:
@@ -2400,7 +2589,7 @@ func (n *Node) tunLauncher() {
 	if v, ok := n.tunnelPrefix.Load().(netip.Prefix); ok {
 		prefix = v
 	}
-	mtu := effectiveMTU(n.Cfg.MTU, n.Cfg.Iface, prefix)
+	mtu := effectiveMTU(n.Cfg.MTU, n.Cfg.Iface, prefix, n.Cfg.MTUProbe)
 	dev, err := tun.Open(n.Cfg.Iface, addr, mtu)
 	if err != nil {
 		n.log.Printf("打开 TUN 失败: %v（将以代理模式继续运行）", err)
@@ -2562,6 +2751,9 @@ func (n *Node) punchAll() {
 	n.mu.RUnlock()
 
 	for _, p := range peers {
+		// 记忆路径：重启/NAT 重绑定后重新把上次成功的端点加入候选，
+		// 由本轮探测验证是否仍然可用（≤4 个，开销可忽略）。
+		n.applyMemorizedPaths(p)
 		n.mu.RLock()
 		last := time.Unix(0, p.lastRecv.Load())
 		if t := time.Unix(0, p.lastSend.Load()); t.After(last) {
@@ -2608,10 +2800,10 @@ func (n *Node) punchAll() {
 			continue
 		}
 		for _, c := range cands {
-			_ = n.udpWrite(pkt, c)
+			_ = n.udpWriteHole(pkt, c)
 		}
 		if has {
-			_ = n.udpWrite(pkt, active)
+			_ = n.udpWriteHole(pkt, active)
 		}
 		// 顺带测一下时延：无条件探测所有候选，让 PONG 找出真正双向可达的地址。
 		ping := make([]byte, 9)
@@ -2619,10 +2811,10 @@ func (n *Node) punchAll() {
 		binaryPutU64(ping[1:], uint64(now.UnixNano()))
 		if px, err := n.sealFor(p, sess, proto.TypeData, ping, nil); err == nil {
 			for _, c := range cands {
-				_ = n.udpWrite(px, c)
+				_ = n.udpWriteHole(px, c)
 			}
 			if has {
-				_ = n.udpWrite(px, active)
+				_ = n.udpWriteHole(px, active)
 			}
 			// 记录"本轮已探测"，私网候选连续 privProbeTimeout 无回包即降级，
 			// 让真正可达的公网地址顶上来（多站点同名 192.168.1.0/24 的典型症状）。
@@ -2801,7 +2993,14 @@ type PeerStatus struct {
 	Direct   bool   `json:"direct"`
 	// Relay 是本机当前为该对端选择的转发节点名称；空表示直连或未开启中继。
 	// 服务器中继显示为“服务端”，客户端中继显示中继节点名称。
-	Relay    string `json:"relay"`
+	Relay string `json:"relay"`
+	// RelayPolicy 是该对端当前生效的中继策略，与 relayFor 的优先级一致：
+	// 直连（拒绝中继） / 相互中继 / 指定的中继设备 / 服务器中继 /
+	// 自动学习中继 / 跟随默认。用于 lynet peers 的策略列。
+	RelayPolicy string `json:"relay_policy"`
+	// Cost 是到达该对端的链路代价：1=直连，2=中继，0=暂不可达。
+	// 数值越小越优先，与 EasyTier 的智能路由 cost 语义一致。
+	Cost     int    `json:"cost"`
 	Endpoint string `json:"endpoint"`
 	RTTms    int64  `json:"rtt_ms"`
 	LastRecv string `json:"last_recv"`
@@ -2886,10 +3085,16 @@ func (n *Node) Snapshot() Status {
 	// 中继决策要读 peer 锁，不能在上面的 n.mu 持锁期间调用，避免读锁递归
 	// 在有写者等待时死锁。这里按同一顺序补齐每个对端的当前中继节点。
 	for i, id := range ids {
+		st.Peers[i].RelayPolicy = n.relayPolicyFor(id)
 		via, ok := n.relayFor(id)
 		if !ok {
 			continue
 		}
+		// 实际数据帧已按该中继转发（sendInner 使用同一个 relayFor），这一行
+		// 就不能再显示“直连”：否则 Cost/颜色/排序都会与真实链路自相矛盾。
+		// 典型场景：active 端点还在收控制包，但超过 12 秒没有数据/PONG 确认，
+		// 中继被选中，此时 Display 必须跟着改成非直连。
+		st.Peers[i].Direct = false
 		if via == serverRelayID {
 			st.Peers[i].Relay = "服务端"
 			continue
@@ -2905,6 +3110,17 @@ func (n *Node) Snapshot() Status {
 			name = "节点" + hex.EncodeToString(via[:])[:8]
 		}
 		st.Peers[i].Relay = name
+	}
+	// 链路代价：直连 1，中继 2，未连通 0（数值越小越优先）。
+	for i := range st.Peers {
+		switch {
+		case st.Peers[i].Direct:
+			st.Peers[i].Cost = 1
+		case st.Peers[i].Relay != "":
+			st.Peers[i].Cost = 2
+		default:
+			st.Peers[i].Cost = 0
+		}
 	}
 	return st
 }
