@@ -34,14 +34,16 @@ func physicalMTU(tunnelIface string, tunnelPrefix netip.Prefix) int {
 
 // effectiveMTU 按物理网卡 MTU 扣掉 100 字节封装开销（raw 24 / 加密 64 + IP/UDP 28）。
 // 已写死 2700 的旧配置会被自动降下来，无需改配置文件。
-func effectiveMTU(cfgMTU int, tunnelIface string, tunnelPrefix netip.Prefix) int {
+func effectiveMTU(cfgMTU int, tunnelIface string, tunnelPrefix netip.Prefix, probe bool) int {
 	mtu := cfgMTU
 	if mtu <= 0 {
-		mtu = 1400
+		mtu = 1380
 	}
-	if phys := physicalMTU(tunnelIface, tunnelPrefix); phys >= 576 {
-		if cap := phys - 100; mtu > cap {
-			mtu = cap
+	if probe {
+		if phys := physicalMTU(tunnelIface, tunnelPrefix); phys >= 576 {
+			if cap := phys - 100; mtu > cap {
+				mtu = cap
+			}
 		}
 	}
 	if mtu < 576 {
