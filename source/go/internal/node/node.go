@@ -2148,12 +2148,6 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 			return
 		}
 	}
-	// 防御：零值 AddrPort 绝不能进入直连状态机。旧版本曾把服务器中转帧
-	// 当成直连包传给这里，导致 p.active 被写成 invalid AddrPort，前端显示
-	// 「否 - -」并反复打洞。服务器下发的帧由 handleServerRelayFrame 单独分发。
-	if !addr.IsValid() {
-		return
-	}
 	typ, inner, err := proto.OpenInto(n.decBuf[:0], pkt, sess)
 	if err != nil {
 		return
@@ -2325,8 +2319,7 @@ func (n *Node) handleInnerPayload(p *Peer, inner []byte, addr netip.AddrPort) {
 			_ = n.replyTo(p, addr, reply)
 		}
 	case proto.InnerPong:
-		// 服务器中转帧没有真实来源地址，不能用它更新直连 RTT。
-		if addr.IsValid() && len(inner) >= 9 {
+		if len(inner) >= 9 {
 			ts := int64(binaryU64(inner[1:9]))
 			if ts > 0 {
 				rtt := time.Since(time.Unix(0, ts))
@@ -2346,13 +2339,10 @@ func (n *Node) handleInnerPayload(p *Peer, inner []byte, addr netip.AddrPort) {
 				raw = true
 				continue
 			}
-			// 中转帧里的端点只用于通知，不写入直连候选，避免污染打分。
-			if addr.IsValid() {
-				if ap, err := netip.ParseAddrPort(s); err == nil {
-					n.mu.Lock()
-					n.addCandidateLocked(p, ap)
-					n.mu.Unlock()
-				}
+			if ap, err := netip.ParseAddrPort(s); err == nil {
+				n.mu.Lock()
+				n.addCandidateLocked(p, ap)
+				n.mu.Unlock()
 			}
 		}
 		if fast || raw {
@@ -2809,6 +2799,9 @@ type PeerStatus struct {
 	IP       string `json:"ip"`
 	Platform string `json:"platform"`
 	Direct   bool   `json:"direct"`
+	// Relay 是本机当前为该对端选择的转发节点名称；空表示直连或未开启中继。
+	// 服务器中继显示为“服务端”，客户端中继显示中继节点名称。
+	Relay    string `json:"relay"`
 	Endpoint string `json:"endpoint"`
 	RTTms    int64  `json:"rtt_ms"`
 	LastRecv string `json:"last_recv"`
@@ -2864,7 +2857,8 @@ func (n *Node) Snapshot() Status {
 		st.LastError = v
 	}
 	n.mu.RLock()
-	for _, p := range n.peers {
+	ids := make([][8]byte, 0, len(n.peers))
+	for id, p := range n.peers {
 		sinceActive := time.Duration(1 << 62)
 		if v := p.activeSeen.Load(); v > 0 {
 			sinceActive = time.Since(time.Unix(0, v))
@@ -2885,8 +2879,33 @@ func (n *Node) Snapshot() Status {
 			ps.LastRecv = time.Unix(0, v).Format(time.RFC3339)
 		}
 		st.Peers = append(st.Peers, ps)
+		ids = append(ids, id)
 	}
 	n.mu.RUnlock()
+
+	// 中继决策要读 peer 锁，不能在上面的 n.mu 持锁期间调用，避免读锁递归
+	// 在有写者等待时死锁。这里按同一顺序补齐每个对端的当前中继节点。
+	for i, id := range ids {
+		via, ok := n.relayFor(id)
+		if !ok {
+			continue
+		}
+		if via == serverRelayID {
+			st.Peers[i].Relay = "服务端"
+			continue
+		}
+		n.mu.RLock()
+		rp := n.peers[via]
+		name := ""
+		if rp != nil {
+			name = rp.Name
+		}
+		n.mu.RUnlock()
+		if name == "" {
+			name = "节点" + hex.EncodeToString(via[:])[:8]
+		}
+		st.Peers[i].Relay = name
+	}
 	return st
 }
 
