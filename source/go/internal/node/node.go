@@ -33,7 +33,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "1.0.55"
+const Version = "1.0.57"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -2148,6 +2148,12 @@ func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
 			return
 		}
 	}
+	// 防御：零值 AddrPort 绝不能进入直连状态机。旧版本曾把服务器中转帧
+	// 当成直连包传给这里，导致 p.active 被写成 invalid AddrPort，前端显示
+	// 「否 - -」并反复打洞。服务器下发的帧由 handleServerRelayFrame 单独分发。
+	if !addr.IsValid() {
+		return
+	}
 	typ, inner, err := proto.OpenInto(n.decBuf[:0], pkt, sess)
 	if err != nil {
 		return
@@ -2319,7 +2325,8 @@ func (n *Node) handleInnerPayload(p *Peer, inner []byte, addr netip.AddrPort) {
 			_ = n.replyTo(p, addr, reply)
 		}
 	case proto.InnerPong:
-		if len(inner) >= 9 {
+		// 服务器中转帧没有真实来源地址，不能用它更新直连 RTT。
+		if addr.IsValid() && len(inner) >= 9 {
 			ts := int64(binaryU64(inner[1:9]))
 			if ts > 0 {
 				rtt := time.Since(time.Unix(0, ts))
@@ -2339,10 +2346,13 @@ func (n *Node) handleInnerPayload(p *Peer, inner []byte, addr netip.AddrPort) {
 				raw = true
 				continue
 			}
-			if ap, err := netip.ParseAddrPort(s); err == nil {
-				n.mu.Lock()
-				n.addCandidateLocked(p, ap)
-				n.mu.Unlock()
+			// 中转帧里的端点只用于通知，不写入直连候选，避免污染打分。
+			if addr.IsValid() {
+				if ap, err := netip.ParseAddrPort(s); err == nil {
+					n.mu.Lock()
+					n.addCandidateLocked(p, ap)
+					n.mu.Unlock()
+				}
 			}
 		}
 		if fast || raw {
