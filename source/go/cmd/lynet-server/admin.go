@@ -156,7 +156,7 @@ func (s *server) adminMux() http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(adminHTML))
+		_, _ = w.Write([]byte(strings.Replace(adminHTML, "__SERVER_VERSION__", Version, 1)))
 	})
 	mux.HandleFunc("/api/admin/anonymous", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -940,7 +940,7 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
   <div id="app" class="hide">
     <div class="bar">
       <div>
-        <h1 style="margin:0">lynet 管理控制台</h1>
+        <h1 style="margin:0">lynet 管理控制台 <span class="tag" id="serverVersion" title="服务端版本">服务端 v__SERVER_VERSION__</span></h1>
         <div class="sub" id="cidr" style="margin:4px 0 0"></div>
       </div>
       <div class="bar-links">
