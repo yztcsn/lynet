@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -270,51 +272,104 @@ func serviceCtl(action, path string) error {
 		if err := spawnDetached(self, path); err != nil {
 			return err
 		}
+		// 先等控制接口就绪。不再在中途盲目补 spawn：旧进程可能只是尚未
+		// 释放端口/TUN，补一次会拉起第二个实例争抢资源，反而导致新进程
+		// 注册失败（unreachable network）、peers 为空，必须再 restart 一次。
+		up := false
 		for i := 0; i < 75; i++ {
 			time.Sleep(200 * time.Millisecond)
 			if cli.Alive() {
-				fmt.Println("lynet 已启动，托盘图标已就绪")
-				return nil
-			}
-			if i == 30 {
-				// 第一次拉起可能因端口/文件占用失败，再补一次
-				_ = spawnDetached(self, path)
+				up = true
+				break
 			}
 		}
-		return fmt.Errorf("启动超时，请查看日志 %s", filepath.Join(cfg.DefaultDataDir(), "lynet.log"))
+		if !up {
+			return fmt.Errorf("启动超时，请查看日志 %s", filepath.Join(cfg.DefaultDataDir(), "lynet.log"))
+		}
+		// 控制口就绪后继续等链路真正连上服务器，再向用户报告成功。
+		waitLinksConnected(cli, 25*time.Second)
+		fmt.Println("lynet 已启动，托盘图标已就绪")
+		return nil
 	case "stop":
 		if !cli.Alive() {
 			fmt.Println("lynet 未在运行")
 			return nil
 		}
 		_ = cli.Stop()
-		time.Sleep(600 * time.Millisecond)
+		for i := 0; i < 40; i++ {
+			time.Sleep(200 * time.Millisecond)
+			if !cli.Alive() {
+				break
+			}
+		}
 		if cli.Alive() {
-			_ = exec.Command("taskkill", "/F", "/IM", "lynet.exe").Run()
+			_ = killAllLynet()
+			time.Sleep(400 * time.Millisecond)
 		}
 		fmt.Println("lynet 已停止")
 	case "restart":
 		if cli.Alive() {
 			_ = cli.Stop()
-			for i := 0; i < 25; i++ {
+			// 优雅退出：控制接口在 m.Stop() 完成后才 Close，关闭 Wintun/
+			// UDP 端口需要时间。给足 8 秒，避免过早走强杀路径。
+			for i := 0; i < 40; i++ {
 				time.Sleep(200 * time.Millisecond)
 				if !cli.Alive() {
 					break
 				}
 			}
 			if cli.Alive() {
-				_ = exec.Command("taskkill", "/F", "/IM", "lynet.exe").Run()
-				for i := 0; i < 10; i++ {
-					time.Sleep(300 * time.Millisecond)
-					if !cli.Alive() {
-						break
-					}
-				}
+				// 仍未退出才强杀，且排除自身 PID（见 killAllLynet）。
+				_ = killAllLynet()
+				// 强杀后控制口会立即消失，但 TUN/端口可能还在释放，
+				// 固定等待让系统回收资源，避免新进程抢占时注册失败。
+				time.Sleep(800 * time.Millisecond)
 			}
 		}
 		return serviceCtl("start", path)
 	}
 	return nil
+}
+
+// killAllLynet 无控制台窗口地强制结束残留 lynet 进程。
+// 两个关键点：
+//  1. exec.Command("taskkill", ...) 默认会新建控制台窗口并一闪而过，
+//     CREATE_NO_WINDOW 可消除该闪烁。
+//  2. 必须排除当前 CLI 自身的 PID：执行 restart/stop 命令的也是 lynet.exe，
+//     不加过滤会把自己一起杀掉，导致命令在等待中途"消失"、既不打印成功
+//     也不等待链路就绪，用户看到的正是"restart 后连不上、要再按一次"。
+func killAllLynet() error {
+	args := []string{"/F", "/IM", "lynet.exe"}
+	if self := os.Getpid(); self > 0 {
+		args = append(args, "/FI", fmt.Sprintf("PID ne %d", self))
+	}
+	cmd := exec.Command("taskkill", args...)
+	cmd.SysProcAttr = noWindowSysProcAttr()
+	return cmd.Run()
+}
+
+// waitLinksConnected 等待所有链路的 ServerConnected 变为 true。
+// 控制接口在链路启动之前就绑定（见 app.Run），仅 cli.Alive() 返回成功
+// 只代表控制口就绪，节点可能还没注册到服务器——此时 lynet peers 为空。
+// 这里等待链路真正连上，避免 restart 一返回就查 peers 得到"暂无对端节点"。
+func waitLinksConnected(cli *ctl.Client, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		links, err := cli.Links()
+		if err == nil && len(links) > 0 {
+			allConnected := true
+			for _, l := range links {
+				if !l.Connected {
+					allConnected = false
+					break
+				}
+			}
+			if allConnected {
+				return
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // linkBrief 是 links.json 里一条链路的最小描述，用于保证命令行始终列出
@@ -557,14 +612,28 @@ func printLinks(path string) {
 	tw.Flush()
 }
 
+// peerRowMark 在 tabwriter 排版完成后标记“非直连”行，避免 ANSI 颜色码
+// 被算进列宽导致表格错位。
+const peerRowMark = "\x01"
+
 func printPeerTable(st *node.Status) {
 	if len(st.Peers) == 0 {
 		fmt.Println("（暂无对端节点）")
 		return
 	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "名称\t虚拟IP\t平台\t直连\tRTT\t对端地址")
-	for _, p := range st.Peers {
+	// 每个网段（链路）内：非直连在前、直连在后；组内按名称排序保证稳定。
+	peers := append([]node.PeerStatus(nil), st.Peers...)
+	sort.SliceStable(peers, func(i, j int) bool {
+		if peers[i].Direct != peers[j].Direct {
+			return !peers[i].Direct
+		}
+		return peers[i].Name < peers[j].Name
+	})
+
+	var buf bytes.Buffer
+	tw := tabwriter.NewWriter(&buf, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "名称\t虚拟IP\t平台\t直连\tRTT\t中继\t对端地址")
+	for _, p := range peers {
 		direct := "否"
 		if p.Direct {
 			direct = "是"
@@ -573,13 +642,32 @@ func printPeerTable(st *node.Status) {
 		if p.RTTms > 0 {
 			rtt = fmt.Sprintf("%dms", p.RTTms)
 		}
+		relay := p.Relay
+		if relay == "" {
+			relay = "-"
+		}
 		ep := p.Endpoint
 		if ep == "" {
 			ep = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, p.IP, p.Platform, direct, rtt, ep)
+		mark := ""
+		if !p.Direct {
+			mark = peerRowMark
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s%s\n", p.Name, p.IP, p.Platform, direct, rtt, relay, ep, mark)
 	}
-	tw.Flush()
+	_ = tw.Flush()
+
+	color := stdoutIsTerminal()
+	for _, line := range strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n") {
+		if strings.HasSuffix(line, peerRowMark) {
+			line = strings.TrimSuffix(line, peerRowMark)
+			if color {
+				line = "\x1b[32m" + line + "\x1b[0m"
+			}
+		}
+		fmt.Println(line)
+	}
 }
 
 // repl 是 Windows 上常用的交互式命令行。
