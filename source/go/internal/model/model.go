@@ -28,6 +28,9 @@ type RegisterReq struct {
 	// SegmentName 是管理员创建网段时设置的加入名称；留空表示申请服务端默认网段。
 	// 名称只在管理端可见，客户端必须知道名称才能加入指定网段。
 	SegmentName string `json:"segment_name,omitempty"`
+	// NeedP2P 告知服务端本节点希望被其它节点优先直连。服务端据此把本节点
+	// 作为锚点主动撮合，让同网段节点在会合时隙主动打过来。
+	NeedP2P bool `json:"need_p2p,omitempty"`
 }
 
 // MigrationInfo tells a client to move its heartbeat server. Seq increases on
@@ -73,6 +76,13 @@ type SyncReq struct {
 	// Format: "<peer-id-hex>=<ip:port>". The server returns these endpoints to
 	// the observer as ICE-style peer-reflexive punch candidates.
 	Prflx []string `json:"prflx,omitempty"`
+	// NeedP2P mirrors RegisterReq.NeedP2P on every heartbeat so the server
+	// picks up runtime config changes without a re-register.
+	NeedP2P bool `json:"need_p2p,omitempty"`
+	// Rtts 是本节点实测到的各 peer 的往返时延，key 为 peer 的 16 进制 ID，
+	// 值为毫秒。服务端据此为"相互中继"挑选两段延迟之和最小的中转节点。
+	// 只有最近确认直连（confirmedRx 有效）的对端才会上报。
+	Rtts map[string]int64 `json:"rtts,omitempty"`
 }
 
 // PunchHint 服务端下发的定向打洞任务：在 At 时刻朝 TargetID 的 Endpoints 发包。
@@ -100,6 +110,15 @@ type PeerInfo struct {
 	// Empty when the node is not publicly reachable or is behind a NAT that
 	// rewrites the port. Older clients simply ignore this field.
 	PublicEP string `json:"public_ep,omitempty"`
+	// NeedP2P marks a node that asked to be connected preferentially. Clients use
+	// it to punch toward such nodes proactively even when the server did not
+	// hand down an explicit PunchHint. Older clients ignore this field.
+	NeedP2P bool `json:"need_p2p,omitempty"`
+	// RelayPolicy 是该节点在服务端当前配置下的中继策略（给 CLI/移动端展示用）：
+	// 直连（拒绝中继）/ 指定的中继设备 / 服务器中继 / 相互中继 / 跟随默认。
+	RelayPolicy string `json:"relay_policy,omitempty"`
+	// NoRelay 表示该节点不允许作为其他节点的中转节点。
+	NoRelay bool `json:"no_relay,omitempty"`
 }
 
 // SyncResp 同步应答。
@@ -119,6 +138,12 @@ type SyncResp struct {
 	// administrator as its relay. Clients use it only when direct is unavailable.
 	// A value of ServerRelayIDHex means relay through the coordination server.
 	Relays map[string]string `json:"relays,omitempty"`
+	// AutoRelays carries server-computed "mutual relay" routes (target hex ->
+	// relay hex). Unlike manual Relays these are obeyed even when the client's
+	// local relay_enabled is false, because the admin explicitly turned the
+	// feature on in the server console. Priority sits below explicit direct and
+	// above the local relay_enabled gate / learned routes.
+	AutoRelays map[string]string `json:"auto_relays,omitempty"`
 	// DefaultServerRelay, when enabled, makes the server relay traffic for any
 	// node pair that has no direct path and no explicit client relay configured.
 	DefaultServerRelay bool `json:"default_server_relay,omitempty"`
