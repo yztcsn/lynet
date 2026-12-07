@@ -25,13 +25,6 @@ func Run(cfgPath string, lg *log.Logger) error {
 	if err != nil {
 		return err
 	}
-	lg.Printf("lynet %s 启动，节点 %s，链路 %d 条，服务器 %s", node.Version,
-		m.ident.ID, len(m.snapshotLinks()), c.Server)
-
-	if err := m.Start(); err != nil {
-		return err
-	}
-
 	done := make(chan struct{}, 1)
 	shutdown := func() {
 		select {
@@ -39,13 +32,26 @@ func Run(cfgPath string, lg *log.Logger) error {
 		default:
 		}
 	}
+	// 控制接口必须在链路启动之前绑定：若端口已被另一个 lynet 实例占用，
+	// 本实例直接退出，避免重复实例争抢 UDP/TUN 端口、以及留下没有控制
+	// 接口的僵尸进程（升级重启时计划任务与应用自启动最容易触发）。
 	if c.Control != "" {
 		ctlSrv, err := ctl.Serve(c.Control, m, shutdown)
 		if err != nil {
-			lg.Printf("本地控制接口不可用（%s）: %v", c.Control, err)
+			if ctl.NewClient(c.Control).Alive() {
+				return fmt.Errorf("lynet 已在运行（控制接口 %s 被占用），本实例退出", c.Control)
+			}
+			lg.Printf("本地控制接口不可用（%s）: %v，数据面继续运行", c.Control, err)
 		} else {
 			defer ctlSrv.Close()
 		}
+	}
+
+	lg.Printf("lynet %s 启动，节点 %s，链路 %d 条，服务器 %s", node.Version,
+		m.ident.ID, len(m.snapshotLinks()), c.Server)
+
+	if err := m.Start(); err != nil {
+		return err
 	}
 	if !c.NoTray {
 		if n := m.FirstNode(); n != nil {
