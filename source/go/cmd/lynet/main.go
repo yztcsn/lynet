@@ -187,10 +187,17 @@ func initConfig(path string, kv map[string]string) error {
 	c.Name = kv["name"]
 	c.Mode = "tun"
 	c.Iface = kv["iface"]
-	c.MTU = 1400
+	c.MTU = 1380
 	c.FastMode = true
 	c.RawMode = true
 	c.AggressivePunch = true
+	c.MTUProbe = true
+	// v2.0.3：三项打洞增强默认开启。
+	c.PortMapping = true
+	c.SecondaryPort = true
+	c.MemorizedPaths = true
+	// v2.0.0：中继默认关闭，纯 P2P。需要中继时在配置里显式写 "relay_enabled": true。
+	c.RelayEnabled = false
 	c.BlockedPorts = []int{9993}
 	c.DataDir = filepath.Dir(path)
 	if v := kv["listen"]; v != "" && v != "0" {
@@ -612,9 +619,12 @@ func printLinks(path string) {
 	tw.Flush()
 }
 
-// peerRowMark 在 tabwriter 排版完成后标记“非直连”行，避免 ANSI 颜色码
-// 被算进列宽导致表格错位。
-const peerRowMark = "\x01"
+// 行标记在 tabwriter 排版完成后再替换成 ANSI 颜色，避免颜色码被算进列宽。
+// 有中继的行优先标蓝；非直连且无中继标红；直连行保持默认色。
+const (
+	peerRowRed  = "\x01"
+	peerRowBlue = "\x02"
+)
 
 func printPeerTable(st *node.Status) {
 	if len(st.Peers) == 0 {
@@ -632,7 +642,7 @@ func printPeerTable(st *node.Status) {
 
 	var buf bytes.Buffer
 	tw := tabwriter.NewWriter(&buf, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "名称\t虚拟IP\t平台\t直连\tRTT\t中继\t对端地址")
+	fmt.Fprintln(tw, "名称\t虚拟IP\t平台\t直连\tCost\tRTT\t中继\t中继策略\t对端地址")
 	for _, p := range peers {
 		direct := "否"
 		if p.Direct {
@@ -646,24 +656,37 @@ func printPeerTable(st *node.Status) {
 		if relay == "" {
 			relay = "-"
 		}
+		policy := p.RelayPolicy
+		if policy == "" {
+			policy = "跟随默认"
+		}
 		ep := p.Endpoint
 		if ep == "" {
 			ep = "-"
 		}
 		mark := ""
-		if !p.Direct {
-			mark = peerRowMark
+		switch {
+		case p.Relay != "":
+			mark = peerRowBlue
+		case !p.Direct:
+			mark = peerRowRed
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s%s\n", p.Name, p.IP, p.Platform, direct, rtt, relay, ep, mark)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s%s\n", p.Name, p.IP, p.Platform, direct, p.Cost, rtt, relay, policy, ep, mark)
 	}
 	_ = tw.Flush()
 
 	color := stdoutIsTerminal()
 	for _, line := range strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n") {
-		if strings.HasSuffix(line, peerRowMark) {
-			line = strings.TrimSuffix(line, peerRowMark)
+		switch {
+		case strings.HasSuffix(line, peerRowBlue):
+			line = strings.TrimSuffix(line, peerRowBlue)
 			if color {
-				line = "\x1b[32m" + line + "\x1b[0m"
+				line = "\x1b[34m" + line + "\x1b[0m"
+			}
+		case strings.HasSuffix(line, peerRowRed):
+			line = strings.TrimSuffix(line, peerRowRed)
+			if color {
+				line = "\x1b[31m" + line + "\x1b[0m"
 			}
 		}
 		fmt.Println(line)
