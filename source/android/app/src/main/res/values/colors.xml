@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tech_bg">#071321</color>
+    <color name="tech_panel">#10243A</color>
+    <color name="tech_cyan">#22D3EE</color>
+    <color name="tech_blue">#3B82F6</color>
+    <color name="tech_text">#E2F3FF</color>
+    <color name="tech_muted">#8AA6BF</color>
+</resources>
