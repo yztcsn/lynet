@@ -43,6 +43,29 @@ type Config struct {
 	// 扫描，并用 peer-reflexive 回包确认新路径。这是对称型 NAT 唯一可行的纯 P2P
 	// 手段。默认开启；关闭后只做传统的候选地址互打，流量最小。
 	AggressivePunch bool `json:"aggressive_punch"`
+	// NeedP2P 宣告"优先直连本节点"：服务端会把本节点作为公网锚点主动撮合，
+	// 让同网段其它节点在会合时隙主动向本节点打洞（即使对方未上报 Unconnected）。
+	// 适用于有公网 IP / 端口未被 NAT 改写的机器（游戏服、固定入口）。
+	// 默认关闭；显式写 true 开启。公有地址节点也可由服务端自动识别。
+	NeedP2P bool `json:"need_p2p,omitempty"`
+	// RelayEnabled 允许本节点经中继通信（服务端中继或管理员指定的客户端中继）。
+	// v2.0.0 起默认关闭：纯 P2P 组网，只有直连路径才转发数据；
+	// 显式写 true 才启用中继回退。旧配置无此字段时按 false 处理。
+	RelayEnabled bool `json:"relay_enabled,omitempty"`
+	// MTUProbe 在启动时根据物理网卡 MTU 自动下调虚拟网卡 MTU，留出隧道封装开销，
+	// 避免 1500 物理链路上因封装超长导致大包静默丢弃。默认开启。
+	MTUProbe bool `json:"mtu_probe,omitempty"`
+	// PortMapping 让客户端尝试通过 NAT-PMP / UPnP 在网关上映射 UDP 端口。
+	// 映射成功后公网端点会被加入打洞候选，对端可直接回连。失败静默，
+	// 不影响原有的纯 P2P 打洞流程。默认开启，显式 false 关闭。
+	PortMapping bool `json:"port_mapping,omitempty"`
+	// SecondaryPort 在主监听端口之外再开一个随机 UDP 端口参与打洞。
+	// 同一 NAT 下多台机器常用相同内网端口，随机副端口可显著提高撞洞概率。
+	// 默认开启，显式 false 关闭。
+	SecondaryPort bool `json:"secondary_port,omitempty"`
+	// MemorizedPaths 持久化最近成功的直连端点，重启或 NAT 重绑定后优先重试。
+	// 默认开启，显式 false 关闭。
+	MemorizedPaths bool `json:"memorized_paths,omitempty"`
 	// BlockedPorts 禁止经 TUN 转发的 TCP/UDP 端口。
 	// 典型用途：底层走 ZeroTier 时把 ZT 的 9993 拉黑，防止两个overlay互相嵌套形成流量环路。
 	BlockedPorts []int `json:"blocked_ports"`
@@ -123,7 +146,7 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	if c.MTU == 0 {
-		c.MTU = 1400
+		c.MTU = 1380
 	}
 	// 默认不限速；没有 fast_mode 字段的旧配置默认启用高速模式。
 	var raw map[string]json.RawMessage
@@ -142,6 +165,22 @@ func Load(path string) (*Config, error) {
 		// 默认开启激进打洞；显式写 "aggressive_punch": false 可关闭。
 		if _, exists := raw["aggressive_punch"]; !exists {
 			c.AggressivePunch = true
+		}
+		// v2.0.0 默认开启 MTU 探测；显式写 "mtu_probe": false 可关闭。
+		// RelayEnabled/NeedP2P 默认 false，不在这里补默认值——写成 false 即可。
+		if _, exists := raw["mtu_probe"]; !exists {
+			c.MTUProbe = true
+		}
+		// v2.0.3 新增的三项打洞增强默认开启；旧配置缺字段时按开启处理，
+		// 显式写 false 可关闭（便于排查兼容性问题）。
+		if _, exists := raw["port_mapping"]; !exists {
+			c.PortMapping = true
+		}
+		if _, exists := raw["secondary_port"]; !exists {
+			c.SecondaryPort = true
+		}
+		if _, exists := raw["memorized_paths"]; !exists {
+			c.MemorizedPaths = true
 		}
 		// 默认过滤常见 overlay/容器网段，防止隧道套隧道。
 		// 显式写 "exclude_networks": [] 可关闭该保护。
