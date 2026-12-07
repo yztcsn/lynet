@@ -317,45 +317,96 @@ func serviceCtl(action, path string) error {
 	return nil
 }
 
+// linkBrief 是 links.json 里一条链路的最小描述，用于保证命令行始终列出
+// 所有"已配置"的链路，即使控制通道连到的实例只加载了其中一部分。
+type linkBrief struct {
+	ID     string `json:"id"`
+	Server string `json:"server"`
+	Name   string `json:"name"`
+	CIDR   string `json:"cidr"`
+}
+
+// diskStatuses 从磁盘 links.json + 每链路 status.json 构造状态清单。
+// 优先读取 links/<id>/status.json 的实时状态；读不到时用配置生成占位状态，
+// 这样升级重启 / 多实例竞态时也不会漏掉已经加入的网络。
+func diskStatuses(dir string) []node.Status {
+	b, err := os.ReadFile(filepath.Join(dir, "links.json"))
+	if err != nil {
+		return nil
+	}
+	var store struct {
+		Links []linkBrief `json:"links"`
+	}
+	if json.Unmarshal(b, &store) != nil || len(store.Links) == 0 {
+		return nil
+	}
+	out := make([]node.Status, 0, len(store.Links))
+	for _, l := range store.Links {
+		var st node.Status
+		p := filepath.Join(dir, "links", l.ID, "status.json")
+		if sb, e := os.ReadFile(p); e == nil && json.Unmarshal(sb, &st) == nil && st.VirtualIP != "" {
+			out = append(out, st)
+			continue
+		}
+		// 老布局：单链路 status.json 直接放在 data_dir 下。
+		if sb, e := os.ReadFile(filepath.Join(dir, "status.json")); e == nil &&
+			json.Unmarshal(sb, &st) == nil && st.VirtualIP != "" &&
+			(len(store.Links) == 1 || st.Server == l.Server) {
+			out = append(out, st)
+			continue
+		}
+		out = append(out, node.Status{Name: l.Name, Server: l.Server, CIDR: l.CIDR})
+	}
+	return out
+}
+
+// mergeStatuses 合并"控制通道实时状态"与"磁盘已配置链路"。
+// 磁盘清单保证不漏链路；控制通道的同一条（server+cidr 匹配）用实时状态覆盖。
+func mergeStatuses(disk, live []node.Status) []node.Status {
+	used := make([]bool, len(live))
+	out := make([]node.Status, 0, len(disk)+len(live))
+	for _, d := range disk {
+		matched := false
+		for i, lv := range live {
+			if used[i] || lv.Server == "" {
+				continue
+			}
+			if lv.Server == d.Server && (d.CIDR == "" || lv.CIDR == d.CIDR) {
+				out = append(out, lv)
+				used[i] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			out = append(out, d)
+		}
+	}
+	for i, lv := range live {
+		if !used[i] {
+			out = append(out, lv)
+		}
+	}
+	return out
+}
+
 func liveStatuses(path string) []node.Status {
 	cli := ctlClient(path)
-	if list, err := cli.Statuses(); err == nil && len(list) > 0 {
-		return list
-	}
-	// Control channel unavailable (e.g. legacy single-node process, or a
-	// crashed/restarting control listener): scan every on-disk status file so
-	// ALL joined links are represented, not just the primary one.
+	live, _ := cli.Statuses()
 	c := loadCfg(path)
 	dir := cfg.DefaultDataDir()
 	if c != nil {
 		dir = c.DataDir
 	}
-	var out []node.Status
-	// Multi-link layout: each joined link has its own status file under links/.
-	// Only fall back to the legacy single-link data_dir/status.json when there
-	// are no per-link files — otherwise that stale file shows a duplicate link.
-	paths, _ := filepath.Glob(filepath.Join(dir, "links", "*", "status.json"))
-	if len(paths) == 0 {
-		paths = []string{filepath.Join(dir, "status.json")}
+	disk := diskStatuses(dir)
+	if merged := mergeStatuses(disk, live); len(merged) > 0 {
+		return merged
 	}
-	for _, p := range paths {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var st node.Status
-		if json.Unmarshal(b, &st) == nil && (st.VirtualIP != "" || st.Name != "") {
-			out = append(out, st)
-		}
-	}
-	if len(out) > 0 {
-		return out
-	}
-	// Last resort: legacy single-node control endpoint only.
+	// 控制通道可用但没有 Statuses（旧实例）时退回单节点 Status。
 	if st, err := cli.Status(); err == nil && st != nil && st.VirtualIP != "" {
 		return []node.Status{*st}
 	}
-	return out
+	return nil
 }
 
 func liveStatus(path string) *node.Status {
