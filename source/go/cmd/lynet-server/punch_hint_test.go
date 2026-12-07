@@ -81,3 +81,25 @@ func assertHint(t *testing.T, hints []model.PunchHint, target, endpoint string, 
 	}
 	t.Fatalf("no hint for target %s (hints=%v)", target, hints)
 }
+
+// TestPunchHintsAnchorV200 验证 v2.0.0 的公网锚点自动撮合：
+// NeedP2P 节点无需客户端上报 Unconnected，服务端也会给同网段节点下发打向它的 hint。
+func TestPunchHintsAnchorV200(t *testing.T) {
+	now := time.Now().Unix()
+	s := &server{
+		st:        &state{Nodes: map[string]*nodeState{}},
+		wantPunch: map[string]map[string]int64{},
+	}
+	const anchor, inner = "anchor", "inner"
+	// anchor 既是 NeedP2P 又是真公网节点（观测端口 == 监听端口）。
+	s.st.Nodes[anchor] = &nodeState{ID: anchor, LastSeen: now, Observed: "8.8.8.8:7789", UDPPort: 7789, ObservedAt: now, NeedP2P: true}
+	s.st.Nodes[inner] = &nodeState{ID: inner, LastSeen: now, Observed: "9.9.9.9:7789", UDPPort: 7789, ObservedAt: now}
+
+	// 无需任何 wantPunch：inner 应自动收到打向 anchor 的 hint。
+	hintsInner := s.punchHintsLocked(inner, 54321)
+	assertHint(t, hintsInner, anchor, "8.8.8.8:7789", 54321)
+
+	// anchor 也自动收到打向 inner 的 hint。
+	hintsAnchor := s.punchHintsLocked(anchor, 54321)
+	assertHint(t, hintsAnchor, inner, "9.9.9.9:7789", 54321)
+}
