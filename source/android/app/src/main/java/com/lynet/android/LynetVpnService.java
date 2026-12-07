@@ -82,6 +82,9 @@ public class LynetVpnService extends VpnService {
     private volatile List<Api.PunchHint> punchHints = new ArrayList<>();
     // Administrator-configured relay routes: target node ID -> relay node ID.
     private volatile Map<String, String> relayRoutes = new HashMap<>();
+    // Server-computed mutual relay routes (target -> relay), obeyed even when
+    // local relay_enabled is false, same as the desktop client.
+    private volatile Map<String, String> autoRelayRoutes = new HashMap<>();
     // Server-side toggle: relay pairs with no direct path and no explicit relay.
     private volatile boolean defaultServerRelay = false;
     private volatile long lastDirectedAt = 0;
@@ -113,11 +116,53 @@ public class LynetVpnService extends VpnService {
     public static boolean isRunning() { return sInstance != null && sInstance.running.get(); }
     public static String myIp() { return sInstance != null ? sInstance.myIp : null; }
     public static boolean serverOk() { return sInstance != null && sInstance.serverConnected.get(); }
-    public static List<String> peerList() {
+    /** 返回带状态、中继机器与中继策略的节点行，供界面直接展示。 */
+    /** 一条结构化的节点展示数据，供界面按行排版，避免长文本拼接换行错乱。 */
+    public static final class PeerRow {
+        public final String name, ip, state, relay, policy;
+        public final boolean noRelay;
+        PeerRow(String name, String ip, String state, String relay, String policy, boolean noRelay) {
+            this.name = name;
+            this.ip = ip;
+            this.state = state;
+            this.relay = relay;
+            this.policy = policy;
+            this.noRelay = noRelay;
+        }
+    }
+
+    public static List<PeerRow> peerRows() {
         if (sInstance == null) return new ArrayList<>();
-        List<String> out = new ArrayList<>();
+        List<PeerRow> out = new ArrayList<>();
         synchronized (sInstance.peers) {
-            for (Peer p : sInstance.peers.values()) out.add(p.name + "  " + p.ip + "  " + (p.active != null ? "直连" : "打洞中"));
+            Map<String, String> names = new HashMap<>();
+            for (Peer p : sInstance.peers.values()) names.put(p.id, p.name);
+            for (Peer p : sInstance.peers.values()) {
+                // 与实际发包路径使用同一个 relayFor：已选中继时不能再显示“直连”，
+                // 否则会出现“直连 + 中继”自相矛盾的一行（桌面端 v2.0.4 同样修正）。
+                String via = sInstance.relayFor(p);
+                boolean relayed = via != null && !via.isEmpty();
+                String state = (!relayed && p.active != null) ? "直连" : "非直连";
+                String relay;
+                if (!relayed) relay = "-";
+                else if (Proto.SERVER_RELAY_ID.equals(via)) relay = "服务端";
+                else {
+                    String n = names.get(via);
+                    relay = n == null || n.isEmpty() ? via.substring(0, Math.min(8, via.length())) : n;
+                }
+                String policy = p.relayPolicy == null || p.relayPolicy.isEmpty() ? "跟随默认" : p.relayPolicy;
+                out.add(new PeerRow(p.name, p.ip, state, relay, policy, p.noRelay));
+            }
+        }
+        return out;
+    }
+
+    public static List<String> peerList() {
+        List<PeerRow> rows = peerRows();
+        List<String> out = new ArrayList<>();
+        for (PeerRow r : rows) {
+            out.add(r.name + "  " + r.ip + "  [" + r.state + "]  中继:" + r.relay + "  策略:" + r.policy
+                    + (r.noRelay ? "  (不当中继)" : ""));
         }
         return out;
     }
@@ -421,12 +466,33 @@ public class LynetVpnService extends VpnService {
         }
     }
 
+    /** 返回服务端配置的中继（不判断是否已直连），仅供界面展示。 */
+    private String configuredRelay(Peer p) {
+        String via = relayRoutes.get(p.id);
+        if (validRelay(via)) return via;
+        via = autoRelayRoutes.get(p.id);
+        if (validRelay(via)) return via;
+        if (p.relayVia != null && validRelay(p.relayVia)
+                && (System.currentTimeMillis() - p.relayViaAt) < RELAY_ROUTE_TTL_MS) return p.relayVia;
+        if (defaultServerRelay) return Proto.SERVER_RELAY_ID;
+        return null;
+    }
+
+    private boolean validRelay(String via) {
+        return via != null && !via.isEmpty() && !via.equals(myIdHex);
+    }
+
     /** Return the relay for p, or null when a confirmed direct path should win. */
     private String relayFor(Peer p) {
         long now = System.currentTimeMillis();
+        // 管理页显式「直连（拒绝中继）」优先级最高，任何中继都不得生效。
+        if ("直连（拒绝中继）".equals(p.relayPolicy)) return null;
         if (p.active != null && p.confirmedRx > 0
                 && (now - p.confirmedRx) < CONFIRMED_RX_TIMEOUT_MS) return null;
         String via = relayRoutes.get(p.id);
+        if (via != null && !via.equals(p.id) && !via.equals(myIdHex)) return via;
+        // 相互中继由服务端按 RTT 计算，即使本地 relay_enabled=false 也必须遵守。
+        via = autoRelayRoutes.get(p.id);
         if (via != null && !via.equals(p.id) && !via.equals(myIdHex)) return via;
         if (p.relayVia != null && !p.relayVia.equals(p.id) && !p.relayVia.equals(myIdHex)
                 && (now - p.relayViaAt) < RELAY_ROUTE_TTL_MS) return p.relayVia;
@@ -804,6 +870,7 @@ public class LynetVpnService extends VpnService {
             synchronized (peers) { peers.clear(); }
             punchHints = new ArrayList<>();
             relayRoutes = new HashMap<>();
+            autoRelayRoutes = new HashMap<>();
             clockOffset = 0;
             api = new Api(norm, join.secret, prefs);
 
@@ -888,6 +955,7 @@ public class LynetVpnService extends VpnService {
         if (resp.now > 0) clockOffset = resp.now - (System.currentTimeMillis() / 1000L);
         punchHints = resp.punchHints;
         relayRoutes = resp.relays;
+        autoRelayRoutes = resp.autoRelays;
         defaultServerRelay = resp.defaultServerRelay;
         serverConnected.set(true);
         synchronized (peers) {
@@ -904,6 +972,8 @@ public class LynetVpnService extends VpnService {
                 p.name = pi.name;
                 p.ip = pi.ip;
                 p.online = pi.online;
+                p.relayPolicy = pi.relayPolicy;
+                p.noRelay = pi.noRelay;
                 synchronized (p) {
                     try { p.session = new Proto.Session(myPriv, p.pub, myId, p.idBytes); }
                     catch (Exception ignored) {}
@@ -1116,5 +1186,7 @@ public class LynetVpnService extends VpnService {
         final Map<String, Long> prflx = new LinkedHashMap<>();
         volatile String relayVia;
         volatile long relayViaAt;
+        volatile String relayPolicy = "";
+        volatile boolean noRelay;
     }
 }
