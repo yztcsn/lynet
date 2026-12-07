@@ -335,7 +335,11 @@ type adminNode struct {
 	// 管理页用它从可选中继里隐藏与该节点无法直连的机器。
 	Unconnected []string `json:"unconnected,omitempty"`
 	Relay       string   `json:"relay,omitempty"` // relay node ID (hex), empty when direct-only
-	LastSeen    string   `json:"last_seen"`
+	// MutualRelay opts this node into latency-aware mutual relay (per-device switch).
+	MutualRelay bool `json:"mutual_relay,omitempty"`
+	// NoRelay forbids this node from relaying for others.
+	NoRelay   bool   `json:"no_relay,omitempty"`
+	LastSeen  string `json:"last_seen"`
 	AgeSec      int64    `json:"age_sec"`
 	CreatedAt   string   `json:"created_at"`
 }
@@ -451,7 +455,7 @@ func (s *server) adminNodes() map[string]any {
 		an := adminNode{
 			ID: id, Name: n.Name, IP: n.IP, Platform: n.Platform, Version: n.Version, Banned: n.Banned,
 			Observed: n.Observed, Online: nodeOnline(n, now), Relay: s.st.Relays[id],
-			SegmentID: segmentIDForNode(s, n),
+			SegmentID: segmentIDForNode(s, n), MutualRelay: n.MutualRelay, NoRelay: n.NoRelay,
 		}
 		for peer, ts := range s.wantPunch[id] {
 			if now-ts <= 40 {
@@ -478,7 +482,8 @@ func (s *server) adminNodes() map[string]any {
 		return a.Less(b)
 	})
 	return map[string]any{"ok": true, "cidr": s.cfg.CIDR, "nodes": list,
-		"default_server_relay": s.st.DefaultServerRelay, "server_relay_id": proto.ServerRelayIDHex,
+		"default_server_relay": s.st.DefaultServerRelay, "mutual_relay": s.st.MutualRelay,
+		"server_relay_id": proto.ServerRelayIDHex,
 		"direct_relay_id": proto.DirectRelayIDHex, "relay_epoch": s.st.RelayEpoch}
 }
 
@@ -743,6 +748,39 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		s.st.DefaultServerRelay = want
 		s.bumpRelayEpochLocked()
 		s.lg.Printf("管理端：默认服务器中继 = %v", s.st.DefaultServerRelay)
+	case "setmutualrelay":
+		// 全局相互中继开关：为所有节点按最小延迟自动挑选中继。
+		want := value == "1"
+		if s.st.MutualRelay == want {
+			break
+		}
+		s.st.MutualRelay = want
+		s.bumpRelayEpochLocked()
+		s.lg.Printf("管理端：全局相互中继 = %v", s.st.MutualRelay)
+	case "setnodemutualrelay":
+		// 设备级相互中继：仅为该节点开启。
+		if ns == nil {
+			return fmt.Errorf("节点不存在")
+		}
+		want := value == "1"
+		if ns.MutualRelay == want {
+			break
+		}
+		ns.MutualRelay = want
+		s.bumpRelayEpochLocked()
+		s.lg.Printf("管理端：节点 %s (%s) 的相互中继 = %v", ns.Name, id, ns.MutualRelay)
+	case "setnorelay":
+		// 不当中继：禁止该节点为别人转发，不影响别人为它转发。
+		if ns == nil {
+			return fmt.Errorf("节点不存在")
+		}
+		want := value == "1"
+		if ns.NoRelay == want {
+			break
+		}
+		ns.NoRelay = want
+		s.bumpRelayEpochLocked()
+		s.lg.Printf("管理端：节点 %s (%s) 的「不当中继」 = %v", ns.Name, id, ns.NoRelay)
 	case "createsegment":
 		name, mid := value, -1
 		if strings.HasPrefix(strings.TrimSpace(value), "{") {
@@ -970,7 +1008,8 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
           <span class="tag" id="offlineCount">离线 0</span>
           <button class="danger small" onclick="deleteOffline()">一键删除离线主机</button>
           <label style="margin:0 0 0 12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="defaultRelay" onchange="toggleDefaultRelay(this.checked)"> 默认服务器中继</label>
-          <span class="sub" style="margin:0" id="defaultRelayHint">开启后，无法直连且未单独指定客户端中继的节点对将经服务器转发</span>
+          <label style="margin:0 0 0 12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="mutualRelay" onchange="toggleMutualRelay(this.checked)"> 相互中继</label>
+          <span class="sub" style="margin:0" id="mutualRelayHint">开启后，无法直连的节点自动经「延迟最小的空闲节点」中转，优先级高于服务器中继</span>
         </div>
         <div class="bar-actions hide" id="segFilterBar" style="margin:4px 0 8px"><span class="tag">当前只看网段：<b id="segFilterName"></b></span><button class="ghost small" onclick="clearSegmentFilter()">显示全部网段</button></div>
         <div class="table-wrap">
@@ -989,6 +1028,8 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
       </div>
       <div class="sub" style="margin-top:8px">提示：客户端按所属网段随机分配 IP，不同网段之间完全隔离。批量移动会保留 IP 后两段不变，只替换网段；目标地址被占用时会拒绝该节点并说明原因。租约不再永久：删除节点会立即释放 IP 并将其列入拒绝名单，节点离线超过 7 天也会被自动回收并清理。如需换 IP 请用「释放IP」，或「改IP」手动指定。彻底拒绝请先「禁用」。改 IP 会在客户端下一次心跳（约 10 秒）后生效。<br>
       「中继」列四种选择：<b>直连</b>＝强制直连，永久禁用中继（即使「默认服务器中继」开着也不会转发）；<b>跟随默认</b>＝交给全局兜底开关决定；<b>★ 服务器中继</b>＝由服务器转发；<b>某个节点</b>＝由该客户端转发。优先级：直连 &gt; 已选服务器/客户端中继 &gt; 跟随默认。直连恢复后自动优先直连。<br>
+      <b>相互中继</b>（全局开关，或在某台机器的「中继」弹窗里单独开启）：无法直连时，服务端根据各节点上报的实测 RTT，自动挑选一台「与目标延迟最小、且双方都能直连、且未开启不当中继」的空闲节点做中转，优先级高于「默认服务器中继」、低于手动指定中继。延迟数据取最近 12 秒内确认直连的链路，无有效延迟的节点对不会被撮合。<br>
+      <b>不当中继</b>（某台机器的「中继」弹窗里）：勾选后这台机器不会被选作别人的中转节点，但仍可被别人中转，两者互不影响。<br>
       服务器侧的转发授权每个数据包都重新检查，所以「取消中继 / 设为直连」对尚未升级的旧客户端也能<b>立即生效</b>；客户端侧还会收到中继配置版本号，下一次心跳（约 10 秒）清掉旧的中继学习缓存。</div>
     </div>
     <div id="viewSegments" class="hide">
@@ -1453,6 +1494,11 @@ function toggleDefaultRelay(on){
     if(d.error){alert(d.error);if($('defaultRelay'))$('defaultRelay').checked=!on;return}
   })
 }
+function toggleMutualRelay(on){
+  api('/api/admin/action',{action:'setmutualrelay',value:on?'1':'0'}).then(function(d){
+    if(d.error){alert(d.error);if($('mutualRelay'))$('mutualRelay').checked=!on;return}
+  })
+}
 function load(){
   var scrollY=window.scrollY||0;
   Promise.all([api('/api/admin/nodes'),api('/api/admin/leases'),api('/api/admin/segments')]).then(function(arr){
@@ -1481,6 +1527,7 @@ function load(){
         segment_id:l.segment_id||n.segment_id||'',segment:n.segment||'',
         hasNode:!!byId[l.id],online:n.online||false,banned:n.banned||false,
         platform:n.platform||'',version:n.version||'',observed:n.observed||'',relay:n.relay||'',
+        mutualRelay:!!n.mutual_relay,noRelay:!!n.no_relay,
         createdAt:n.created_at||l.created_at||'',lastSeen:n.last_seen||'',ageSec:n.age_sec||0
       });
     });
@@ -1488,7 +1535,8 @@ function load(){
     d.nodes.forEach(function(n){
       if(!leases.some(function(l){return l.id===n.id})){
         rows.push({id:n.id,name:n.name,ip:n.ip,segment_id:n.segment_id||'',segment:n.segment||'',hasNode:true,online:n.online,banned:n.banned,
-          platform:n.platform,version:n.version||'',observed:n.observed,relay:n.relay||'',createdAt:n.created_at,lastSeen:n.last_seen,ageSec:n.age_sec||0})
+          platform:n.platform,version:n.version||'',observed:n.observed,relay:n.relay||'',mutualRelay:!!n.mutual_relay,noRelay:!!n.no_relay,
+          createdAt:n.created_at,lastSeen:n.last_seen,ageSec:n.age_sec||0})
       }
     });
     $('cidr').textContent='共 '+(window._segments.length||1)+' 个网段（默认 '+sd.default_segment+'） · '+d.nodes.length+' 个节点 · '+rows.length+' 条租约';
@@ -1504,6 +1552,8 @@ function load(){
     window._serverRelayId=d.server_relay_id||'ffffffffffffffff';
     window._directRelayId=d.direct_relay_id||'0000000000000000';
     if($('defaultRelay'))$('defaultRelay').checked=!!d.default_server_relay;
+    if($('mutualRelay'))$('mutualRelay').checked=!!d.mutual_relay;
+    window._mutualRelay=!!d.mutual_relay;
     applySort(rows);
     window._rows=rows;window._cidr=d.cidr;window._allNodes=d.nodes||[];
     $('offlineCount').textContent='离线 '+rows.filter(function(n){return n.hasNode&&!n.online}).length;
@@ -1749,7 +1799,32 @@ function openRelayPicker(n,chosen){
     }
     opts.push({value:m.id,label:m.name+' ('+m.ip+')'})
   });
-  $('relayModalHint').textContent='已隐藏 '+hidden+' 台与该节点无法直连的机器，仅显示服务器中继、可直连节点、跟随默认与直连。';
+  $('relayModalHint').textContent='已隐藏 '+hidden+' 台与该节点无法直连的机器；下方两个开关与中继方式独立，可叠加使用。';
+  // 设备级相互中继 / 不当中继：布尔开关，与上面的单选互斥项独立。
+  var toggles=[
+    {act:'setnodemutualrelay',on:!!n.mutualRelay,labelOn:'✓ 相互中继（已开启）',labelOff:'相互中继（已关闭）— 别处无法直连它时经延迟最小的节点中转'},
+    {act:'setnorelay',on:!!n.noRelay,labelOn:'✓ 不当中继（已开启）',labelOff:'不当中继（已关闭）— 开启后本节点不给别人做中转，不影响别人为它中转'}
+  ];
+  toggles.forEach(function(t){
+    var b=document.createElement('button');
+    b.type='button';
+    b.className='relay-opt small'+(t.on?' sel':'');
+    b.textContent=t.labelOn||'';
+    if(!t.on)b.textContent=t.labelOff;
+    b.onclick=function(){
+      act(t.act,n.id,t.on?'0':'1');
+      // 就地更新开关外观，避免刷新弹窗打断操作
+      t.on=!t.on;
+      b.classList.toggle('sel',t.on);
+      b.textContent=t.on?t.labelOn:t.labelOff
+    };
+    box.appendChild(b)
+  });
+  var sep=document.createElement('div');
+  sep.className='sub';
+  sep.style.cssText='border-top:1px solid rgba(34,211,238,.18);margin:3px 0 1px;padding-top:5px';
+  sep.textContent='指定中继方式（下为单选）：';
+  box.appendChild(sep);
   opts.forEach(function(o){
     var b=document.createElement('button');
     b.type='button';
