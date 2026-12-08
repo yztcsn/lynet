@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 	"time"
+
+	"lynet/internal/proto"
 )
 
 // 相互中继：为开启该模式的节点挑选"与目标延迟最小、可直连、愿意当中继"的第三方。
@@ -44,6 +46,68 @@ func TestComputeMutualRelaysRespectsNoRelayAndManual(t *testing.T) {
 	out = s.computeMutualRelaysLocked()
 	if out["B"] != "R2" {
 		t.Fatalf("NoRelay 的 R1 应被跳过，选 R2, got %q", out["B"])
+	}
+}
+
+// tri-state：全局开关打开时，未设置的节点默认参与（胶囊点亮）；显式
+// 关闭的节点(MutualRelayOff)不参与；全局关闭时仅显式开启的节点参与。
+func TestEffectiveMutualRelayTriState(t *testing.T) {
+	unset := &nodeState{}
+	optIn := &nodeState{MutualRelay: true}
+	optOut := &nodeState{MutualRelayOff: true}
+
+	if !effectiveMutualRelay(true, unset) {
+		t.Fatal("全局开+未设置应参与（默认点亮）")
+	}
+	if effectiveMutualRelay(true, optOut) {
+		t.Fatal("全局开+显式关闭不应参与")
+	}
+	if effectiveMutualRelay(false, unset) {
+		t.Fatal("全局关+未设置不应参与")
+	}
+	if !effectiveMutualRelay(false, optIn) {
+		t.Fatal("全局关+显式开启应参与")
+	}
+}
+
+// 全局开时，显式关闭的节点不被撮合，其余节点（含未设置的）都被撮合。
+func TestComputeMutualRelaysGlobalWithOptOut(t *testing.T) {
+	now := time.Now().Unix()
+	s := &server{st: &state{
+		MutualRelay: true,
+		Nodes: map[string]*nodeState{
+			"B":  {ID: "B", LastSeen: now},
+			"C":  {ID: "C", LastSeen: now, MutualRelayOff: true}, // 显式关闭
+			"R1": {ID: "R1", LastSeen: now, Rtts: map[string]int64{"B": 20, "C": 10}},
+		},
+	}}
+	out := s.computeMutualRelaysLocked()
+	if out["B"] != "R1" {
+		t.Fatalf("全局开时未设置的 B 应被撮合, got %v", out)
+	}
+	if _, ok := out["C"]; ok {
+		t.Fatalf("显式关闭的 C 不应被撮合, got %v", out)
+	}
+}
+
+// 手动中继是"该节点自己走哪条路"的指令，不代表它不能给别人当路由：
+// 只要该节点没点"不当中继"(NoRelay)，仍可被撮合为别人的中转。
+func TestManualRelayNodeCanStillRelayOthers(t *testing.T) {
+	now := time.Now().Unix()
+	s := &server{st: &state{
+		MutualRelay: true,
+		Relays:      map[string]string{"DELL": proto.ServerRelayIDHex}, // DELL 自己手动选服务器中继
+		Nodes: map[string]*nodeState{
+			"DELL": {ID: "DELL", LastSeen: now, Rtts: map[string]int64{"B": 15}}, // DELL 到 B 有直连 RTT
+			"B":    {ID: "B", LastSeen: now},
+		},
+	}}
+	out := s.computeMutualRelaysLocked()
+	if out["B"] != "DELL" {
+		t.Fatalf("手动中继的 DELL 未点不当中继，仍应作为 B 的中转, got %v", out)
+	}
+	if _, ok := out["DELL"]; ok {
+		t.Fatalf("DELL 自己有手动中继，不应再生成相互中继路由, got %v", out)
 	}
 }
 
