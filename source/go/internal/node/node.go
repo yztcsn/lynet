@@ -33,7 +33,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "2.0.7"
+const Version = "2.0.8"
 
 const (
 	prflxTTL                 = 120 * time.Second
