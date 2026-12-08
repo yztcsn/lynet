@@ -24,6 +24,27 @@ func (s *server) relayPolicyLocked(targetID string, auto map[string]string) stri
 	return "跟随默认"
 }
 
+// effectiveMutualRelay reports whether a node participates in mutual relay,
+// combining the global switch with the per-node tri-state:
+//   - MutualRelayOff  → false (explicit per-device opt-out wins over global ON)
+//   - MutualRelay     → true  (explicit per-device opt-in wins over global OFF)
+//   - neither set     → follow the global switch
+//
+// This is what makes the global switch light up every device capsule by
+// default: with global ON an unset node is effectively ON.
+func effectiveMutualRelay(global bool, n *nodeState) bool {
+	if n == nil {
+		return global
+	}
+	if n.MutualRelayOff {
+		return false
+	}
+	if n.MutualRelay {
+		return true
+	}
+	return global
+}
+
 // linkRttMs returns the measured RTT (milliseconds) between two nodes. Either
 // direction's report is usable: a PONG proves a two-way direct path, so one
 // side's measurement is enough to know the pair can relay through each other.
@@ -47,9 +68,10 @@ func linkRttMs(aID, bID string, a, b *nodeState) int64 {
 // mutual relay, delivered via SyncResp.AutoRelays.
 //
 // Semantics:
-//   - Global switch (state.MutualRelay) enables it for every node; the per-node
-//     switch (nodeState.MutualRelay) enables it for a single target even when
-//     the global switch is off.
+//   - Global switch (state.MutualRelay) enables it for every node by default;
+//     a per-device opt-out (nodeState.MutualRelayOff) excludes a single node,
+//     and a per-device opt-in (nodeState.MutualRelay) includes one even when the
+//     global switch is off. See effectiveMutualRelay for the tri-state rules.
 //   - For each eligible target B, pick the third party R with the smallest
 //     measured RTT to B that is online, in the same segment, not banned and has
 //     not opted out with NoRelay. A proven direct RTT means R can reach B, so
@@ -70,7 +92,7 @@ func (s *server) computeMutualRelaysLocked() map[string]string {
 		if _, manual := s.st.Relays[targetID]; manual {
 			continue
 		}
-		if !s.st.MutualRelay && !target.MutualRelay {
+		if !effectiveMutualRelay(s.st.MutualRelay, target) {
 			continue
 		}
 		seg := segmentIDForNode(s, target)
