@@ -79,6 +79,30 @@ lynet's edge comes down to three things: **it punches through** (P2P direct), **
 
 ---
 
+## Web Admin Console Screenshots
+
+A self-hosted server includes a Web admin console (by default `http://SERVER_IP:19999`) for visual node management, relay policies, segment isolation, server migration and bulk client updates. The console reads/writes node metadata only and **cannot decrypt any traffic**. Click an image to enlarge.
+
+<table>
+<tr>
+<td align="center" width="50%"><b>Node Overview</b><br><a href="screenshots/console-nodes.png"><img src="screenshots/console-nodes.png" width="430" alt="Node overview"></a><br>Status · virtual IP · platform / version · public address · relay column</td>
+<td align="center" width="50%"><b>Relay Policy</b><br><a href="screenshots/console-relay.png"><img src="screenshots/console-relay.png" width="430" alt="Relay settings"></a><br>Direct / follow default / server relay / specific node + mutual-relay and no-relay switches</td>
+</tr>
+<tr>
+<td align="center"><b>Punch Matchmaking Log</b><br><a href="screenshots/console-punch.png"><img src="screenshots/console-punch.png" width="430" alt="Punch matchmaking log"></a><br>Hole-punching candidates and matchmaking steps in real time</td>
+<td align="center"><b>Segment Management</b><br><a href="screenshots/console-segments.png"><img src="screenshots/console-segments.png" width="430" alt="Segment management"></a><br>Create / rename / set default · custom segment ID 0–254</td>
+</tr>
+<tr>
+<td align="center"><b>Server Migration</b><br><a href="screenshots/console-migrate.png"><img src="screenshots/console-migrate.png" width="430" alt="Server migration"></a><br>Re-auth to push a new address · clients rebuild links automatically</td>
+<td align="center"><b>Bulk Client Update</b><br><a href="screenshots/console-update.png"><img src="screenshots/console-update.png" width="430" alt="Client update"></a><br>Upload package · select nodes · targeted rollout</td>
+</tr>
+<tr>
+<td align="center" colspan="2"><b>Secure Login</b><br><a href="screenshots/console-login.png"><img src="screenshots/console-login.png" width="430" alt="Secure login"></a><br>Local-only listener · create the admin account on first run · 24-hour session</td>
+</tr>
+</table>
+
+---
+
 ## 1. Quick Start: Self-Hosted Server Supported
 
 **The author's heartbeat server is used by default, ready out of the box.** You don't need to buy a server, file ICP filings, or open any inbound ports. The author's public heartbeat server only helps you and your peers **find each other** (route / address discovery); the actual data travels directly between your machines. For a fully private network, deploy your own server as described in section 3.
