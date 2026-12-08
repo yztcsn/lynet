@@ -33,7 +33,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "2.0.5"
+const Version = "2.0.7"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -1039,18 +1039,9 @@ func (n *Node) relayPolicyFor(id [8]byte) string {
 	if direct, _ := n.relayDirect.Load().(map[[8]byte]bool); direct != nil && direct[id] {
 		return "直连（拒绝中继）"
 	}
-	// Server-computed mutual relays are delivered independently of the local
-	// relay_enabled switch.
-	if auto, _ := n.autoRelayRoutes.Load().(map[[8]byte][8]byte); auto != nil {
-		if via, ok := auto[id]; ok && via != id && via != n.ID {
-			return "相互中继"
-		}
-	}
-	// Manual / learned / default-server relays are all gated by the local
-	// "relay_enabled" switch.
-	if n.Cfg != nil && !n.Cfg.RelayEnabled {
-		return "跟随默认"
-	}
+	// 手动/服务器中继是管理员在服务端明确下发的指令，优先级最高，且不受
+	// 本地 relay_enabled 开关限制（与相互中继同级）。必须与 relayFor 的
+	// 决策顺序保持一致，否则 lynet peers 会显示成"相互中继/跟随默认"。
 	if routes, _ := n.relayRoutes.Load().(map[[8]byte][8]byte); routes != nil {
 		if via, ok := routes[id]; ok && via != zero && via != id && via != n.ID {
 			if via == serverRelayID {
@@ -1058,6 +1049,18 @@ func (n *Node) relayPolicyFor(id [8]byte) string {
 			}
 			return "指定的中继设备"
 		}
+	}
+	// Server-computed mutual relays are delivered independently of the local
+	// relay_enabled switch.
+	if auto, _ := n.autoRelayRoutes.Load().(map[[8]byte][8]byte); auto != nil {
+		if via, ok := auto[id]; ok && via != id && via != n.ID {
+			return "相互中继"
+		}
+	}
+	// 本地 relay_enabled 总开关只约束"自动学习"与"默认服务器中继兜底"，
+	// 不再拦截服务端明确下发的手动/服务器/相互中继。
+	if n.Cfg != nil && !n.Cfg.RelayEnabled {
+		return "跟随默认"
 	}
 	n.relayViaMu.Lock()
 	route, ok := n.relayVia[id]
@@ -1123,6 +1126,14 @@ func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
 	if direct, _ := n.relayDirect.Load().(map[[8]byte]bool); direct != nil && direct[id] {
 		return zero, false
 	}
+	// 手动/服务器中继是管理员在服务端明确下发的指令，优先级最高，且不受
+	// 客户端本地 relay_enabled 总开关限制（与相互中继同级）。这样服务端
+	// 管理页显示"服务器中继"时，客户端一定按服务器中继转发，peers 也一致。
+	if routes, _ := n.relayRoutes.Load().(map[[8]byte][8]byte); routes != nil {
+		if via, ok := routes[id]; ok && via != id && via != n.ID {
+			return via, true
+		}
+	}
 	// 服务端明确下发的相互中继路由：管理员在 Web 端勾选即生效，不受客户端
 	// 本地 relay_enabled 总开关限制（总开关只约束兜底/学习类中继）。
 	if auto, _ := n.autoRelayRoutes.Load().(map[[8]byte][8]byte); auto != nil {
@@ -1130,15 +1141,10 @@ func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
 			return via, true
 		}
 	}
-	// v2.0.0：中继总开关默认关闭（纯 P2P）。只有配置 "relay_enabled": true
-	// 才允许手动中继、服务端中继和学习到的反向路由。相互中继（上行）不受此限。
+	// v2.0.0：中继总开关默认关闭（纯 P2P）。它只约束"自动学习"与"默认
+	// 服务器中继兜底"；服务端明确下发的手动/服务器/相互中继均不受此限。
 	if n.Cfg != nil && !n.Cfg.RelayEnabled {
 		return zero, false
-	}
-	if routes, _ := n.relayRoutes.Load().(map[[8]byte][8]byte); routes != nil {
-		if via, ok := routes[id]; ok && via != id && via != n.ID {
-			return via, true
-		}
 	}
 	n.relayViaMu.Lock()
 	route, ok := n.relayVia[id]
