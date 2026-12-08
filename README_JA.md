@@ -80,6 +80,30 @@ lynet の強みは 3 点に集約されます：**穴を開ける**（P2P ダイ
 
 ---
 
+## Web 管理コンソールのスクリーンショット
+
+自前サーバーには Web 管理コンソール（既定 `http://サーバーIP:19999`）が付属し、ノード管理、リレー戦略、セグメント分離、サーバー移行、クライアント一括更新を可视的に行えます。コンソールはノードのメタデータのみを読み書きし、**トラフィックを復号することはできません**。画像をクリックすると拡大します。
+
+<table>
+<tr>
+<td align="center" width="50%"><b>ノード一覧</b><br><a href="screenshots/console-nodes.png"><img src="screenshots/console-nodes.png" width="430" alt="ノード一覧"></a><br>状態 · 仮想 IP · プラットフォーム / バージョン · グローバルアドレス · リレー列</td>
+<td align="center" width="50%"><b>リレー戦略</b><br><a href="screenshots/console-relay.png"><img src="screenshots/console-relay.png" width="430" alt="リレー設定"></a><br>直接 / 既定に従う / サーバーリレー / 指定ノード + 相互リレー・リレーしない</td>
+</tr>
+<tr>
+<td align="center"><b>双方向マッチングログ</b><br><a href="screenshots/console-punch.png"><img src="screenshots/console-punch.png" width="430" alt="双方向マッチングログ"></a><br>パンチング候補と突き合わせ過程をリアルタイム表示</td>
+<td align="center"><b>セグメント管理</b><br><a href="screenshots/console-segments.png"><img src="screenshots/console-segments.png" width="430" alt="セグメント管理"></a><br>作成 / 改名 / 既定設定 · セグメント番号 0–254</td>
+</tr>
+<tr>
+<td align="center"><b>サーバー移行</b><br><a href="screenshots/console-migrate.png"><img src="screenshots/console-migrate.png" width="430" alt="サーバー移行"></a><br>再認証後に新アドレスを配信 · クライアントが自動再接続</td>
+<td align="center"><b>クライアント一括更新</b><br><a href="screenshots/console-update.png"><img src="screenshots/console-update.png" width="430" alt="クライアント更新"></a><br>パッケージをアップロード · ノード選択 · 対象配信</td>
+</tr>
+<tr>
+<td align="center" colspan="2"><b>セキュアログイン</b><br><a href="screenshots/console-login.png"><img src="screenshots/console-login.png" width="430" alt="セキュアログイン"></a><br>ローカルリッスン · 初回に管理者アカウント作成 · セッション有効期限 24 時間</td>
+</tr>
+</table>
+
+---
+
 ## 1. クイックスタート：サーバーの自前デプロイに対応
 
 **デフォルトでは作者のハートビートサーバーを使用し、インストールするだけですぐ利用できます。** サーバーの購入も、届出も、着信ポートの開放も不要です。作者の公開ハートビートサーバーは、あなたとチームメイトが**互いを見つけ合う**こと（ルート情報の取得 / アドレス交換）のみを担い、実際のデータはあなたのマシン間を直接流れます。完全にプライベートなネットワークが必要な場合は、第 3 節に従ってサーバーを自前デプロイできます。
