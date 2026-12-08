@@ -272,6 +272,15 @@ func (s *server) adminMux() http.Handler {
 			writeJSON(w, map[string]any{"ok": true, "released": n})
 			return
 		}
+		if req.Action == "batchrelay" {
+			n, err := s.adminBatchRelay(req.IDs, req.Value)
+			if err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true, "changed": n})
+			return
+		}
 		if err := s.adminAction(req.Action, req.ID, req.Value); err != nil {
 			writeJSON(w, map[string]any{"error": err.Error()})
 			return
@@ -335,8 +344,12 @@ type adminNode struct {
 	// 管理页用它从可选中继里隐藏与该节点无法直连的机器。
 	Unconnected []string `json:"unconnected,omitempty"`
 	Relay       string   `json:"relay,omitempty"` // relay node ID (hex), empty when direct-only
-	// MutualRelay opts this node into latency-aware mutual relay (per-device switch).
-	MutualRelay bool `json:"mutual_relay,omitempty"`
+	// MutualRelay is the EFFECTIVE mutual-relay state for display: true when
+	// the node actually participates (global switch on unless explicitly
+	// opted out, or explicitly opted in). MutualRelayOff is the raw per-device
+	// opt-out flag, so the UI can tell an explicit "off" from "follow global".
+	MutualRelay    bool `json:"mutual_relay,omitempty"`
+	MutualRelayOff bool `json:"mutual_relay_off,omitempty"`
 	// NoRelay forbids this node from relaying for others.
 	NoRelay   bool   `json:"no_relay,omitempty"`
 	LastSeen  string `json:"last_seen"`
@@ -455,7 +468,8 @@ func (s *server) adminNodes() map[string]any {
 		an := adminNode{
 			ID: id, Name: n.Name, IP: n.IP, Platform: n.Platform, Version: n.Version, Banned: n.Banned,
 			Observed: n.Observed, Online: nodeOnline(n, now), Relay: s.st.Relays[id],
-			SegmentID: segmentIDForNode(s, n), MutualRelay: n.MutualRelay, NoRelay: n.NoRelay,
+			SegmentID: segmentIDForNode(s, n), MutualRelay: effectiveMutualRelay(s.st.MutualRelay, n),
+			MutualRelayOff: n.MutualRelayOff, NoRelay: n.NoRelay,
 		}
 		for peer, ts := range s.wantPunch[id] {
 			if now-ts <= 40 {
@@ -557,6 +571,107 @@ func (s *server) adminReleaseLeases(ids []string) (int, error) {
 		s.save()
 	}
 	return released, nil
+}
+
+// adminBatchRelay 批量修改选中节点的中继策略。
+// spec 为 JSON：{"op":"setrelay|clearrelay|setnodemutualrelay|setnorelay|resetall","value":"..."}
+// 一次加锁、一次 bump epoch、一次落盘；单个节点失败不影响其余节点。
+func (s *server) adminBatchRelay(ids []string, spec string) (int, error) {
+	if len(ids) == 0 {
+		return 0, fmt.Errorf("未选择任何节点")
+	}
+	var req struct {
+		Op    string `json:"op"`
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(spec), &req); err != nil {
+		return 0, fmt.Errorf("批量中继参数错误")
+	}
+	switch req.Op {
+	case "setrelay", "clearrelay", "setnodemutualrelay", "setnorelay", "resetall":
+	default:
+		return 0, fmt.Errorf("未知的批量中继操作")
+	}
+	s.mu.Lock()
+	changed := 0
+	var firstErr error
+	for _, id := range ids {
+		ns := s.st.Nodes[id]
+		if ns == nil {
+			continue
+		}
+		switch req.Op {
+		case "setrelay":
+			relay := strings.TrimSpace(req.Value)
+			if err := s.validateRelayLocked(id, relay); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if s.st.Relays == nil {
+				s.st.Relays = map[string]string{}
+			}
+			s.st.Relays[id] = relay
+		case "clearrelay":
+			if _, ok := s.st.Relays[id]; !ok {
+				continue
+			}
+			delete(s.st.Relays, id)
+		case "setnodemutualrelay":
+			wantOn := req.Value == "1"
+			if wantOn {
+				if ns.MutualRelay && !ns.MutualRelayOff {
+					continue
+				}
+				ns.MutualRelay = true
+				ns.MutualRelayOff = false
+			} else {
+				if !ns.MutualRelay && ns.MutualRelayOff {
+					continue
+				}
+				ns.MutualRelay = false
+				ns.MutualRelayOff = true
+			}
+		case "setnorelay":
+			want := req.Value == "1"
+			if ns.NoRelay == want {
+				continue
+			}
+			ns.NoRelay = want
+		case "resetall":
+			dirty := false
+			if _, ok := s.st.Relays[id]; ok {
+				delete(s.st.Relays, id)
+				dirty = true
+			}
+			if ns.MutualRelay || ns.MutualRelayOff {
+				ns.MutualRelay = false
+				ns.MutualRelayOff = false
+				dirty = true
+			}
+			if ns.NoRelay {
+				ns.NoRelay = false
+				dirty = true
+			}
+			if !dirty {
+				continue
+			}
+		}
+		changed++
+	}
+	if changed > 0 {
+		s.bumpRelayEpochLocked()
+	}
+	s.mu.Unlock()
+	if changed > 0 {
+		s.save()
+	}
+	if changed == 0 && firstErr != nil {
+		return 0, firstErr
+	}
+	s.lg.Printf("管理端：批量修改 %d 台节点的中继策略（%s）", changed, req.Op)
+	return changed, nil
 }
 
 // adminDeleteOffline 删除所有离线节点并释放其租约，返回删除数量。
@@ -758,17 +873,29 @@ func (s *server) applyActionLocked(action, id, value string) error {
 		s.bumpRelayEpochLocked()
 		s.lg.Printf("管理端：全局相互中继 = %v", s.st.MutualRelay)
 	case "setnodemutualrelay":
-		// 设备级相互中继：仅为该节点开启。
+		// 设备级相互中继 tri-state：开=显式开启(覆盖全局关)，关=显式关闭
+		// (覆盖全局开)。点击胶囊传的是"当前有效状态的取反"，所以显式
+		// 关要写 MutualRelayOff，而不是简单清 MutualRelay——否则全局开时
+		// 又会被跟着点亮。
 		if ns == nil {
 			return fmt.Errorf("节点不存在")
 		}
-		want := value == "1"
-		if ns.MutualRelay == want {
-			break
+		wantOn := value == "1"
+		if wantOn {
+			if ns.MutualRelay && !ns.MutualRelayOff {
+				break
+			}
+			ns.MutualRelay = true
+			ns.MutualRelayOff = false
+		} else {
+			if !ns.MutualRelay && ns.MutualRelayOff {
+				break
+			}
+			ns.MutualRelay = false
+			ns.MutualRelayOff = true
 		}
-		ns.MutualRelay = want
 		s.bumpRelayEpochLocked()
-		s.lg.Printf("管理端：节点 %s (%s) 的相互中继 = %v", ns.Name, id, ns.MutualRelay)
+		s.lg.Printf("管理端：节点 %s (%s) 的相互中继显式设为 %v", ns.Name, id, wantOn)
 	case "setnorelay":
 		// 不当中继：禁止该节点为别人转发，不影响别人为它转发。
 		if ns == nil {
@@ -930,6 +1057,22 @@ table.node-table th:last-child,table.node-table td:last-child{
   background:linear-gradient(180deg,rgba(11,20,34,.99),rgba(7,13,25,.99));
   box-shadow:-1px 0 0 rgba(34,211,238,.28)}
 table.node-table thead th:last-child{z-index:3;background:#0b1622}
+/* 节点表：加宽中继列以并行显示中继方式+独立开关，收窄并压缩末尾操作列，
+   整体字号略缩小以在一屏内放下更多节点。 */
+table.node-table{font-size:11px}
+table.node-table th,table.node-table td{padding:4px 6px}
+table.node-table .op-col,table.node-table td:last-child{width:132px;min-width:132px}
+table.node-table td:last-child .actions{gap:3px;flex-wrap:wrap}
+table.node-table td:last-child button.small{padding:2px 5px;font-size:10px}
+table.node-table .relay-col,table.node-table td.relay-cell{width:250px;min-width:250px;white-space:normal}
+table.node-table .relay-pick{max-width:118px;font-size:10px}
+/* 中继列：中继方式按钮 + 相互中继/不当中继两个独立开关胶囊，横向并列 */
+.relay-flags{display:inline-flex;gap:3px;vertical-align:middle;margin-left:4px}
+.relay-flags .rf{font-size:9px;line-height:1.3;padding:1px 4px;border-radius:3px;white-space:nowrap;cursor:pointer;border:1px solid transparent}
+.relay-flags .rf.mut-on{color:#22e3a3;border-color:rgba(34,227,163,.45);background:rgba(34,227,163,.12)}
+.relay-flags .rf.mut-off{color:#5c8199;border-color:rgba(92,129,153,.3);background:rgba(92,129,153,.08)}
+.relay-flags .rf.no-on{color:#ff8fa3;border-color:rgba(255,77,109,.45);background:rgba(255,77,109,.12)}
+.relay-flags .rf.no-off{color:#5c8199;border-color:rgba(92,129,153,.3);background:rgba(92,129,153,.08)}
 /* Center the account setup / login / migration re-auth cards. */
 #setup,#login,#mgLock{max-width:420px;margin-left:auto;margin-right:auto;margin-top:48px}
 /* Auth screens: center the card in the viewport, pin footer text/links to the bottom. */
@@ -1003,18 +1146,19 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
           <button class="danger small" onclick="releaseSelected()">批量释放选中 IP</button>
           <select id="moveSegSel" title="批量迁移的目标网段" style="margin-left:6px"></select>
           <button class="small" onclick="moveSelected()">批量移动网段</button>
+          <button class="small" onclick="openBatchRelay()" title="对勾选的一批节点统一设置中继策略">批量设置中继</button>
           <button class="danger small" onclick="deleteSelected()">删除选中客户端</button>
           <label style="margin:0 0 0 6px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="offlineOnly" onchange="renderRows()"> 只看离线</label>
           <span class="tag" id="offlineCount">离线 0</span>
           <button class="danger small" onclick="deleteOffline()">一键删除离线主机</button>
           <label style="margin:0 0 0 12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="defaultRelay" onchange="toggleDefaultRelay(this.checked)"> 默认服务器中继</label>
           <label style="margin:0 0 0 12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="mutualRelay" onchange="toggleMutualRelay(this.checked)"> 相互中继</label>
-          <span class="sub" style="margin:0" id="mutualRelayHint">开启后，无法直连的节点自动经「延迟最小的空闲节点」中转，优先级高于服务器中继</span>
+          <span class="sub" style="margin:0" id="mutualRelayHint">开启后，无法直连的节点自动经「延迟最小的空闲节点」中转，优先级高于「默认服务器中继」兜底、低于手动指定中继</span>
         </div>
         <div class="bar-actions hide" id="segFilterBar" style="margin:4px 0 8px"><span class="tag">当前只看网段：<b id="segFilterName"></b></span><button class="ghost small" onclick="clearSegmentFilter()">显示全部网段</button></div>
         <div class="table-wrap">
         <table class="node-table">
-          <thead><tr><th style="width:36px"></th><th class="sortable" onclick="sortBy('status')" title="点击按状态排序">状态<span class="arrow" id="arrowStatus"></span></th><th class="sortable" onclick="sortBy('name')" title="点击按名称排序">名称<span class="arrow" id="arrowName"></span></th><th class="sortable" onclick="sortBy('ip')" title="点击按虚拟 IP 排序">虚拟 IP<span class="arrow" id="arrowIp"></span></th><th class="sortable" onclick="sortBy('segment')" title="点击按网段排序">网段<span class="arrow" id="arrowSegment"></span></th><th class="sortable" onclick="sortBy('platform')" title="点击按平台排序">平台<span class="arrow" id="arrowPlatform"></span></th><th class="sortable" onclick="sortBy('version')" title="点击按版本排序">版本<span class="arrow" id="arrowVersion"></span></th><th class="sortable" onclick="sortBy('observed')" title="点击按公网地址排序">公网地址<span class="arrow" id="arrowObserved"></span></th><th class="sortable" onclick="sortBy('createdAt')" title="点击按加入时间排序">加入时间<span class="arrow" id="arrowCreatedAt"></span></th><th class="sortable" onclick="sortBy('lastSeen')" title="点击按最近在线排序">最近在线<span class="arrow" id="arrowLastSeen"></span></th><th class="sortable" onclick="sortBy('relay')" title="点击按中继配置排序">中继<span class="arrow" id="arrowRelay"></span></th><th style="width:240px">操作</th></tr></thead>
+          <thead><tr><th style="width:36px"></th><th class="sortable" onclick="sortBy('status')" title="点击按状态排序">状态<span class="arrow" id="arrowStatus"></span></th><th class="sortable" onclick="sortBy('name')" title="点击按名称排序">名称<span class="arrow" id="arrowName"></span></th><th class="sortable" onclick="sortBy('ip')" title="点击按虚拟 IP 排序">虚拟 IP<span class="arrow" id="arrowIp"></span></th><th class="sortable" onclick="sortBy('segment')" title="点击按网段排序">网段<span class="arrow" id="arrowSegment"></span></th><th class="sortable" onclick="sortBy('platform')" title="点击按平台排序">平台<span class="arrow" id="arrowPlatform"></span></th><th class="sortable" onclick="sortBy('version')" title="点击按版本排序">版本<span class="arrow" id="arrowVersion"></span></th><th class="sortable" onclick="sortBy('observed')" title="点击按公网地址排序">公网地址<span class="arrow" id="arrowObserved"></span></th><th class="sortable" onclick="sortBy('createdAt')" title="点击按加入时间排序">加入时间<span class="arrow" id="arrowCreatedAt"></span></th><th class="sortable" onclick="sortBy('lastSeen')" title="点击按最近在线排序">最近在线<span class="arrow" id="arrowLastSeen"></span></th><th class="sortable relay-col" onclick="sortBy('relay')" title="点击按中继配置排序">中继<span class="arrow" id="arrowRelay"></span></th><th class="op-col">操作</th></tr></thead>
           <tbody id="tb"></tbody>
         </table>
         </div>
@@ -1497,6 +1641,8 @@ function toggleDefaultRelay(on){
 function toggleMutualRelay(on){
   api('/api/admin/action',{action:'setmutualrelay',value:on?'1':'0'}).then(function(d){
     if(d.error){alert(d.error);if($('mutualRelay'))$('mutualRelay').checked=!on;return}
+    // 全局开关改变每个节点的有效相互中继状态，刷新列表让胶囊立即点亮/熄灭。
+    load()
   })
 }
 function load(){
@@ -1603,7 +1749,22 @@ function renderRows(){
         pick.title=relayLabel(n,chosen);
         pick.textContent=relayLabel(n,chosen)+' ▾';
         pick.onclick=function(){openRelayPicker(n,chosen)};
-        relayCell.appendChild(pick)
+        relayCell.appendChild(pick);
+        // 相互中继 / 不当中继两个独立开关并行显示，点击即可切换
+        var flags=document.createElement('span');
+        flags.className='relay-flags';
+        var mut=document.createElement('span');
+        mut.className='rf '+(n.mutualRelay?'mut-on':'mut-off');
+        mut.textContent='相互'+(n.mutualRelay?'✓':'✗');
+        mut.title='相互中继（点击切换）：'+(n.mutualRelay?'已开启':'已关闭');
+        mut.onclick=function(){act('setnodemutualrelay',n.id,n.mutualRelay?'0':'1')};
+        var nr=document.createElement('span');
+        nr.className='rf '+(n.noRelay?'no-on':'no-off');
+        nr.textContent='不当中继'+(n.noRelay?'✓':'✗');
+        nr.title='不当中继（点击切换）：'+(n.noRelay?'已开启':'已关闭');
+        nr.onclick=function(){act('setnorelay',n.id,n.noRelay?'0':'1')};
+        flags.appendChild(mut);flags.appendChild(nr);
+        relayCell.appendChild(flags)
       }else{relayCell.textContent='-'}
       var nameCell=tr.querySelector('.name-cell'),ipCell=tr.querySelector('.ip-cell');
       if(n.hasNode){
@@ -1760,6 +1921,41 @@ function deleteOffline(){
     if(d.error){alert(d.error);return}
     alert('已清理 '+d.removed+' 台离线主机');load()
   })
+}
+function openBatchRelay(){
+  var ids=selectedIds();
+  if(!ids.length){alert('请先勾选要设置的客户端（表格左侧复选框）');return}
+  var modal=$('relayModal');if(!modal)return;
+  $('relayModalTitle').textContent='批量设置中继策略（已选 '+ids.length+' 台）';
+  $('relayModalHint').textContent='对选中的 '+ids.length+' 台节点统一应用以下策略；相互中继与不当中继是两个独立开关，可与中继方式叠加。';
+  var box=$('relayOptions');box.innerHTML='';
+  var schemes=[
+    {op:'setrelay',value:'__direct__',label:'直连（禁用中继）',sub:'强制直连，永久禁用一切中继'},
+    {op:'clearrelay',value:'',label:'跟随默认',sub:'移除单独设置，交给全局兜底开关决定'},
+    {op:'setrelay',value:'__server__',label:'★ 服务器中继',sub:'统一由本机服务器转发'},
+    {op:'setnodemutualrelay',value:'1',label:'开启相互中继',sub:'无法直连时经延迟最小的空闲节点中转'},
+    {op:'setnodemutualrelay',value:'0',label:'关闭相互中继',sub:'取消上述自动中转'},
+    {op:'setnorelay',value:'1',label:'开启不当中继',sub:'这些节点不再为别的节点做中转'},
+    {op:'setnorelay',value:'0',label:'关闭不当中继',sub:'恢复可为别的节点做中转'},
+    {op:'resetall',value:'',label:'重置全部中继设置',sub:'跟随默认 + 关闭相互中继 + 关闭不当中继'}
+  ];
+  var directId=window._directRelayId||'0000000000000000';
+  var srvId=window._serverRelayId||'ffffffffffffffff';
+  schemes.forEach(function(sc){
+    var b=document.createElement('button');
+    b.type='button';b.className='relay-opt small';
+    b.innerHTML='<b style="color:#7df9ff">'+esc(sc.label)+'</b><br><span class="sub" style="margin:2px 0 0">'+esc(sc.sub)+'</span>';
+    b.onclick=function(){
+      var v=sc.value==='__direct__'?directId:(sc.value==='__server__'?srvId:sc.value);
+      closeRelayPicker();
+      api('/api/admin/action',{action:'batchrelay',ids:ids,value:JSON.stringify({op:sc.op,value:v})}).then(function(d){
+        if(d.error){alert(d.error);return}
+        alert('已更新 '+d.changed+' 台节点的中继策略');load()
+      })
+    };
+    box.appendChild(b)
+  });
+  modal.classList.remove('hide')
 }
 function relayLabel(n,chosen){
   var directId=window._directRelayId||'0000000000000000';
