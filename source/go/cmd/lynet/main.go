@@ -187,7 +187,7 @@ func initConfig(path string, kv map[string]string) error {
 	c.Name = kv["name"]
 	c.Mode = "tun"
 	c.Iface = kv["iface"]
-	c.MTU = 1380
+	c.MTU = 1400
 	c.FastMode = true
 	c.RawMode = true
 	c.AggressivePunch = true
