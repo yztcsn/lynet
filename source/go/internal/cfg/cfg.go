@@ -146,7 +146,7 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	if c.MTU == 0 {
-		c.MTU = 1380
+		c.MTU = 1400
 	}
 	// 默认不限速；没有 fast_mode 字段的旧配置默认启用高速模式。
 	var raw map[string]json.RawMessage
