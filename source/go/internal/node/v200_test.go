@@ -5,25 +5,28 @@ import (
 	"testing"
 
 	"lynet/internal/cfg"
+	"lynet/internal/proto"
 )
 
-// v2.0.0：中继默认关闭，纯 P2P；显式开启后才允许中继路由。
+// v2.0.0：无服务端明确指令时默认纯 P2P（学习路由/兜底受 relay_enabled 约束）；
+// 服务端明确下发的手动中继是管理员指令，即使 relay_enabled=false 也生效。
 func TestRelayDisabledByDefaultV200(t *testing.T) {
 	var self, target, relay [8]byte
 	self[0], target[0], relay[0] = 1, 2, 3
 	n := &Node{ID: self, Cfg: &cfg.Config{Name: "self"}, peers: map[[8]byte]*Peer{}}
 	n.peers[target] = &Peer{ID: target, online: true}
 	n.peers[relay] = &Peer{ID: relay, online: true}
-	n.applyRelayRoutes(map[string]string{hexID(2): hexID(3)})
-	n.defaultServerRelay.Store(true)
 
+	// 只有默认兜底、没有服务端明确指令时：relay_enabled=false 保持纯 P2P。
+	n.defaultServerRelay.Store(true)
 	if _, ok := n.relayFor(target); ok {
-		t.Fatal("relay_enabled 默认 false 时不应走客户端中继")
+		t.Fatal("relay_enabled=false 且无明确指令时不应走兜底中继")
 	}
 
-	n.Cfg.RelayEnabled = true
+	// 服务端下发的手动中继是指令：不受本地开关限制。
+	n.applyRelayRoutes(map[string]string{hexID(2): hexID(3)})
 	if via, ok := n.relayFor(target); !ok || via != relay {
-		t.Fatalf("开启中继后应走 %x, got %x ok=%v", relay, via, ok)
+		t.Fatalf("手动中继应生效, got %x ok=%v", via, ok)
 	}
 }
 
@@ -71,22 +74,61 @@ func TestMTUProbeToggleV200(t *testing.T) {
 	}
 }
 
-// 相互中继：服务端明确下发的路由即使 relay_enabled=false 也应生效，
-// 且优先级高于手动中继/学习路由/服务器中继。
+// 相互中继：服务端明确下发的路由即使 relay_enabled=false 也应生效。
 func TestAutoRelayWorksWithoutLocalSwitch(t *testing.T) {
-	var self, target, auto, manual [8]byte
-	self[0], target[0], auto[0], manual[0] = 1, 2, 3, 4
+	var self, target, auto [8]byte
+	self[0], target[0], auto[0] = 1, 2, 3
 	n := &Node{ID: self, Cfg: &cfg.Config{Name: "self", RelayEnabled: false}, peers: map[[8]byte]*Peer{}}
 	n.peers[target] = &Peer{ID: target, online: true}
 	n.peers[auto] = &Peer{ID: auto, online: true}
-	n.peers[manual] = &Peer{ID: manual, online: true}
-	// 手动中继存在但本地开关关闭 -> 不生效
-	n.applyRelayRoutes(map[string]string{hexID(2): hexID(4)})
 	n.defaultServerRelay.Store(true)
 	// 相互中继下发
 	n.applyAutoRelayRoutes(map[string]string{hexID(2): hexID(3)})
 
 	if via, ok := n.relayFor(target); !ok || via != auto {
-		t.Fatalf("相互中继应优先生效并忽略 relay_enabled=false, got %x ok=%v", via, ok)
+		t.Fatalf("相互中继应生效并忽略 relay_enabled=false, got %x ok=%v", via, ok)
+	}
+}
+
+// 方案 A：手动/服务器中继优先级高于相互中继，且不受 relay_enabled 限制。
+// lynet peers 的策略列必须与之一致（服务器中继，而非相互中继/跟随默认）。
+func TestManualRelayWinsOverAuto(t *testing.T) {
+	var self, target, auto, manual [8]byte
+	self[0], target[0], auto[0], manual[0] = 1, 2, 3, 4
+	newNode := func(relayEnabled bool) *Node {
+		n := &Node{ID: self, Cfg: &cfg.Config{Name: "self", RelayEnabled: relayEnabled}, peers: map[[8]byte]*Peer{}}
+		n.peers[target] = &Peer{ID: target, online: true}
+		n.peers[auto] = &Peer{ID: auto, online: true}
+		n.peers[manual] = &Peer{ID: manual, online: true}
+		n.applyRelayRoutes(map[string]string{hexID(2): hexID(4)})
+		n.applyAutoRelayRoutes(map[string]string{hexID(2): hexID(3)})
+		return n
+	}
+	for _, enabled := range []bool{true, false} {
+		n := newNode(enabled)
+		if via, ok := n.relayFor(target); !ok || via != manual {
+			t.Fatalf("relay_enabled=%v: 手动中继应压过相互中继, got %x ok=%v", enabled, via, ok)
+		}
+		if got := n.relayPolicyFor(target); got != "指定的中继设备" {
+			t.Fatalf("relay_enabled=%v: 策略应为指定的中继设备, got %q", enabled, got)
+		}
+	}
+}
+
+// 方案 A：手动"服务器中继"同样压过相互中继，peers 显示"服务器中继"。
+func TestManualServerRelayWinsOverAuto(t *testing.T) {
+	var self, target, auto [8]byte
+	self[0], target[0], auto[0] = 1, 2, 3
+	n := &Node{ID: self, Cfg: &cfg.Config{Name: "self", RelayEnabled: false}, peers: map[[8]byte]*Peer{}}
+	n.peers[target] = &Peer{ID: target, online: true}
+	n.peers[auto] = &Peer{ID: auto, online: true}
+	n.applyRelayRoutes(map[string]string{hexID(2): proto.ServerRelayIDHex})
+	n.applyAutoRelayRoutes(map[string]string{hexID(2): hexID(3)})
+
+	if via, ok := n.relayFor(target); !ok || via != serverRelayID {
+		t.Fatalf("服务器中继应压过相互中继, got %x ok=%v", via, ok)
+	}
+	if got := n.relayPolicyFor(target); got != "服务器中继" {
+		t.Fatalf("策略应为服务器中继, got %q", got)
 	}
 }
