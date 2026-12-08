@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- |
 | Links | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 What's new in v2.0.5: targeted client updates + NAT traversal engine + relay fallback + multi-server & multi-segment
+> ## 🆕 What's new in v2.0.7: targeted client updates + NAT traversal engine + relay fallback + multi-server & multi-segment
 >
 > - **Admin UI**: wider client-update panel with name/IP search; relay picker now hides machines that cannot connect directly, keeping only server relay, directly reachable peers, follow-default and direct.
 >
@@ -25,7 +25,7 @@
 > - **Process watchdog**: Windows one-click package uses a "startup + every 5 minutes" dual trigger with `IgnoreNew`, recovering from a crash in at most 5 minutes; Linux systemd keeps `Restart=always`.
 > - **Bidirectional matchmaking**: both sides punch simultaneously, ICE-style prflx endpoint feedback, ±64 port prediction, IPv6 auxiliary channel; the Web admin "matchmaking log" shows how each pair connected.
 >
-> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v2.0.5.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v2.0.5)。
+> Download: `client/` (Windows Go-headless, Linux), `installers/` (one-click packages), `lynet-android-v2.0.7.apk` (signed). See the [Release notes](https://github.com/yztcsn/lynet/releases/tag/v2.0.7)。
 
 lynet is a **direct-first virtual LAN** tool. It uses a TUN virtual adapter to place machines in one subnet (`10.88.0.0/16`), and peers prefer direct UDP connections. When direct fails, a client or server relay can be selected in the admin page; end-to-end encryption always applies.
 
