@@ -14,19 +14,19 @@
 | --- | --- | --- | --- | --- | --- |
 | Liens | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 Dernière version v2.0.7 : perçage NAT + relais + serveurs et segments multiples
+> ## 🆕 Dernière version v2.0.8 : perçage NAT + relais + serveurs et segments multiples
 >
 > - **Interface admin** : panneau de mise à jour élargi avec recherche par nom/IP ; le choix du relais masque les machines injoignables en direct.
 >
 > - **Mise à jour ciblée des clients** : l'onglet « Mise à jour des clients » téléverse les paquets Windows / Linux et calcule le SHA256, puis envoie la mise à jour uniquement aux nœuds sélectionnés.
 >
 > - **Quatre modes de connexion** : direct par défaut ; en cas d'échec, choisissez un « relais client » (n'importe quel nœud en ligne) ou le « ★ Relais serveur » (le serveur transmet les enveloppes sans les déchiffrer), ou activez l'interrupteur global « Relais serveur par défaut ». Priorité : direct > relais client explicite > relais serveur explicite > interrupteur par défaut.
-> - **Arrêt immédiat** : dès que « Direct » est sélectionné, le serveur rejette immédiatement les paquets de relais résiduels — sans attendre un heartbeat ni l'expiration d'un cache (logique serveur v2.0.7/v2.0.7).
+> - **Arrêt immédiat** : dès que « Direct » est sélectionné, le serveur rejette immédiatement les paquets de relais résiduels — sans attendre un heartbeat ni l'expiration d'un cache (logique serveur v2.0.8/v2.0.8).
 > - **Administration** : colonne « Date d'adhésion » triable à trois états, trois derniers nœuds en rouge / vert / bleu, menu de relais avec option serveur et interrupteur par défaut.
 > - **Surveillance du processus** : le package Windows utilise « au démarrage + toutes les 5 minutes » avec `IgnoreNew`, récupération en 5 minutes ; Linux systemd `Restart=always`.
 > - **Appariement bidirectionnel** : les deux côtés percent en même temps, extrémités prflx de type ICE, prédiction ±64, canal IPv6 ; le « journal d'appariement » montre le chemin de chaque paire.
 >
-> Téléchargements : `client/` (Windows Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v2.0.7.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v2.0.7).
+> Téléchargements : `client/` (Windows Go-headless, Linux), `installers/` (packages en un clic), `lynet-android-v2.0.8.apk` (signé). Voir les [notes de version](https://github.com/yztcsn/lynet/releases/tag/v2.0.8).
 
 lynet est un outil de **réseau local virtuel inter-sites avec priorité au direct**. Il utilise une carte TUN pour placer des machines dispersées dans un même sous-réseau (`10.88.0.0/16`) ; les nœuds privilégient les connexions UDP directes. En cas d'échec, un relais client ou serveur peut être choisi dans l'administration ; le chiffrement de bout en bout s'applique toujours.
 
