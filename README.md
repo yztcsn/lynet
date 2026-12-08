@@ -79,6 +79,30 @@ lynet 的竞争力集中在三处：**打得通**（P2P 直连）、**兜得住*
 
 ---
 
+## 管理控制台截图
+
+自建服务端自带 Web 管理后台（默认 `http://服务器IP:19999`），可视化完成节点运维、中继策略、网段隔离、服务器迁移与客户端批量更新。管理端只读写节点元数据，**无法解密任何业务流量**。点击图片可放大查看。
+
+<table>
+<tr>
+<td align="center" width="50%"><b>节点总览</b><br><a href="screenshots/console-nodes.png"><img src="screenshots/console-nodes.png" width="430" alt="节点总览"></a><br>在线状态 · 虚拟 IP · 平台 / 版本 · 公网地址 · 中继列</td>
+<td align="center" width="50%"><b>中继策略</b><br><a href="screenshots/console-relay.png"><img src="screenshots/console-relay.png" width="430" alt="中继设置"></a><br>直连 / 跟随默认 / 服务器中继 / 指定节点 + 相互中继 · 不当中继</td>
+</tr>
+<tr>
+<td align="center"><b>双向撮合日志</b><br><a href="screenshots/console-punch.png"><img src="screenshots/console-punch.png" width="430" alt="双向撮合日志"></a><br>打洞候选与撮合过程实时可见</td>
+<td align="center"><b>网段管理</b><br><a href="screenshots/console-segments.png"><img src="screenshots/console-segments.png" width="430" alt="网段管理"></a><br>创建 / 改名 / 默认段 · 自定义段号 0–254</td>
+</tr>
+<tr>
+<td align="center"><b>服务器迁移</b><br><a href="screenshots/console-migrate.png"><img src="screenshots/console-migrate.png" width="430" alt="服务器迁移"></a><br>二次验证后下发新地址 · 客户端自动重建链路</td>
+<td align="center"><b>客户端批量更新</b><br><a href="screenshots/console-update.png"><img src="screenshots/console-update.png" width="430" alt="客户端更新"></a><br>上传安装包 · 勾选节点 · 定向推送</td>
+</tr>
+<tr>
+<td align="center" colspan="2"><b>安全登录</b><br><a href="screenshots/console-login.png"><img src="screenshots/console-login.png" width="430" alt="安全登录"></a><br>本地监听 · 首次创建管理员账号 · 会话有效期 24 小时</td>
+</tr>
+</table>
+
+---
+
 ## 一、快速开始：支持自行部署服务端
 
 **默认使用作者心跳服务器，即装即用。** 你不需要买服务器、不需要备案、不需要开放任何入站端口。作者的公共心跳服务器只负责帮你和队友**互相找到对方**（路由获取 / 地址交换），真正的数据走你们的机器之间直连。需要完全私有的网络时，可按第三节自行部署服务端。
