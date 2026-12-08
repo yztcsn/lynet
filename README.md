@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 链接 | [阅读](MANUAL.md) | [Read](MANUAL_EN.md) | [Читать](MANUAL_RU.md) | [読む](MANUAL_JA.md) | [Lire](MANUAL_FR.md) |
 
-> ## 🆕 最新版本 v2.0.5：客户端定向更新 + 打洞引擎 + 中继兜底 + 多服务器多网段
+> ## 🆕 最新版本 v2.0.7：客户端定向更新 + 打洞引擎 + 中继兜底 + 多服务器多网段
 >
 > - **管理页易用性**：客户端更新面板加宽，支持按电脑名 / IP 地址搜索客户端；中继选择弹窗自动隐藏与该节点无法直连的机器，仅列出服务器中继、可直连节点、跟随默认与直连。
 >
@@ -25,7 +25,7 @@
 > - **进程守护**：Windows 一键包「开机启动 + 每 5 分钟重复」双触发 + `IgnoreNew`，异常退出最多 5 分钟自动恢复；Linux systemd `Restart=always`。
 > - **双向撮合**：双方同时打洞、ICE 式 prflx 端点回传、端口预测 ±64、IPv6 辅助直连，管理页「双向撮合日志」可查看每对节点的打通路径。
 >
-> 下载：`client/`（Windows Go-headless、Linux）、`installers/`（一键包）、`lynet-android-v2.0.5.apk`（已签名）。详见 [Release 说明](https://github.com/yztcsn/lynet/releases/tag/v2.0.5)。
+> 下载：`client/`（Windows Go-headless、Linux）、`installers/`（一键包）、`lynet-android-v2.0.7.apk`（已签名）。详见 [Release 说明](https://github.com/yztcsn/lynet/releases/tag/v2.0.7)。
 
 lynet 是一个**直连优先的异地虚拟局域网**工具。它用 TUN 虚拟网卡把分散在各处的机器放进同一个网段（`10.88.0.0/16`），节点之间优先直接建立 UDP 连接；直连不通时可在管理页选择客户端中继或服务器中继，端到端加密始终有效。
 
