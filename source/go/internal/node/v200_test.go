@@ -63,11 +63,11 @@ func TestPeerCostV200(t *testing.T) {
 
 // v2.0.0：MTU 探测开关关闭时不按物理网卡下调。
 func TestMTUProbeToggleV200(t *testing.T) {
-	if got := effectiveMTU(1380, "lynet-no-such-iface", netip.Prefix{}, false); got != 1380 {
-		t.Fatalf("probe=false 应保持配置 MTU 1380, got %d", got)
+	if got := effectiveMTU(1400, "lynet-no-such-iface", netip.Prefix{}, false); got != 1400 {
+		t.Fatalf("probe=false 应保持配置 MTU 1400, got %d", got)
 	}
-	if got := effectiveMTU(0, "lynet-no-such-iface", netip.Prefix{}, false); got != 1380 {
-		t.Fatalf("probe=false 且未配置时应为默认 1380, got %d", got)
+	if got := effectiveMTU(0, "lynet-no-such-iface", netip.Prefix{}, false); got != 1400 {
+		t.Fatalf("probe=false 且未配置时应为默认 1400, got %d", got)
 	}
 	if got := effectiveMTU(100, "lynet-no-such-iface", netip.Prefix{}, false); got != 576 {
 		t.Fatalf("MTU 下限应钳制到 576, got %d", got)
