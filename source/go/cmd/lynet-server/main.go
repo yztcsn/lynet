@@ -33,7 +33,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "2.0.5"
+const Version = "2.0.7"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -86,10 +86,14 @@ type nodeState struct {
 	// hole-punching anchors: the server matches every peer in the same segment
 	// toward them so internal clients dial out proactively.
 	NeedP2P bool `json:"need_p2p,omitempty"`
-	// MutualRelay (per-node) opts this node into "mutual relay": when other
-	// peers cannot reach it directly, the server picks the lowest-latency
-	// third party to relay for it. Combined with the global switch.
+	// MutualRelay (per-node) opts this node INTO mutual relay even when the
+	// global switch is off. MutualRelayOff opts it OUT even when the global
+	// switch is on. Both false means "follow the global switch" (tri-state).
 	MutualRelay bool `json:"mutual_relay,omitempty"`
+	// MutualRelayOff is the explicit per-node opt-out that overrides a globally
+	// enabled mutual-relay switch. It is set when an admin toggles the device
+	// capsule off, and cleared when toggled back on.
+	MutualRelayOff bool `json:"mutual_relay_off,omitempty"`
 	// NoRelay forbids this node from acting as a relay for others. It does NOT
 	// prevent others from relaying traffic addressed to this node.
 	NoRelay bool `json:"no_relay,omitempty"`
@@ -695,7 +699,8 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	resp.Relays = s.relayMapLocked()
 	// 相互中继：为开启该模式的节点计算"延迟最小的可用中继"。走独立的
 	// AutoRelays 通道，客户端即使未开启本地 relay_enabled 也会遵守（这是
-	// 管理员在服务端明确勾选的指令），且优先级高于服务器中继。
+	// 管理员在服务端明确勾选的指令）。优先级低于手动指定的服务器/节点中继，
+	// 高于"默认服务器中继"兜底；双方都由服务端下发的显式指令决定。
 	resp.AutoRelays = autoRelays
 	resp.Migration = s.migrationLocked()
 	resp.Update = s.updateForClient(req.ID)
