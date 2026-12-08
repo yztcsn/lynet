@@ -80,6 +80,30 @@ La force de lynet tient en trois points : **percer le NAT** (P2P direct), **rest
 
 ---
 
+## Captures de la console d'administration Web
+
+Un serveur auto-hébergé inclut une console d'administration Web (par défaut `http://IP_SERVEUR:19999`) pour gérer visuellement les nœuds, les stratégies de relais, l'isolation des segments, la migration du serveur et la mise à jour groupée des clients. La console ne lit/écrit que les métadonnées des nœuds et **ne peut déchiffrer aucun trafic**. Cliquez sur une image pour l'agrandir.
+
+<table>
+<tr>
+<td align="center" width="50%"><b>Vue d'ensemble des nœuds</b><br><a href="screenshots/console-nodes.png"><img src="screenshots/console-nodes.png" width="430" alt="Vue des nœuds"></a><br>État · IP virtuelle · plateforme / version · adresse publique · colonne relais</td>
+<td align="center" width="50%"><b>Stratégie de relais</b><br><a href="screenshots/console-relay.png"><img src="screenshots/console-relay.png" width="430" alt="Paramètres de relais"></a><br>Direct / suivre défaut / relais serveur / nœud précis + relais mutuel et relais désactivé</td>
+</tr>
+<tr>
+<td align="center"><b>Journal d'appariement bidirectionnel</b><br><a href="screenshots/console-punch.png"><img src="screenshots/console-punch.png" width="430" alt="Journal d'appariement"></a><br>Candidats de perçage NAT et étapes d'appariement en temps réel</td>
+<td align="center"><b>Gestion des segments</b><br><a href="screenshots/console-segments.png"><img src="screenshots/console-segments.png" width="430" alt="Gestion des segments"></a><br>Créer / renommer / définir par défaut · identifiant 0–254</td>
+</tr>
+<tr>
+<td align="center"><b>Migration du serveur</b><br><a href="screenshots/console-migrate.png"><img src="screenshots/console-migrate.png" width="430" alt="Migration du serveur"></a><br>Nouvelle adresse après ré-authentification · les clients se reconnectent automatiquement</td>
+<td align="center"><b>Mise à jour groupée des clients</b><br><a href="screenshots/console-update.png"><img src="screenshots/console-update.png" width="430" alt="Mise à jour des clients"></a><br>Téléverser le paquet · choisir les nœuds · déploiement ciblé</td>
+</tr>
+<tr>
+<td align="center" colspan="2"><b>Connexion sécurisée</b><br><a href="screenshots/console-login.png"><img src="screenshots/console-login.png" width="430" alt="Connexion sécurisée"></a><br>Écoute locale · création du compte admin au premier lancement · session de 24 h</td>
+</tr>
+</table>
+
+---
+
 ## 1. Démarrage rapide : auto-hébergement du serveur pris en charge
 
 **Le serveur de heartbeat de l'auteur est utilisé par défaut, prêt à l'emploi.** Vous n'avez pas besoin d'acheter de serveur, de faire de déclaration ICP, ni d'ouvrir le moindre port entrant. Le serveur de heartbeat public de l'auteur ne sert qu'à vous aider, vous et vos coéquipiers, à **vous trouver mutuellement** (obtention des routes / échange d'adresses) ; les données réelles circulent directement entre vos machines. Pour un réseau entièrement privé, déployez votre propre serveur comme indiqué à la section 3.
