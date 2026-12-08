@@ -37,7 +37,7 @@ func physicalMTU(tunnelIface string, tunnelPrefix netip.Prefix) int {
 func effectiveMTU(cfgMTU int, tunnelIface string, tunnelPrefix netip.Prefix, probe bool) int {
 	mtu := cfgMTU
 	if mtu <= 0 {
-		mtu = 1380
+		mtu = 1400
 	}
 	if probe {
 		if phys := physicalMTU(tunnelIface, tunnelPrefix); phys >= 576 {
