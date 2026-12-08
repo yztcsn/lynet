@@ -10,8 +10,8 @@ android {
         applicationId "com.lynet.android"
         minSdk 24
         targetSdk 34
-        versionCode 61
-        versionName "2.0.5"
+        versionCode 63
+        versionName "2.0.7"
     }
 
     buildFeatures {
