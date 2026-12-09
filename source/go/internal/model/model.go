@@ -17,6 +17,16 @@ type UpdateFile struct {
 	Size   int64  `json:"size"`
 }
 
+// PurgeInfo 是管理员下发的"清除幽灵节点"指令。
+// 服务端删除同名旧身份的离线节点后，把被删节点 ID 列表随心跳下发给所有
+// 在线客户端；客户端按 Seq 去重，清理本地直连路径记忆与内存中的旧 peer。
+// IDs 为空但 Seq 更新表示管理员清除了幽灵却无需客户端删缓存（向后兼容）。
+type PurgeInfo struct {
+	Seq int64    `json:"seq"`
+	IDs []string `json:"ids,omitempty"`
+	At  int64    `json:"at,omitempty"`
+}
+
 // RegisterReq 注册请求。
 type RegisterReq struct {
 	ID       string `json:"id"`
@@ -56,7 +66,10 @@ type RegisterResp struct {
 	// cleared relay cannot survive in a local cache.
 	RelayEpoch int64       `json:"relay_epoch,omitempty"`
 	Update     *UpdateInfo `json:"update,omitempty"`
-	Error      string      `json:"error"`
+	// Purge delivers the pending ghost-node cleanup command at registration so
+	// a client that reconnects still applies it before the first heartbeat.
+	Purge *PurgeInfo `json:"purge,omitempty"`
+	Error string     `json:"error"`
 }
 
 // SyncReq 心跳/同步请求。
@@ -153,5 +166,8 @@ type SyncResp struct {
 	// Migration is the administrator-configured heartbeat server switch.
 	Migration *MigrationInfo `json:"migration,omitempty"`
 	Update    *UpdateInfo    `json:"update,omitempty"`
-	Error     string         `json:"error"`
+	// Purge carries the administrator's "clear ghost nodes" command. Clients
+	// compare Seq and drop cached peers/memorized paths for the listed IDs.
+	Purge *PurgeInfo `json:"purge,omitempty"`
+	Error string     `json:"error"`
 }
