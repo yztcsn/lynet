@@ -33,7 +33,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "2.0.8"
+const Version = "2.0.11"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -165,7 +165,9 @@ type Node struct {
 	tunDev tun.Device
 	log    *log.Logger
 
-	serverOK       atomic.Bool
+	serverOK atomic.Bool
+	// purgeSeq 记录已应用的服务端"清除幽灵节点"指令版本，避免重复清理。
+	purgeSeq       atomic.Int64
 	lastSync       atomic.Int64
 	rendezvousAt   atomic.Int64 // 服务端下发的下一个全局会合时刻（Unix 秒）
 	lastRendez     atomic.Int64 // 本节点上次执行会合脉冲的时刻，避免同一时隙重复触发
@@ -775,6 +777,7 @@ func (n *Node) register() error {
 	n.saveToken(resp.Token)
 	n.defaultServerRelay.Store(resp.DefaultServerRelay)
 	n.applyRelayEpoch(resp.RelayEpoch)
+	n.applyPurge(resp.Purge)
 	n.applyNet(resp.IP, resp.CIDR)
 	if resp.ServerUDP != "" {
 		if ap, err := resolveUDP(resp.ServerUDP); err == nil {
@@ -862,6 +865,7 @@ func (n *Node) sync() error {
 	}
 	n.defaultServerRelay.Store(resp.DefaultServerRelay)
 	n.applyRelayEpoch(resp.RelayEpoch)
+	n.applyPurge(resp.Purge)
 	n.applyRelayRoutes(resp.Relays)
 	n.applyAutoRelayRoutes(resp.AutoRelays)
 	n.applySync(resp.Peers)
