@@ -326,6 +326,7 @@ func (s *server) adminMux() http.Handler {
 	})
 	s.registerMigrationRoutes(mux)
 	s.registerAdminUpdateRoutes(mux)
+	s.registerGhostPurgeRoutes(mux)
 	return mux
 }
 
@@ -353,8 +354,8 @@ type adminNode struct {
 	// NoRelay forbids this node from relaying for others.
 	NoRelay   bool   `json:"no_relay,omitempty"`
 	LastSeen  string `json:"last_seen"`
-	AgeSec      int64    `json:"age_sec"`
-	CreatedAt   string   `json:"created_at"`
+	AgeSec    int64  `json:"age_sec"`
+	CreatedAt string `json:"created_at"`
 }
 
 // relayMapLocked returns the active relay routes for client sync. Reserved IDs
@@ -1151,6 +1152,7 @@ body.auth .footer{grid-row:2;grid-column:1;width:100%;margin:0}
           <label style="margin:0 0 0 6px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="offlineOnly" onchange="renderRows()"> 只看离线</label>
           <span class="tag" id="offlineCount">离线 0</span>
           <button class="danger small" onclick="deleteOffline()">一键删除离线主机</button>
+          <button class="danger small" onclick="purgeGhosts()" title="清除同名/同出口的旧身份幽灵节点，并下发指令让客户端也清理本地缓存">清除幽灵节点</button>
           <label style="margin:0 0 0 12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="defaultRelay" onchange="toggleDefaultRelay(this.checked)"> 默认服务器中继</label>
           <label style="margin:0 0 0 12px;display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="mutualRelay" onchange="toggleMutualRelay(this.checked)"> 相互中继</label>
           <span class="sub" style="margin:0" id="mutualRelayHint">开启后，无法直连的节点自动经「延迟最小的空闲节点」中转，优先级高于「默认服务器中继」兜底、低于手动指定中继</span>
@@ -1921,6 +1923,24 @@ function deleteOffline(){
     if(d.error){alert(d.error);return}
     alert('已清理 '+d.removed+' 台离线主机');load()
   })
+}
+function purgeGhosts(){
+  api('/api/admin/ghosts',{}).then(function(d){
+    if(d.error){alert(d.error);return}
+    var g=d.ghosts||[];
+    if(!g.length){alert('当前没有幽灵节点。\n（判定：离线超过 5 分钟，且存在同名或同公网出口的在线节点）');return}
+    var lines=g.slice(0,10).map(function(x){
+      return (x.name||'?')+' ('+x.ip+') 离线'+Math.round(x.idle_sec/60)+'分钟 ['+(x.matched_by||'')+']';
+    });
+    var msg='检测到 '+g.length+' 个疑似幽灵节点（旧身份残留）：\n'+lines.join('\n');
+    if(g.length>10)msg+='\n… 等共 '+g.length+' 个';
+    msg+='\n\n确认清除？将删除服务端节点并下发指令，让在线客户端同步清理本地缓存。';
+    if(!confirm(msg))return;
+    api('/api/admin/purge-ghosts',{}).then(function(r){
+      if(r.error){alert(r.error);return}
+      alert('已清除 '+r.removed+' 个幽灵节点，清除指令 seq='+r.purge_seq+' 已下发客户端');load();
+    });
+  });
 }
 function openBatchRelay(){
   var ids=selectedIds();
