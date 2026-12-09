@@ -33,7 +33,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "2.0.8"
+const Version = "2.0.11"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -141,11 +141,18 @@ type state struct {
 	// it across heartbeats and drop learned relayVia routes when it changes,
 	// so an edit takes effect without waiting for the 5-minute route TTL.
 	RelayEpoch int64 `json:"relay_epoch,omitempty"`
+	// GhostPurge tracks the latest "clear ghost nodes" command issued by the
+	// admin. Seq increments on every purge so clients apply it exactly once;
+	// IDs are the removed node IDs whose local caches should be dropped.
+	GhostPurge *ghostPurgeState `json:"ghost_purge,omitempty"`
 }
 
 // bumpRelayEpochLocked marks a relay configuration change. Callers must hold s.mu.
 func (s *server) bumpRelayEpochLocked() {
 	s.st.RelayEpoch++
+	// An admin relay edit changes the topology: drop hysteresis history so the
+	// next heartbeat re-evaluates mutual relays from scratch.
+	s.autoRelayPrev = nil
 }
 
 type server struct {
@@ -172,6 +179,10 @@ type server struct {
 	// 供 Web 管理端「双向撮合」选项卡展示。纯内存，重启即清空。
 	punchLog    []punchLogEntry
 	punchLogged map[string]int64
+	// autoRelayPrev remembers the relay last chosen for each target so that
+	// millisecond-level RTT jitter does not flip routes on every heartbeat.
+	// Pure memory, reset on relay config edits; protected by s.mu.
+	autoRelayPrev map[string]autoRelayPick
 }
 
 func main() {
@@ -503,10 +514,11 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request, body []b
 	migration := s.migrationLocked()
 	update := s.updateForClient(req.ID)
 	relayEpoch := s.st.RelayEpoch
+	purge := s.purgeForClient()
 	s.mu.Unlock()
 	s.save()
 
-	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: seg.CIDR, ServerUDP: s.adv, Migration: migration, Update: update, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: relayEpoch})
+	writeJSON(w, model.RegisterResp{Token: token, IP: ip, CIDR: seg.CIDR, ServerUDP: s.adv, Migration: migration, Update: update, DefaultServerRelay: s.st.DefaultServerRelay, RelayEpoch: relayEpoch, Purge: purge})
 }
 
 // publicDirectEndpoint returns the server-observed endpoint of a node that can
@@ -704,6 +716,8 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	resp.AutoRelays = autoRelays
 	resp.Migration = s.migrationLocked()
 	resp.Update = s.updateForClient(req.ID)
+	// 清除幽灵节点指令：所有在线客户端都会收到，按 Seq 去重后清理本地缓存。
+	resp.Purge = s.purgeForClient()
 	s.mu.Unlock()
 	sort.Slice(resp.Peers, func(i, j int) bool { return resp.Peers[i].ID < resp.Peers[j].ID })
 	writeJSON(w, resp)
@@ -1410,6 +1424,7 @@ func (s *server) load() {
 		DefaultServerRelay bool                     `json:"default_server_relay,omitempty"`
 		MutualRelay        bool                     `json:"mutual_relay,omitempty"`
 		RelayEpoch         int64                    `json:"relay_epoch,omitempty"`
+		GhostPurge         *ghostPurgeState         `json:"ghost_purge,omitempty"`
 		Segments           map[string]*segmentState `json:"segments,omitempty"`
 		DefaultSegment     string                   `json:"default_segment,omitempty"`
 		Denied             map[string]int64         `json:"denied,omitempty"`
@@ -1419,7 +1434,7 @@ func (s *server) load() {
 		return
 	}
 	st := state{Nodes: raw.Nodes, Leases: map[string]*leaseState{}, Relays: raw.Relays, Migration: raw.Migration, Update: raw.Update,
-		DefaultServerRelay: raw.DefaultServerRelay, MutualRelay: raw.MutualRelay, RelayEpoch: raw.RelayEpoch,
+		DefaultServerRelay: raw.DefaultServerRelay, MutualRelay: raw.MutualRelay, RelayEpoch: raw.RelayEpoch, GhostPurge: raw.GhostPurge,
 		Segments: raw.Segments, DefaultSegment: raw.DefaultSegment, Denied: raw.Denied}
 	if st.Nodes == nil {
 		st.Nodes = map[string]*nodeState{}
