@@ -33,7 +33,7 @@ import (
 )
 
 // Version 当前版本号。
-const Version = "2.0.11"
+const Version = "2.0.14"
 
 const (
 	prflxTTL                 = 120 * time.Second
@@ -207,6 +207,15 @@ type Node struct {
 	// no confirmed direct path and no explicit client relay are relayed by the
 	// coordination server (pure forward, end-to-end encryption preserved).
 	defaultServerRelay atomic.Bool
+
+	// 服务器中继回源拉取：对称 NAT 目标无法被服务器按 observed 地址回连，
+	// 因此除了 UDP 直发快路径，还定期用心跳 TCP 连接主动拉取缓存的中继帧。
+	// relayPullSeq 是已处理的最大回源帧序号；relayDedup 用帧内容指纹去重，
+	// 使同一帧经由 UDP 与回源两条通道到达时只写一次 TUN。
+	relayPullSeq  atomic.Uint64
+	relayDedupMu  sync.Mutex
+	relayDedup    map[uint64]int64 // 帧指纹(FNV-1a) -> 记录时间(UnixNano)
+	relayPullFail atomic.Int32     // 连续拉取失败次数，用于降低日志噪音
 
 	// 统计：用于定位丢包/性能瓶颈
 	rxPkts atomic.Uint64
@@ -386,6 +395,8 @@ func (n *Node) Start() error {
 	go n.syncLoop()
 	n.wg.Add(1)
 	go n.udpRegLoop()
+	n.wg.Add(1)
+	go n.relayPullLoop()
 	n.wg.Add(1)
 	go n.punchLoop()
 	n.wg.Add(1)
@@ -813,6 +824,7 @@ func (n *Node) sync() error {
 		Prflx:          n.prflxReports(),
 		NeedP2P:        n.Cfg.NeedP2P,
 		Rtts:           n.rttReports(),
+		RttsAt:         time.Now().UnixNano(),
 	}
 	var resp model.SyncResp
 	if err := n.httpDo("/api/sync", &req, &resp); err != nil {
@@ -1109,6 +1121,90 @@ func (n *Node) noteRelayVia(origin, via [8]byte) {
 	n.relayViaMu.Unlock()
 }
 
+// markRelayFrameSeen 用帧内容指纹判断是否为新帧。返回 true 表示首次见到、
+// 应继续处理；false 表示窗口内已处理过，直接丢弃。UDP 快路径与回源拉取
+// 两条通道都经过这里，因此同一帧只会写一次 TUN。
+func (n *Node) markRelayFrameSeen(pkt []byte) bool {
+	var h uint64 = 14695981039346656037 // FNV-1a 64
+	for _, b := range pkt {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	now := time.Now().UnixNano()
+	n.relayDedupMu.Lock()
+	defer n.relayDedupMu.Unlock()
+	if n.relayDedup == nil {
+		n.relayDedup = make(map[uint64]int64, 128)
+	}
+	// 滑动窗口清理：超过 3 秒的指纹删掉，控制内存并允许同一序号空间复用。
+	for k, at := range n.relayDedup {
+		if now-at > int64(3*time.Second) {
+			delete(n.relayDedup, k)
+		}
+	}
+	if _, ok := n.relayDedup[h]; ok {
+		return false
+	}
+	n.relayDedup[h] = now
+	return true
+}
+
+// relayPullLoop 通过心跳 TCP 连接定期向服务器拉取缓存的中继帧。
+// 这是对称 NAT 节点服务器中继失效的根治通道：服务器按 observed 盲发的 UDP
+// 帧到不了端口持续漂移的目标，但节点主动发起的 HTTP 请求回包必定可达。
+func (n *Node) relayPullLoop() {
+	// 400ms：服务器中继本来就是低带宽控制/ICMP 场景，复用心跳 TCP 连接的
+	// 一次拉取开销极小，但能把对称 NAT 场景的往返延迟从秒级压到亚秒级。
+	t := time.NewTicker(400 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-t.C:
+			n.pullRelayFrames()
+		}
+	}
+}
+
+// pullRelayFrames 执行一次回源拉取，把新帧交给标准的 LYF 处理路径。
+func (n *Node) pullRelayFrames() {
+	tok, _ := n.token.Load().(string)
+	if tok == "" {
+		return
+	}
+	req := model.RelayPullReq{ID: hex.EncodeToString(n.ID[:]), Seq: n.relayPullSeq.Load(), Token: tok}
+	var resp model.RelayPullResp
+	if err := n.httpDo("/api/relay/pull", &req, &resp); err != nil {
+		return // 老服务端没有此端点时静默降级，仅依赖 UDP 快路径。
+	}
+	if resp.Error != "" {
+		return
+	}
+	// 服务端重启后 seq 会从 0 重新计数。若服务器当前 seq 落后于本地已处理值，
+	// 说明换了实例，重置本地基准，否则新帧会被永久当作"旧帧"忽略。
+	if resp.Seq > 0 && resp.Seq < n.relayPullSeq.Load() {
+		n.relayPullSeq.Store(0)
+	}
+	r := &nodeReader{Node: n, decBuf: make([]byte, 0, 2048)}
+	for _, fr := range resp.Frames {
+		if fr.Seq > n.relayPullSeq.Load() {
+			n.relayPullSeq.Store(fr.Seq)
+		}
+		// 回源帧是完整的 LYF 下行帧：'L''Y''F' 1 | origin(8) | 加密载荷。
+		if len(fr.Data) <= proto.RelayDownHeadLen {
+			continue
+		}
+		if fr.Data[0] != proto.RelayDown0 || fr.Data[1] != proto.RelayDown1 ||
+			fr.Data[2] != proto.RelayDown2 || fr.Data[3] != proto.RelayEnvVer {
+			continue
+		}
+		var origin [8]byte
+		copy(origin[:], fr.Data[4:12])
+		r.handleServerRelayFrame(origin, fr.Data[12:])
+	}
+}
+
 // relayFor returns the relay to use for id, or false when direct should win.
 func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
 	var zero [8]byte
@@ -1116,12 +1212,18 @@ func (n *Node) relayFor(id [8]byte) ([8]byte, bool) {
 		return zero, false
 	}
 	// 直连永远优先：只要到目标仍确认可直连，就不走任何中继。
+	// 关键：必须校验 active 地址真实有效。对称 NAT 打洞偶尔会把一个零值
+	// AddrPort 误记为 active（日志里表现为 "建立 UDP 直连: invalid AddrPort"），
+	// 此时 hasActive=true 且 PONG 刷新了 confirmed，导致这里误判为可直连、
+	// 跳过服务器中继，包全发进黑洞。无效地址一律不算直连，让中继接手。
 	if p := n.peerByID(id); p != nil {
 		n.mu.RLock()
 		direct := p.hasActive
+		active := p.active
 		n.mu.RUnlock()
 		confirmed := p.confirmedRx.Load()
-		if direct && confirmed != 0 && time.Since(time.Unix(0, confirmed)) < confirmedRxTTL {
+		activeOK := active.IsValid() && active.Port() > 0 && !active.Addr().IsUnspecified()
+		if direct && activeOK && confirmed != 0 && time.Since(time.Unix(0, confirmed)) < confirmedRxTTL {
 			return zero, false
 		}
 	}
@@ -2248,6 +2350,11 @@ func (n *nodeReader) handleServerRelayFrame(origin [8]byte, pkt []byte) {
 	if origin == n.ID || len(pkt) < proto.RawHeaderLen+1 {
 		return
 	}
+	// 去重：同一帧可能同时经 UDP 直发快路径和回源拉取通道到达。用帧内容
+	// 指纹在短时间窗口内去重，避免重复写入 TUN（重复 ICMP/TCP 包有害）。
+	if !n.markRelayFrameSeen(pkt) {
+		return
+	}
 	p := n.peerByID(origin)
 	if p == nil {
 		return
@@ -2267,6 +2374,12 @@ func (n *nodeReader) handleServerRelayFrame(origin [8]byte, pkt []byte) {
 }
 
 func (n *nodeReader) handlePeerPacket(pkt []byte, addr netip.AddrPort) {
+	// 无效/未指定的源地址绝不能成为 active 路径。回源中继帧解封后若被误送到
+	// 这里（addr 为空），曾导致 "建立 UDP 直连: invalid AddrPort"：hasActive
+	// 被置位但地址不可用，relayFor 误判为直连、跳过服务器中继，包全进黑洞。
+	if !addr.IsValid() || !addr.Addr().IsValid() || addr.Port() == 0 || addr.Addr().IsUnspecified() {
+		return
+	}
 	// 源地址落在虚拟网段内，说明这是隧道自身报文被路由回来的产物，
 	// 不可能是真实对端的物理地址。丢弃可防止它污染活跃路径与候选列表。
 	if n.isVirtualIP(addr.Addr()) || n.isExcludedIP(addr.Addr()) {
