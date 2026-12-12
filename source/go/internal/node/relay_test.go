@@ -2,6 +2,7 @@ package node
 
 import (
 	"encoding/hex"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -16,7 +17,8 @@ func TestRelayForPrefersConfirmedDirect(t *testing.T) {
 	var self, target, relay [8]byte
 	self[0], target[0], relay[0] = 1, 2, 3
 	n := &Node{ID: self, peers: map[[8]byte]*Peer{}}
-	n.peers[target] = &Peer{ID: target, online: true, hasActive: true}
+	active := netip.MustParseAddrPort("1.2.3.4:7789")
+	n.peers[target] = &Peer{ID: target, online: true, hasActive: true, active: active}
 	n.peers[target].confirmedRx.Store(time.Now().UnixNano())
 	n.applyRelayRoutes(map[string]string{hexID(2): hexID(3)})
 
@@ -58,5 +60,21 @@ func TestApplyRelayRoutesRejectsInvalid(t *testing.T) {
 	routes, _ := n.relayRoutes.Load().(map[[8]byte][8]byte)
 	if len(routes) != 1 {
 		t.Fatalf("routes=%v, want exactly one valid route", routes)
+	}
+}
+
+// 根治回归：无效的 active 地址（对称 NAT 打洞偶发写入的零值 AddrPort）
+// 不得被当作"已直连"而阻止走中继。否则 relayFor 跳过服务器中继，包进黑洞。
+func TestRelayForRejectsInvalidActive(t *testing.T) {
+	var self, target, relay [8]byte
+	self[0], target[0], relay[0] = 1, 2, 3
+	n := &Node{ID: self, peers: map[[8]byte]*Peer{}}
+	// hasActive=true 且 confirmed 新鲜，但 active 是零值（无效）。
+	n.peers[target] = &Peer{ID: target, online: true, hasActive: true}
+	n.peers[target].confirmedRx.Store(time.Now().UnixNano())
+	n.applyRelayRoutes(map[string]string{hexID(2): hexID(3)})
+
+	if via, ok := n.relayFor(target); !ok || via != relay {
+		t.Fatalf("invalid active must not block relay; want relay %x, got %x ok=%v", relay, via, ok)
 	}
 }
