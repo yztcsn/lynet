@@ -19,6 +19,19 @@ const (
 	// better candidate can take over. Heartbeats are 10s apart; without a hold
 	// time two close candidates could alternate every heartbeat.
 	mutualRelayHoldTime = 30 * time.Second
+	// mutualRelayMinReachability is the minimum number of verified direct
+	// neighbours (including the target itself) a node must have before it can
+	// act as a mutual-relay hop. A node reachable only from its target is an
+	// isolated pair: every other requester would send its packets into a hop
+	// it cannot reach, so the route is dead on arrival.
+	mutualRelayMinReachability = 2
+	// mutualRelayRttMaxAge is how old a reported RTT batch may be before it is
+	// ignored for relay selection. A symmetric-NAT node can punch through once,
+	// report an RTT, then silently lose the mapping; without an age bound that
+	// stale record keeps luring traffic into a dead relay hop. Set a little
+	// above two heartbeat intervals so normal jitter never disqualifies a
+	// healthy path. A zero timestamp (old client) is treated as fresh.
+	mutualRelayRttMaxAge = 25 * time.Second
 )
 
 // autoRelayPick records the relay last chosen for a target and when it was
@@ -86,6 +99,70 @@ func linkRttMs(aID, bID string, a, b *nodeState) int64 {
 	return best
 }
 
+// rttBatchFresh reports whether a node's RTT matrix is recent enough to trust
+// for relay routing. A zero timestamp means an older client that does not
+// report measurement time; those are accepted for backward compatibility so a
+// mixed-version network keeps working during a rolling upgrade.
+func rttBatchFresh(n *nodeState, now time.Time) bool {
+	if n == nil {
+		return false
+	}
+	if n.RttsAt == 0 {
+		return true
+	}
+	return now.Sub(time.Unix(0, n.RttsAt)) <= mutualRelayRttMaxAge
+}
+
+// linkRttMsVerified is the mutual-relay-grade RTT check. Unlike linkRttMs,
+// which accepts a one-sided report, this requires BOTH endpoints to have
+// freshly reported a direct path to each other. This matters for symmetric
+// NAT: such a node can send a PING that the other side answers, so only one
+// side records an RTT, but the reverse path is actually dead. Requiring both
+// directions to be fresh filters out these half-open links, which must never
+// be used as a relay hop. Returns 0 when the link is not verified.
+func linkRttMsVerified(aID, bID string, a, b *nodeState, now time.Time) int64 {
+	if a == nil || b == nil {
+		return 0
+	}
+	if !rttBatchFresh(a, now) || !rttBatchFresh(b, now) {
+		return 0
+	}
+	av := a.Rtts[bID]
+	bv := b.Rtts[aID]
+	if av <= 0 || bv <= 0 {
+		return 0
+	}
+	// Both directions are proven, so use the smaller value as the cost estimate
+	// (consistent with linkRttMs). The key guarantee here is that BOTH exist.
+	if av < bv {
+		return av
+	}
+	return bv
+}
+
+// reachablePeerCountLocked counts how many other online, same-segment, non-banned
+// nodes have a proven direct path to/from relayID. A count of 1 means the relay
+// is only connected to its intended target (an isolated pair) and therefore
+// cannot serve arbitrary requesters that need to reach that target. Callers
+// must hold s.mu.
+func (s *server) reachablePeerCountLocked(relayID string, relay *nodeState, seg string, nowUnix int64) int {
+	n := 0
+	for peerID, peer := range s.st.Nodes {
+		if peerID == relayID || peer == nil || peer.Banned || !nodeOnline(peer, nowUnix) {
+			continue
+		}
+		if segmentIDForNode(s, peer) != seg {
+			continue
+		}
+		// 枢纽可达性用单向 RTT 即可：能收到多个节点的包，说明它是大家都能
+		// 抵达的共享中转。末跳（中转->目标）的双向严格校验在候选筛选处做。
+		if linkRttMs(relayID, peerID, relay, peer) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // computeMutualRelaysLocked returns target->relay entries for latency-aware
 // mutual relay, delivered via SyncResp.AutoRelays.
 //
@@ -142,8 +219,18 @@ func (s *server) computeMutualRelaysLocked() map[string]string {
 			if segmentIDForNode(s, relay) != seg {
 				continue
 			}
-			rtt := linkRttMs(targetID, relayID, target, relay)
+			// 相互中继要求"目标 ↔ 中转"两段都 freshly 验证过直连：
+			// 对称 NAT 半通路径只有单向 RTT，用 linkRttMsVerified 会被判为
+			// 不可信，从根源上排除"末跳已断却仍被选中"的死路。
+			rtt := linkRttMsVerified(targetID, relayID, target, relay, now)
 			if rtt <= 0 {
+				continue
+			}
+			// Reachability guard: a relay proven to reach only this target is an
+			// isolated pair. Any requester other than the target itself would
+			// send packets to a hop it cannot reach. Require at least one more
+			// proven direct neighbour so the hop is a genuine shared hub.
+			if s.reachablePeerCountLocked(relayID, relay, seg, nowUnix) < mutualRelayMinReachability {
 				continue
 			}
 			candidates = append(candidates, candidate{id: relayID, rtt: rtt})
