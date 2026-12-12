@@ -49,9 +49,11 @@ type Config struct {
 	// 默认关闭；显式写 true 开启。公有地址节点也可由服务端自动识别。
 	NeedP2P bool `json:"need_p2p,omitempty"`
 	// RelayEnabled 允许本节点经中继通信（服务端中继或管理员指定的客户端中继）。
-	// v2.0.0 起默认关闭：纯 P2P 组网，只有直连路径才转发数据；
-	// 显式写 true 才启用中继回退。旧配置无此字段时按 false 处理。
-	RelayEnabled bool `json:"relay_enabled,omitempty"`
+	// v2.0.12 起默认开启：旧配置无此字段时按 true 处理，让打洞失败的孤岛节点
+	// 升级后能自动走服务器中继，无需逐台改配置；显式写 false 可回到纯 P2P。
+	// 注意此处不加 omitempty——显式 false 必须能被 Save 持久化，否则回写后
+	// 字段会被省略，下次启动又被补成 true，导致"显式关闭"无法生效。
+	RelayEnabled bool `json:"relay_enabled"`
 	// MTUProbe 在启动时根据物理网卡 MTU 自动下调虚拟网卡 MTU，留出隧道封装开销，
 	// 避免 1500 物理链路上因封装超长导致大包静默丢弃。默认开启。
 	MTUProbe bool `json:"mtu_probe,omitempty"`
@@ -166,8 +168,15 @@ func Load(path string) (*Config, error) {
 		if _, exists := raw["aggressive_punch"]; !exists {
 			c.AggressivePunch = true
 		}
+		// v2.0.12 起默认开启中继：旧配置缺字段时补 true。配合服务端
+		// default_server_relay，让对称 NAT / 打洞失败的节点也能双向走服务器中继。
+		// 显式写 "relay_enabled": false 仍保持关闭（字段存在则不覆盖）。
+		if _, exists := raw["relay_enabled"]; !exists {
+			c.RelayEnabled = true
+		}
 		// v2.0.0 默认开启 MTU 探测；显式写 "mtu_probe": false 可关闭。
-		// RelayEnabled/NeedP2P 默认 false，不在这里补默认值——写成 false 即可。
+		// NeedP2P 默认 false，不在这里补默认值——写成 true 即可。
+		// RelayEnabled 自 v2.0.12 起默认 true，见上方处理。
 		if _, exists := raw["mtu_probe"]; !exists {
 			c.MTUProbe = true
 		}
