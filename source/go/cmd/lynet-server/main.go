@@ -33,7 +33,7 @@ import (
 )
 
 // Version 服务端版本。
-const Version = "2.0.11"
+const Version = "2.0.14"
 
 // onlineTimeout 节点心跳超时。客户端每 10 秒同步一次、每 15 秒 UDP 注册一次，
 // 30 秒足以判定离线，同时允许少量丢包；旧值 45 秒偏保守。
@@ -44,6 +44,13 @@ const (
 	prflxTTL int64 = 120
 	// maxPrflxEndpointsPerPeer bounds memory and hint size for noisy peers.
 	maxPrflxEndpointsPerPeer = 8
+	// relayQueueTTL bounds how long a downlink frame waits to be pulled back by
+	// a symmetric-NAT target. Long enough to cover a couple of heartbeat cycles
+	// (clients pull frequently), short enough to avoid stale packets on recovery.
+	relayQueueTTL = 8 * time.Second
+	// relayQueueMaxPerTarget caps buffered frames per target to bound memory if
+	// a node goes silent mid-transfer.
+	relayQueueMaxPerTarget = 512
 )
 
 func nodeOnline(n *nodeState, now int64) bool {
@@ -100,6 +107,13 @@ type nodeState struct {
 	// Rtts is the latest RTT matrix reported by this node: peer hex ID -> ms.
 	// In-memory only (a restart is repopulated on the next heartbeat).
 	Rtts map[string]int64 `json:"-"`
+	// RttsAt is the measurement time (UnixNano) of the current Rtts batch.
+	// Mutual-relay selection rejects stale RTT reports: a symmetric-NAT node
+	// may punch through once, report an RTT, then lose the path. Without an
+	// age check that stale value keeps routing traffic into a dead hop.
+	// Zero means an old client that does not report a timestamp; such reports
+	// are treated as fresh for backward compatibility.
+	RttsAt int64 `json:"-"`
 }
 
 // leaseState 租约：节点与虚拟 IP 的绑定关系。
@@ -183,6 +197,20 @@ type server struct {
 	// millisecond-level RTT jitter does not flip routes on every heartbeat.
 	// Pure memory, reset on relay config edits; protected by s.mu.
 	autoRelayPrev map[string]autoRelayPick
+
+	// relayQueue holds recently forwarded server-relay downlink frames so that
+	// symmetric-NAT targets can pull them back over the heartbeat TCP channel
+	// instead of relying on the (unstable) observed UDP mapping. Pure memory,
+	// protected by s.mu. Entries older than relayQueueTTL are dropped lazily.
+	relayQueue    map[string][]queuedRelay // target hex -> frames in arrival order
+	relayQueueSeq uint64                   // global monotonically increasing frame seq
+}
+
+// queuedRelay is one cached downlink frame plus its global sequence number.
+type queuedRelay struct {
+	seq uint64
+	buf []byte
+	at  time.Time
 }
 
 func main() {
@@ -232,7 +260,7 @@ func main() {
 		lg.Fatalf("cidr 非法: 必须是 IPv4 且掩码位数在 8-30 之间（当前 %s）", cfg.CIDR)
 	}
 
-	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}, Leases: map[string]*leaseState{}, Relays: map[string]string{}}, wantPunch: map[string]map[string]int64{}, prflx: map[string]map[string]map[string]int64{}, punchLogged: map[string]int64{}}
+	s := &server{cfg: cfg, lg: lg, st: &state{Nodes: map[string]*nodeState{}, Leases: map[string]*leaseState{}, Relays: map[string]string{}}, wantPunch: map[string]map[string]int64{}, prflx: map[string]map[string]map[string]int64{}, punchLogged: map[string]int64{}, relayQueue: map[string][]queuedRelay{}}
 	s.load()
 	s.adv = cfg.Advertise
 	if s.adv == "" {
@@ -276,6 +304,8 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/register", s.auth(s.handleRegister))
 	mux.HandleFunc("/api/sync", s.auth(s.handleSync))
+	// 服务器中继回源拉取：对称 NAT 目标主动取回缓存的中继帧。
+	mux.HandleFunc("/api/relay/pull", s.auth(s.handleRelayPull))
 	// 客户端按名称解析网段（名称不公开列出，必须知道才能加入）。
 	mux.HandleFunc("/api/segment", s.auth(func(w http.ResponseWriter, r *http.Request, body []byte) {
 		var req struct {
@@ -614,6 +644,7 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request, body []byte)
 	ns.NeedP2P = req.NeedP2P
 	// 保存客户端实测的 RTT 矩阵，供相互中继挑选中转节点。
 	ns.Rtts = req.Rtts
+	ns.RttsAt = req.RttsAt
 	// 端口可能随客户端重启变化；保持最新值，publicDirectEndpoint 依赖它
 	// 判断观测端口是否被 NAT 改写。
 	if req.UDPPort > 0 {
@@ -1321,6 +1352,19 @@ func (s *server) forwardRelay(conn *net.UDPConn, pkt []byte, isV6 bool) {
 		obs = target.ObservedV6
 	}
 	s.mu.Unlock()
+	down := make([]byte, 0, proto.RelayDownHeadLen+len(frame))
+	down = append(down, proto.RelayDown0, proto.RelayDown1, proto.RelayDown2, proto.RelayEnvVer)
+	raw, _ := hex.DecodeString(originID)
+	for len(raw) < 8 {
+		raw = append(raw, 0)
+	}
+	down = append(down, raw[:8]...)
+	down = append(down, frame...)
+	// 回源缓存：对称 NAT 目标的 observed 地址会持续漂移，按它盲发的 LYF 帧
+	// 很可能到不了。把帧同时存入队列，目标节点用心跳 TCP 通道主动拉取，
+	// 绕开失效的 UDP 映射。入队在 observed 缺失/族不匹配时也照常进行——这正是
+	// 回源通道存在的意义。UDP 直发保留为快路径，两端都能收时按 seq 去重。
+	s.enqueueRelayLocked(targetID, down)
 	if obs == "" {
 		return
 	}
@@ -1333,15 +1377,69 @@ func (s *server) forwardRelay(conn *net.UDPConn, pkt []byte, isV6 bool) {
 	if isV6 != dst.Addr().Is6() {
 		return
 	}
-	down := make([]byte, 0, proto.RelayDownHeadLen+len(frame))
-	down = append(down, proto.RelayDown0, proto.RelayDown1, proto.RelayDown2, proto.RelayEnvVer)
-	raw, _ := hex.DecodeString(originID)
-	for len(raw) < 8 {
-		raw = append(raw, 0)
-	}
-	down = append(down, raw[:8]...)
-	down = append(down, frame...)
 	_, _ = conn.WriteToUDPAddrPort(down, dst)
+}
+
+// enqueueRelayLocked 把一个中继下行帧放进目标的回源队列，并顺带清理过期帧。
+// 调用方不一定持有 s.mu，因此这里自行加锁。
+func (s *server) enqueueRelayLocked(targetID string, down []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.relayQueue == nil {
+		s.relayQueue = map[string][]queuedRelay{}
+	}
+	s.relayQueueSeq++
+	now := time.Now()
+	q := s.relayQueue[targetID]
+	// 惰性清理：丢掉过期帧。
+	kept := q[:0]
+	for _, it := range q {
+		if now.Sub(it.at) <= relayQueueTTL {
+			kept = append(kept, it)
+		}
+	}
+	q = kept
+	if len(q) >= relayQueueMaxPerTarget {
+		// 队列满：丢弃最旧的一帧，保证新帧仍能入队（实时性优先）。
+		q = q[1:]
+	}
+	buf := make([]byte, len(down))
+	copy(buf, down)
+	s.relayQueue[targetID] = append(q, queuedRelay{seq: s.relayQueueSeq, buf: buf, at: now})
+}
+
+// handleRelayPull 处理客户端的回源拉取：返回序号大于 req.Seq 且未过期的帧。
+// 走 s.auth 鉴权（网络密钥），并在 body 内用节点令牌二次校验身份。
+func (s *server) handleRelayPull(w http.ResponseWriter, r *http.Request, body []byte) {
+	var req model.RelayPullReq
+	if err := json.Unmarshal(body, &req); err != nil || !validNodeID(req.ID) {
+		writeJSON(w, model.RelayPullResp{Error: "请求解析失败"})
+		return
+	}
+	s.mu.Lock()
+	ns := s.st.Nodes[req.ID]
+	if ns == nil || ns.Token == "" || ns.Token != req.Token {
+		s.mu.Unlock()
+		writeJSON(w, model.RelayPullResp{Error: "节点未注册或令牌失效"})
+		return
+	}
+	now := time.Now()
+	q := s.relayQueue[req.ID]
+	// 清理过期帧并按序号筛选客户端尚未处理的新帧。
+	kept := q[:0]
+	resp := model.RelayPullResp{Seq: s.relayQueueSeq}
+	for _, it := range q {
+		if now.Sub(it.at) > relayQueueTTL {
+			continue
+		}
+		kept = append(kept, it)
+		if it.seq > req.Seq {
+			resp.Frames = append(resp.Frames, model.QueuedRelay{Seq: it.seq, Data: it.buf})
+		}
+	}
+	s.relayQueue[req.ID] = kept
+	s.mu.Unlock()
+	writeJSON(w, resp)
 }
 
 // observe 返回对端可被其它节点回连的地址（同机/回环地址改写为公网地址）。
