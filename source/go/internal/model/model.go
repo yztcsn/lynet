@@ -96,6 +96,11 @@ type SyncReq struct {
 	// 值为毫秒。服务端据此为"相互中继"挑选两段延迟之和最小的中转节点。
 	// 只有最近确认直连（confirmedRx 有效）的对端才会上报。
 	Rtts map[string]int64 `json:"rtts,omitempty"`
+	// RttsAt 是本批 Rtts 的测量时刻（UnixNano）。相互中继选路要求这个时间
+	// 足够新：对称 NAT 节点偶发打洞成功会留下一条"曾经直连"的 RTT，若不加
+	// 时效校验，服务端会拿这条已失效的记录把流量引向一个末跳已断的中转。
+	// 旧客户端不上报此字段（为 0），服务端按旧逻辑处理，保持向后兼容。
+	RttsAt int64 `json:"rtts_at,omitempty"`
 }
 
 // PunchHint 服务端下发的定向打洞任务：在 At 时刻朝 TargetID 的 Endpoints 发包。
@@ -170,4 +175,29 @@ type SyncResp struct {
 	// compare Seq and drop cached peers/memorized paths for the listed IDs.
 	Purge *PurgeInfo `json:"purge,omitempty"`
 	Error string     `json:"error"`
+}
+
+// RelayPullReq 是客户端向服务器主动拉取"待转发的服务器中继帧"的请求。
+// 对称 NAT 节点无法被服务器按 observed 地址回连（端口持续漂移），因此除了
+// UDP 直发快路径外，服务器还会把帧短期缓存；节点用已建立的心跳 TCP 连接
+// 主动取回，彻底绕开 NAT 映射失效。Seq 是客户端已处理到的最大帧序号。
+type RelayPullReq struct {
+	ID    string `json:"id"`
+	Seq   uint64 `json:"seq"`
+	Token string `json:"token"`
+}
+
+// QueuedRelay 是一个缓存的中继下行帧。Seq 用于在 UDP 快路径与回源拉取之间
+// 去重——同一帧可能同时到达两条通道，客户端只处理序号更大的新帧。
+type QueuedRelay struct {
+	Seq  uint64 `json:"seq"`
+	Data []byte `json:"data"` // 完整的 LYF 下行帧（含 origin + 加密载荷）
+}
+
+// RelayPullResp 是回源拉取应答。Frames 为按 Seq 升序排列、Seq 大于请求值
+// 且未过期的帧。空列表表示暂无待取帧，客户端无需任何处理。
+type RelayPullResp struct {
+	Frames []QueuedRelay `json:"frames,omitempty"`
+	Seq    uint64        `json:"seq,omitempty"` // 服务器当前最新帧序号
+	Error  string        `json:"error,omitempty"`
 }
